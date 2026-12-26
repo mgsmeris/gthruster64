@@ -263,10 +263,12 @@ public:
         // shader made without gfx_soft_shadows are what they were), reversed depth 1 (bit 62, likewise only on shaders
         // that compare against a shadow map or write depth). The ps 1.x texture types share the unsigned
         // inputs' bits: those are vertex shader options, the types pixel shader ones (ForBytecode clears
-        // them for every other shader, so no other key changes). The instanced props variant takes bit 63, which no other shader sets.
+        // them for every other shader, so no other key changes); the filtered shadows' revision shares the
+        // signed inputs' bits in the same way. The instanced props variant takes bit 63, which no other shader sets.
         return uint64_t(o.alphaFunc & 15) | (uint64_t(o.fog & 7) << 4) | (uint64_t(o.clipMask & 63) << 7) | (uint64_t(o.shadowMask & 0xFFFF) << 13)
              | (uint64_t((o.uintInputs | o.sm1Textures) & 0xFFFF) << 29) | (uint64_t(o.sintInputs & 0xFFFF) << 45)
-             | (uint64_t(o.softShadows & 1) << 61) | (uint64_t(o.reversedZ & 1) << 62) | (uint64_t(o.instanced & 1) << 63);
+             | (uint64_t(o.softShadows ? sm3::SoftShadowRevision & 0xFFFF : 0) << 45) | (uint64_t(o.softShadows & 1) << 61)
+             | (uint64_t(o.reversedZ & 1) << 62) | (uint64_t(o.instanced & 1) << 63);
     }
     // The options as they matter to this bytecode: the ps 1.x texture types only to a ps 1.x shader.
     static sm3::Options ForBytecode(sm3::Options o, const std::vector<uint8_t>& bytecode)

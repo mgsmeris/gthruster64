@@ -64,6 +64,8 @@ EXPORTS
     Sa12SetFarImpostors
     Sa12SetGameRoot
     Sa12SetGpuFlex
+    Sa12GpuPassTotals
+    Sa12SampleGpuPasses
     Sa12StockVertexTextures
     Sa12SetHdr
     Sa12SetHdrPaperWhite

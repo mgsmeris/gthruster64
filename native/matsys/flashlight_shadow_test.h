@@ -3,8 +3,9 @@
 #pragma once
 #include "decal_bones_test.h"
 
-#include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
 
 namespace parity {
 
@@ -23,6 +24,11 @@ public:
         size_t body = 0;        // pixels of the prop under the light
         double dark = 0;        // the light missing, on average
         double grain = 0;       // the difference between neighbours in what is missing, on average
+        double step = 0, jump = 0;  // what a pixel changes with each small step of the light: on average, and at most
+    };
+    struct GpuTime {
+        double milliseconds = 0;    // in all passes
+        uint64_t frames = 0;
     };
 
     FlashlightShadowTest(g64ms::IMaterialSystem& system, sr::IStudioRenderGMod& studio, Screen screen, int mapSize)
@@ -35,7 +41,7 @@ public:
         system_.EndRenderTargetAllocation();
     }
 
-    Seen run(const Case& test, sr::ModelFiles& files, sr::StudioHardwareData& hardware, const std::string& picturePath) {
+    Seen run(const Case& test, sr::ModelFiles& files, sr::StudioHardwareData& hardware, const std::string& picturePath, int moves) {
         const auto& header = *reinterpret_cast<const sr::MdlHeader*>(files.mdl.data());
         const float size = header.hullMax.z - header.hullMin.z;
         const sr::Vec3 middle = {(header.hullMin.x + header.hullMax.x) / 2, (header.hullMin.y + header.hullMax.y) / 2, (header.hullMin.z + header.hullMax.z) / 2};
@@ -54,24 +60,13 @@ public:
         };
 
         alignas(16) char flashlight[0x200] = {};
-        auto* state = new (flashlight) FlashlightState_t();
-        state->m_pSpotlightTexture = reinterpret_cast<ITexture*>(system_.FindTexture("vgui/white", "Other textures", true, 0));
-        state->m_vecLightOrigin.Init(light.x, light.y, light.z);
-        state->m_quatOrientation.Init(0, 0, 0, 1);
-        state->m_NearZ = kNear;
-        state->m_FarZ = kFar;
-        state->m_fHorizontalFOVDegrees = state->m_fVerticalFOVDegrees = kFov;
-        state->m_fConstantAtten = 1.0f;
-        for (float& c : state->m_Color) c = 0.6f;
-        state->m_flShadowSlopeScaleDepthBias = test.slopeBias;
-        state->m_flShadowDepthBias = test.depthBias;
-        state->m_flShadowMapResolution = static_cast<float>(mapSize_);
+        FlashlightState_t* state = lightState(flashlight, light, test);
 
-        const sr::Matrix4x4 projection = worldToTexture(light);
-        const auto picture = [&](bool shadows) {
+        sr::Matrix4x4 projection = worldToTexture(light);
+        const auto picture = [&](bool shadows, bool newMap = true) {
             state->m_bEnableShadows = shadows;
             g64ms::IMatRenderContext* ctx = system_.GetRenderContext();
-            if (shadows) {
+            if (shadows && newMap) {
                 beginMap(*ctx, light, test);
                 draw(bones, sr::kDrawShadowDepthTexture);
                 if (test.caster) draw(casterBones, sr::kDrawShadowDepthTexture);
@@ -89,47 +84,99 @@ public:
         const Picture empty = screen_.read();
         const Picture open = picture(false), shadowed = picture(true);
         if (!picturePath.empty()) save(picturePath, shadowed);
-        if (measure) {
-            // The time the GPU takes for many of the same draw (one as near as the last passes the depth test), the reading back of a picture included in both numbers.
-            const auto timed = [&](const auto& pass) {
-                constexpr int kDraws = 400;
-                double best = 1e9;
-                for (int round = 0; round < 5; ++round) {
-                    screen_.nextFrame();
-                    screen_.read();
-                    const auto start = std::chrono::steady_clock::now();
-                    pass(kDraws);
-                    screen_.read();
-                    best = (std::min)(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / kDraws);
-                }
-                return best;
-            };
-            g64ms::IMatRenderContext* ctx = system_.GetRenderContext();
-            for (const bool own : {false, true})
-                std::printf("  shadow map, %-28s %.2f us a draw\n", own ? "the model's own material" : "depth material", timed([&](int draws) {
-                    beginMap(*ctx, light, test);
-                    if (own) studio_.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
-                    while (draws-- > 0) draw(bones, sr::kDrawShadowDepthTexture);
-                    endMap(*ctx);
-                }));
-            for (const bool shadows : {true, false}) {
-                state->m_bEnableShadows = shadows;
-                std::printf("  flashlight, %-28s %.2f us a draw\n", shadows ? "with the shadow map" : "without", timed([&](int draws) {
-                    screen_.look(eye);
-                    studio_.AddShadow(nullptr, nullptr, reinterpret_cast<sr::FlashlightState*>(flashlight), const_cast<sr::Matrix4x4*>(&projection), reinterpret_cast<sr::Texture*>(shadows ? depth_ : nullptr));
-                    while (draws-- > 0) draw(bones, sr::kDrawNoFlexes);
-                    studio_.ClearAllShadows();
-                }));
-            }
+        Seen seen = compare(empty, open, shadowed);
+        // The light goes sideways by about a tenth of a texel at a time, over the same shadow map.
+        Picture before = shadowed;
+        for (int move = 1; move <= moves; ++move) {
+            projection = worldToTexture({light.x, light.y + 0.01f * static_cast<float>(move), light.z});
+            screen_.nextFrame();
+            const Picture now = picture(true, false);
+            const auto [mean, most] = change(before, now, seen.body);
+            seen.step += mean / moves;
+            seen.jump = (std::max)(seen.jump, most);
+            before = now;
         }
-        return compare(empty, open, shadowed);
+        return seen;
     }
 
-    bool measure = false;   // print what the draws cost
+    // Prints the graphics card's time for a prop whose front fills the picture, for each number of flashlights on it.
+    void cost(sr::ModelFiles& files, sr::StudioHardwareData& hardware) {
+        const auto& header = *reinterpret_cast<const sr::MdlHeader*>(files.mdl.data());
+        const float size = header.hullMax.z - header.hullMin.z, front = (header.hullMin.x - header.hullMax.x) / 2;
+        const sr::Vec3 at = {(header.hullMin.x + header.hullMax.x) / 2, (header.hullMin.y + header.hullMax.y) / 2, -(header.hullMin.z + header.hullMax.z) / 2};
+        const std::vector<sr::Matrix3x4> bones = placed(header, at),
+                                         casterBones = placed(header, {at.x - 24.0f, at.y + (header.hullMax.y - header.hullMin.y) * 0.5f, at.z});
+        const sr::Vec3 light = {front - 60.0f, -8.0f, 6.0f};
+        const Case bias = {"cost", 2.0f, 0.0001f, 60.0f, true};
+        // How much of the picture is the edge of a shadow, by how near the eye is to one.
+        struct View { const char* name; float distance, side; bool caster; };
+        for (const View& view : {View{"lit", 0.2f * size, 0, false}, {"some shadow", 0.2f * size, 0, true}, {"mostly an edge", 0.03f * size, 0, true}}) {
+            const sr::Vec3 eye = {front - view.distance, view.side, 0};
+            sr::DrawModelInfo info = {};
+            info.studioHdr = files.mdl.data();
+            info.hardwareData = &hardware;
+            const auto draw = [&](const std::vector<sr::Matrix3x4>& at, int flags) {
+                sr::DrawModelResults results = {};
+                studio_.DrawModel(&results, info, const_cast<sr::Matrix3x4*>(at.data()), nullptr, nullptr, {0, 0, 0}, flags);
+            };
+            g64ms::IMatRenderContext* ctx = system_.GetRenderContext();
+            beginMap(*ctx, light, bias);
+            draw(bones, sr::kDrawShadowDepthTexture);
+            if (view.caster) draw(casterBones, sr::kDrawShadowDepthTexture);
+            endMap(*ctx);
+            alignas(16) char flashlight[0x200] = {};
+            FlashlightState_t* state = lightState(flashlight, light, bias);
+            const sr::Matrix4x4 projection = worldToTexture(light);
+            const auto timed = [&](int lights, bool shadows) {
+                state->m_bEnableShadows = shadows;
+                const auto frames = [&](uint64_t wanted) {
+                    const GpuTime start = gpuTime();
+                    GpuTime now = start;
+                    while (now.frames - start.frames < wanted) {
+                        screen_.look(eye);
+                        for (int i = 0; i < lights; ++i)
+                            studio_.AddShadow(nullptr, nullptr, reinterpret_cast<sr::FlashlightState*>(flashlight), const_cast<sr::Matrix4x4*>(&projection), reinterpret_cast<sr::Texture*>(shadows ? depth_ : nullptr));
+                        draw(bones, sr::kDrawNoFlexes);
+                        studio_.ClearAllShadows();
+                        screen_.nextFrame();
+                        now = gpuTime();
+                    }
+                    return (now.milliseconds - start.milliseconds) / static_cast<double>(now.frames - start.frames);
+                };
+                frames(20);     // the clocks of the card go up, and the frames of the last measurement are through
+                double best = 1e9;
+                for (int round = 0; round < 5; ++round) best = (std::min)(best, frames(40));
+                return best;
+            };
+            const double unlit = timed(0, false);
+            for (const int lights : {1, 4}) {
+                const double without = timed(lights, false), with = timed(lights, true);
+                std::printf("  cost %dx%d, %-14s %d flashlight%s %.3f ms, and %.3f for the shadow\n", screen_.width, screen_.height, view.name, lights,
+                            lights == 1 ? ": " : "s:", without - unlit, with - without);
+            }
+        }
+    }
+
+    std::function<GpuTime()> gpuTime;     // of all frames so far; cost() needs it
 
 private:
     static constexpr float kNear = 4.0f, kFar = 750.0f, kFov = 45.0f;    // the player's flashlight
 
+    FlashlightState_t* lightState(char* memory, const sr::Vec3& light, const Case& test) {
+        auto* state = new (memory) FlashlightState_t();
+        state->m_pSpotlightTexture = reinterpret_cast<ITexture*>(system_.FindTexture("vgui/white", "Other textures", true, 0));
+        state->m_vecLightOrigin.Init(light.x, light.y, light.z);
+        state->m_quatOrientation.Init(0, 0, 0, 1);
+        state->m_NearZ = kNear;
+        state->m_FarZ = kFar;
+        state->m_fHorizontalFOVDegrees = state->m_fVerticalFOVDegrees = kFov;
+        state->m_fConstantAtten = 1.0f;
+        for (float& c : state->m_Color) c = 0.6f;
+        state->m_flShadowSlopeScaleDepthBias = test.slopeBias;
+        state->m_flShadowDepthBias = test.depthBias;
+        state->m_flShadowMapResolution = static_cast<float>(mapSize_);
+        return state;
+    }
     void beginMap(g64ms::IMatRenderContext& ctx, const sr::Vec3& light, const Case& test) {
         ctx.SetShadowDepthBiasFactors(test.slopeBias, test.depthBias);
         ctx.PushRenderTargetAndViewport(colour_, depth_, 0, 0, mapSize_, mapSize_);
@@ -188,6 +235,16 @@ private:
         if (seen.body) seen.dark /= static_cast<double>(seen.body);
         if (pairs) seen.grain /= static_cast<double>(pairs);
         return seen;
+    }
+    // The difference between two pictures: over the prop's pixels on average, and the largest.
+    static std::pair<double, double> change(const Picture& a, const Picture& b, size_t body) {
+        double sum = 0, most = 0;
+        for (size_t p = 1; p < a.size(); p += 4) {
+            const double d = std::abs(static_cast<int>(a[p]) - static_cast<int>(b[p]));
+            sum += d;
+            most = (std::max)(most, d);
+        }
+        return {body ? sum / static_cast<double>(body) : 0, most};
     }
     void save(const std::string& path, const Picture& picture) const {
         FILE* file = nullptr;

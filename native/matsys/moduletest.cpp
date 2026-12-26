@@ -2,7 +2,8 @@
 // studio renderer, each ours or the game's, load models of the game's packs while they draw, with and without flexes, decals and
 // shadows, and unload them, as the engine does.
 // Usage: moduletest <mode> [studio=game|ours] [system=ours|game] [files=test|game|ours] [renderer=ours|game] [models=400]
-//             or: moduletest <mode> studio=ours shadows=1 [quality=soft,reversed] [map=1024|2048] [shots=<path>] [cost=1]
+//             or: moduletest <mode> studio=ours shadows=1 [quality=soft,reversed] [map=1024|2048] [shots=<path>] [cost=1] [moves=1]
+//                 [size=640x480] [cache=<folder>]
 //   mode      0 no render queue, 1 queued inline, 2 queued threaded
 //   renderer  the shader API below the game's material system; ours has its own
 //   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
@@ -12,7 +13,10 @@
 //             flexes of faces); picturesagainst compares with it.
 //   proppass  1: times what the static prop pass asks for the props among the models, all of them loaded at once; ours only
 //   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
-//             shots writes its pictures, cost prints what the draws take
+//             shots writes its pictures, moves prints what small steps of the light change in them, cost prints only the graphics card's
+//             time for a prop that fills the picture
+//   size      of the window; the flashlight's filter follows it, so only pictures of one size compare
+//   cache     the folder of the shader cache, for a run that is to make every shader again
 #include <windows.h>
 
 #include <algorithm>
@@ -23,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -37,6 +42,7 @@
 #include "model_colour_test.h"
 #include "decal_bones_test.h"
 #include "flashlight_shadow_test.h"
+#include "../sa12/gpu_passes.h"
 #include "model_proxy_test.h"
 #include "prop_pass_test.h"
 #include "test_console.h"
@@ -56,7 +62,7 @@ void check(bool ok, const char* what, const std::string& detail = {}) {
     if (!ok) ++g_failures;
 }
 
-constexpr int kWidth = 640, kHeight = 480;
+int g_width = 640, g_height = 480;     // of the window; the size= option
 constexpr unsigned char kClear[3] = {10, 20, 30};
 constexpr int kFlexesConverted = 0x4000;    // the model cache has turned the flex vertices of old files into the form the renderer reads
 constexpr size_t kLoadedAtOnce = 24;
@@ -238,6 +244,8 @@ int main(int argc, char** argv) {
     const std::string studioName = option(argc, argv, "studio", "game"), systemName = option(argc, argv, "system", "ours"),
                       filesName = option(argc, argv, "files", "test"), rendererName = option(argc, argv, "renderer", "ours");
     const size_t modelCount = static_cast<size_t>(std::atoi(option(argc, argv, "models", "400").c_str()));
+    if (const std::string size = option(argc, argv, "size", ""); !size.empty() && (sscanf_s(size.c_str(), "%dx%d", &g_width, &g_height) != 2 || g_width < 64 || g_height < 64))
+        return std::printf("size=%s: not a width and a height\n", size.c_str()), 1;
     const std::string root = dctest::kGameDir, bin = root + "\\bin\\win64";
     std::printf("moduletest: studiorender %s, materialsystem %s, filesystem %s, mode %s\n", studioName.c_str(), systemName.c_str(), filesName.c_str(), mode.c_str());
     SetUnhandledExceptionFilter(&reportCrash);
@@ -258,6 +266,12 @@ int main(int argc, char** argv) {
     }
 
     const bool gameSystem = systemName == "game";
+    if (const std::string cache = option(argc, argv, "cache", ""); !cache.empty()) {
+        const HMODULE renderer = LoadLibraryExA(fullPath("obj\\g64render.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        const auto setFolder = renderer ? reinterpret_cast<void (*)(const wchar_t*)>(GetProcAddress(renderer, "Sa12SetDataFolder")) : nullptr;
+        if (!setFolder) return std::printf("g64render.dll has no Sa12SetDataFolder\n"), 1;
+        setFolder(std::filesystem::path(cache).c_str());
+    }
     if (studioName == "ours") {
         // Our studio renderer flexes on the graphics card only; gthruster64.dll tells the renderer so before anything asks it.
         const HMODULE renderer = LoadLibraryExA(fullPath("obj\\g64render.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -285,10 +299,10 @@ int main(int argc, char** argv) {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"moduletest";
     RegisterClassW(&wc);
-    HWND window = CreateWindowExW(0, wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW, 0, 0, kWidth, kHeight, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND window = CreateWindowExW(0, wc.lpszClassName, wc.lpszClassName, WS_OVERLAPPEDWINDOW, 0, 0, g_width, g_height, nullptr, nullptr, wc.hInstance, nullptr);
     MaterialSystem_Config_t config;
-    config.m_VideoMode.m_Width = kWidth;
-    config.m_VideoMode.m_Height = kHeight;
+    config.m_VideoMode.m_Width = g_width;
+    config.m_VideoMode.m_Height = g_height;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
     config.dxSupportLevel = 95;   // as the game runs; stock starts at 80 otherwise
     const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
@@ -308,7 +322,9 @@ int main(int argc, char** argv) {
     if (!pictures.empty() || !picturesAgainst.empty() || decalBones || flashlightShadows) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
     config.m_bShadowDepthTexture = config.m_bSupportFlashlight = true;   // as in the game's console; the shaders bind no shadow map otherwise
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
-    if (flashlightShadows) system->UpdateConfig(false);   // as the engine after SetMode: the configuration has what is in the console now
+    // As the engine after SetMode: the configuration has what is in the console now. The game's system goes to full screen with it here, and the
+    // flashlight's filter follows the size of the back buffer.
+    if (flashlightShadows && !gameSystem) system->UpdateConfig(false);
     system->ModInit();
     parity::RecordedProxies proxies;
     if (!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty() || option(argc, argv, "proppass", "0") == "1") system->SetMaterialProxyFactory(&proxies);
@@ -379,7 +395,8 @@ int main(int argc, char** argv) {
         }
     }
     check(varCount > 100 && otherCase == 0, "the names of material variables are in lower case", std::to_string(otherCase) + " of " + std::to_string(varCount) + " are not");
-    parity::MaterialValuesTest(*system, g_console, check).run();
+    // It changes the configuration, and the game's system goes to full screen with that: the flashlight's filter follows the size of the back buffer.
+    if (!flashlightShadows) parity::MaterialValuesTest(*system, g_console, check).run();
     sr::StudioRenderConfig studioConfig = {};
     studioConfig.maxDecalsPerModel = 10;
     studioConfig.drawEntities = 1;
@@ -392,15 +409,15 @@ int main(int argc, char** argv) {
     library.mount(sr::defaultPacks(root));
     if (decalBones || flashlightShadows) {
         parity::DecalBonesTest::Screen screen;
-        screen.width = kWidth;
-        screen.height = kHeight;
+        screen.width = g_width;
+        screen.height = g_height;
         screen.look = [&](const sr::Vec3& eye) {
             g64ms::IMatRenderContext* ctx = system->GetRenderContext();
             ctx->ClearColor3ub(255, 0, 255);   // no part of a model has it, dark or lit
             ctx->ClearBuffers(true, true, false);
             ctx->MatrixMode(MATERIAL_PROJECTION);
             ctx->LoadIdentity();
-            ctx->PerspectiveX(70.0f, static_cast<float>(kWidth) / kHeight, 1.0f, 100000.0f);
+            ctx->PerspectiveX(70.0f, static_cast<float>(g_width) / g_height, 1.0f, 100000.0f);
             ctx->MatrixMode(MATERIAL_VIEW);
             ctx->LoadIdentity();
             ctx->Rotate(-90, 1, 0, 0);
@@ -417,15 +434,15 @@ int main(int argc, char** argv) {
             studio->SetLocalLights(0, nullptr);
         };
         screen.read = [&] {
-            parity::DecalBonesTest::Picture seen(static_cast<size_t>(kWidth) * kHeight * 4);
-            system->GetRenderContext()->ReadPixels(0, 0, kWidth, kHeight, seen.data(), IMAGE_FORMAT_RGBA8888);
+            parity::DecalBonesTest::Picture seen(static_cast<size_t>(g_width) * g_height * 4);
+            system->GetRenderContext()->ReadPixels(0, 0, g_width, g_height, seen.data(), IMAGE_FORMAT_RGBA8888);
             return seen;
         };
         const auto beginFrame = [&] {
             system->BeginFrame(0.015f);
             g64ms::IMatRenderContext* ctx = system->GetRenderContext();
             ctx->BeginRender();
-            ctx->Viewport(0, 0, kWidth, kHeight);
+            ctx->Viewport(0, 0, g_width, g_height);
             studio->BeginFrame();
         };
         const auto endFrame = [&] {
@@ -442,7 +459,20 @@ int main(int argc, char** argv) {
             using Shadows = parity::FlashlightShadowTest;
             const std::string shots = option(argc, argv, "shots", "");
             constexpr double kCleanGrain = 0.1;    // of 255
+            constexpr int kMoves = 16;
             Shadows shadows(*system, *studio, screen, std::atoi(option(argc, argv, "map", "1024").c_str()));
+            const HMODULE renderer = GetModuleHandleA("g64render.dll");
+            const auto passTotals = renderer ? reinterpret_cast<uint64_t (*)(sa12::GpuPassTotals*)>(GetProcAddress(renderer, "Sa12GpuPassTotals")) : nullptr;
+            const auto samplePasses = renderer ? reinterpret_cast<void (*)(uint32_t, uint32_t)>(GetProcAddress(renderer, "Sa12SampleGpuPasses")) : nullptr;
+            const bool cost = option(argc, argv, "cost", "0") == "1";
+            if (cost && (!passTotals || !samplePasses)) return std::printf("no GPU timestamps without our renderer\n"), 1;
+            if (cost) samplePasses(1, 0);
+            shadows.gpuTime = [&] {
+                sa12::GpuPassTotals totals;
+                const uint64_t frequency = passTotals(&totals);
+                const uint64_t ticks = std::accumulate(std::begin(totals.ticks), std::end(totals.ticks), uint64_t{0});
+                return Shadows::GpuTime{1000.0 * static_cast<double>(ticks) / static_cast<double>(frequency), totals.frames};
+            };
             for (const char* name : {"models/props_c17/furniturefridge001a.mdl", "models/props_c17/oildrum001.mdl", "models/props_c17/fence01a.mdl"}) {
                 auto model = std::make_unique<Model>();
                 model->name = g_model = name;
@@ -452,20 +482,28 @@ int main(int argc, char** argv) {
                 Model& placed = *g_models.back();
                 check(studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware), "the model loads", name);
                 beginFrame();
-                shadows.measure = option(argc, argv, "cost", "0") == "1";
+                if (cost) {
+                    shadows.cost(placed.files, placed.hardware);
+                    endFrame();
+                    studio->UnloadModel(&placed.hardware);
+                    g_models.pop_back();
+                    break;      // the first of them has a flat front that fills the picture
+                }
                 double alone = 0;
                 for (const Shadows::Case& shadow : {Shadows::Case{"unbiased", 0.0f, 0.0f, 60.0f, false}, {"near", 2.0f, 0.0001f, 60.0f, false}, {"far", 2.0f, 0.0001f, 200.0f, false},
                                                     {"alone", 2.0f, 0.0001f, 100.0f, false}, {"caster", 2.0f, 0.0001f, 100.0f, true}}) {
                     const std::string stem = std::filesystem::path(name).stem().string() + "-" + shadow.name;
-                    const Shadows::Seen seen = shadows.run(shadow, placed.files, placed.hardware, shots.empty() ? shots : shots + "-" + stem + ".ppm");
-                    shadows.measure = false;
+                    const Shadows::Seen seen = shadows.run(shadow, placed.files, placed.hardware, shots.empty() ? shots : shots + "-" + stem + ".ppm",
+                                                               option(argc, argv, "moves", "0") == "1" ? kMoves : 0);
                     char detail[160];
                     std::snprintf(detail, sizeof detail, "%s: body %zu, dark %.3f, grain %.3f", stem.c_str(), seen.body, seen.dark, seen.grain);
                     std::printf("  %s\n", detail);
-                    if (shadow.slopeBias == 0) check(seen.grain > kCleanGrain, "without a bias the prop's shadow map shows as grain on it", detail);
+                    const bool tunedSize = g_width == 640 && g_height == 480;      // larger pictures have less of a step between neighbours
+                    if (shadow.slopeBias == 0) check(!tunedSize || seen.grain > kCleanGrain, "without a bias the prop's shadow map shows as grain on it", detail);
                     else if (!shadow.caster) check(seen.body > 1000 && seen.grain < kCleanGrain, "with the game's bias the prop's own shadow map leaves its lit side clean", detail);
                     else check(seen.dark > alone + 1, "another prop casts its shadow on it", detail);
                     if (!shadow.caster) alone = seen.dark;
+                    else if (option(argc, argv, "moves", "0") == "1") std::printf("  %s, the light moving: %.4f a step on average, %.0f at most\n", stem.c_str(), seen.step, seen.jump);
                 }
                 endFrame();
                 studio->UnloadModel(&placed.hardware);
@@ -512,7 +550,7 @@ int main(int argc, char** argv) {
     bool propsPassed = false;
     const size_t loadedAtOnce = propPass ? chosen.size() : kLoadedAtOnce;
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
-    std::vector<unsigned char> pixels(static_cast<size_t>(kWidth) * kHeight * 4);
+    std::vector<unsigned char> pixels(static_cast<size_t>(g_width) * g_height * 4);
     const auto unload = [&](size_t index) {
         Model& model = *g_models[index];
         g_model = model.name;
@@ -525,7 +563,7 @@ int main(int argc, char** argv) {
         system->BeginFrame(0.015f);
         g64ms::IMatRenderContext* ctx = system->GetRenderContext();
         ctx->BeginRender();
-        ctx->Viewport(0, 0, kWidth, kHeight);
+        ctx->Viewport(0, 0, g_width, g_height);
         ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], 255);
         ctx->ClearBuffers(true, true, false);
         studio->BeginFrame();
@@ -561,7 +599,7 @@ int main(int argc, char** argv) {
             const float middle[3] = {(header.hullMin.x + header.hullMax.x) / 2, (header.hullMin.y + header.hullMax.y) / 2, (header.hullMin.z + header.hullMax.z) / 2};
             ctx->MatrixMode(MATERIAL_PROJECTION);
             ctx->LoadIdentity();
-            ctx->PerspectiveX(70.0f, static_cast<float>(kWidth) / kHeight, 1.0f, 100000.0f);
+            ctx->PerspectiveX(70.0f, static_cast<float>(g_width) / g_height, 1.0f, 100000.0f);
             ctx->MatrixMode(MATERIAL_VIEW);
             ctx->LoadIdentity();
             ctx->Rotate(-90, 1, 0, 0);
@@ -729,7 +767,7 @@ int main(int argc, char** argv) {
                 draws.decalPlace = [&] {
                     constexpr int kSide = 256, kWhite = 96;
                     std::vector<unsigned char> seen(static_cast<size_t>(kSide) * kSide * 4);
-                    ctx->ReadPixels((kWidth - kSide) / 2, (kHeight - kSide) / 2, kSide, kSide, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    ctx->ReadPixels((g_width - kSide) / 2, (g_height - kSide) / 2, kSide, kSide, seen.data(), IMAGE_FORMAT_RGBA8888);
                     int count = 0, x = 0, y = 0;
                     for (int p = 0; p < kSide * kSide; ++p)
                         if (seen[static_cast<size_t>(p) * 4] > kWhite) ++count, x += p % kSide, y += p / kSide;
@@ -738,17 +776,17 @@ int main(int argc, char** argv) {
                     return std::array<int, 3>{count / 16, count ? x / count : 0, count ? y / count : 0};
                 };
                 draws.outline = [&] {
-                    ctx->ReadPixels(0, 0, kWidth, kHeight, pixels.data(), IMAGE_FORMAT_RGBA8888);
+                    ctx->ReadPixels(0, 0, g_width, g_height, pixels.data(), IMAGE_FORMAT_RGBA8888);
                     long long count = 0, x = 0, y = 0;
-                    for (int p = 0; p < kWidth * kHeight; ++p)
-                        if (std::memcmp(&pixels[static_cast<size_t>(p) * 4], kClear, 3) != 0) ++count, x += p % kWidth, y += p / kWidth;
+                    for (int p = 0; p < g_width * g_height; ++p)
+                        if (std::memcmp(&pixels[static_cast<size_t>(p) * 4], kClear, 3) != 0) ++count, x += p % g_width, y += p / g_width;
                     ctx->ClearColor3ub(kClear[0], kClear[1], kClear[2]);
                     ctx->ClearBuffers(true, true, false);
                     return std::array<int, 3>{static_cast<int>(count / 16), count ? static_cast<int>(x / count) : 0, count ? static_cast<int>(y / count) : 0};
                 };
                 draws.coverage = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};
-                    ctx->ReadPixels(kWidth / 2 - 16, kHeight / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    ctx->ReadPixels(g_width / 2 - 16, g_height / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
                     int alpha = 0;
                     for (size_t p = 3; p < seen.size(); p += 4) alpha += seen[p];
                     ctx->ClearColor4ub(kClear[0], kClear[1], kClear[2], 0);
@@ -757,7 +795,7 @@ int main(int argc, char** argv) {
                 };
                 draws.picture = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};
-                    ctx->ReadPixels(kWidth / 2 - 16, kHeight / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
+                    ctx->ReadPixels(g_width / 2 - 16, g_height / 2 - 16, 32, 32, seen.data(), IMAGE_FORMAT_RGBA8888);
                     std::array<int, 3> mean{};
                     for (size_t p = 0; p < seen.size(); ++p) if (p % 4 < 3) mean[p % 4] += seen[p];
                     for (int& value : mean) value /= 32 * 32;
@@ -790,7 +828,7 @@ int main(int argc, char** argv) {
         }
         studio->EndFrame();
         if (frames % 8 == 0) {
-            ctx->ReadPixels(0, 0, kWidth, kHeight, pixels.data(), IMAGE_FORMAT_RGBA8888);
+            ctx->ReadPixels(0, 0, g_width, g_height, pixels.data(), IMAGE_FORMAT_RGBA8888);
             for (size_t p = 0; p < pixels.size(); p += 4) {
                 if (std::memcmp(&pixels[p], kClear, sizeof kClear) != 0) {
                     ++seen;

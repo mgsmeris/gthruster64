@@ -75,28 +75,57 @@ constexpr uint32_t Sm1TextureBits(int stage, uint32_t type) { return type << (2 
 // set of the OpenGL tutorials' shadow chapter), rotated by interleaved gradient noise (Jimenez 2014) per
 // pixel so that the 16 taps do not show as bands. Each tap is itself a bilinear compare. The disc's radius
 // is a fixed width in the map: 2.5 texels of a 1024 map, so a larger map keeps the same width in the world.
+//
+// The game's flashlight asks for eight compares around one point, up to six texels from it, which makes 128. All of them matter
+// only at the edge of a shadow, so the first compare of a pixel looks at ten points around it too, out to 11 texels. Where they
+// agree, each compare is one tap, until one of them disagrees. Elsewhere a compare starts with the four taps at its disc's corners,
+// and takes the other twelve only if those four disagree.
 constexpr float SoftShadowTexels = 2.5f, SoftShadowMapSize = 1024.0f;   // as below
+constexpr uint32_t SoftShadowRevision = 1;     // in the shader cache's key: one more with every change of the text below
 inline const char* SoftShadowHlsl()
 {
     return R"hlsl(
 static const float2 d9disc[16] = {
-    float2(-0.94201624, -0.39906216), float2(0.94558609, -0.76890725), float2(-0.094184101, -0.92938870), float2(0.34495938, 0.29387760),
-    float2(-0.91588581, 0.45771432), float2(-0.81544232, -0.87912464), float2(-0.38277543, 0.27676845), float2(0.97484398, 0.75648379),
-    float2(0.44323325, -0.97511554), float2(0.53742981, -0.47373420), float2(-0.26496911, -0.41893023), float2(0.79197514, 0.19090188),
-    float2(-0.24188840, 0.99706507), float2(-0.81409955, 0.91437590), float2(0.19984126, 0.78641367), float2(0.14383161, -0.14100790) };
+    float2(-0.81544232, -0.87912464), float2(0.94558609, -0.76890725), float2(0.97484398, 0.75648379), float2(-0.81409955, 0.91437590),
+    float2(-0.94201624, -0.39906216), float2(-0.094184101, -0.92938870), float2(0.34495938, 0.29387760), float2(-0.91588581, 0.45771432),
+    float2(-0.38277543, 0.27676845), float2(0.44323325, -0.97511554), float2(0.53742981, -0.47373420), float2(-0.26496911, -0.41893023),
+    float2(0.79197514, 0.19090188), float2(-0.24188840, 0.99706507), float2(0.19984126, 0.78641367), float2(0.14383161, -0.14100790) };
+static const float2 d9around[10] = {
+    float2(11.000, 0.000), float2(6.858, 8.600), float2(-2.448, 10.724), float2(-9.911, 4.773), float2(-9.911, -4.773),
+    float2(-2.448, -10.724), float2(6.858, -8.600), float2(2.750, 4.763), float2(-5.500, 0.000), float2(2.750, -4.763) };
+static float2 d9point = float2(-1e9, -1e9), d9texel = float2(0.0, 0.0);     // of the last look around; a texel of a 1024 map
+static float2 d9turn = float2(1.0, 0.0);
+static float d9same = -1.0;     // what every tap since then gave; -1: they differ
+float d9tap(Texture2D map, SamplerComparisonState cmp, float2 uv, float z, int i)
+{
+    return map.SampleCmpLevelZero(cmp, uv + 2.5 * d9texel * float2(dot(d9disc[i], float2(d9turn.x, -d9turn.y)), dot(d9disc[i], d9turn.yx)), z);
+}
 float d9shadow(Texture2D map, SamplerComparisonState cmp, float2 uv, float z)
 {
-    uint w, h;
-    map.GetDimensions(w, h);
-    float2 radius = 2.5 * (w / 1024.0) / float2(w, h);
-    float angle = 6.2831853 * frac(52.9829189 * frac(dot(vPos.xy, float2(0.06711056, 0.00583715))));
-    float2 turn = float2(cos(angle), sin(angle));
-    float sum = 0.0;
-    [unroll] for (int i = 0; i < 16; i++)
+    int i;
+    [branch] if (any(abs(uv - d9point) > 16.0 * d9texel))
     {
-        float2 o = float2(d9disc[i].x * turn.x - d9disc[i].y * turn.y, d9disc[i].x * turn.y + d9disc[i].y * turn.x);
-        sum += map.SampleCmpLevelZero(cmp, uv + o * radius, z);
+        float2 size;
+        map.GetDimensions(size.x, size.y);
+        d9point = uv;
+        d9texel = (size.x / 1024.0) / size;
+        const float angle = 6.2831853 * frac(52.9829189 * frac(dot(vPos.xy, float2(0.06711056, 0.00583715))));
+        d9turn = float2(cos(angle), sin(angle));
+        d9same = map.SampleCmpLevelZero(cmp, uv, z);
+        // Outside the map the light's own picture is black.
+        [branch] if (all(abs(uv - 0.5) < 0.5))
+        {
+            float seen = d9same;
+            [unroll] for (i = 0; i < 10; i++) seen += map.SampleCmpLevelZero(cmp, uv + d9around[i] * d9texel, z);
+            d9same = seen == 0.0 ? 0.0 : seen == 11.0 ? 1.0 : -1.0;
+        }
     }
+    else if (d9same >= 0.0 && map.SampleCmpLevelZero(cmp, uv, z) != d9same) d9same = -1.0;
+    [branch] if (d9same >= 0.0) return d9same;
+    float sum = 0.0;
+    [unroll] for (i = 0; i < 4; i++) sum += d9tap(map, cmp, uv, z, i);
+    [branch] if (sum == 0.0 || sum == 4.0) return sum * 0.25;
+    [unroll] for (i = 4; i < 16; i++) sum += d9tap(map, cmp, uv, z, i);
     return sum * (1.0 / 16.0);
 }
 )hlsl";

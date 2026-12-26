@@ -283,7 +283,7 @@ static void SoftShadowTranslationTests()
     Check(ok, "the test shader translates", "");
     Check(compare.find("SampleCmpLevelZero(cmp0") != std::string::npos && compare.find("d9shadow") == std::string::npos,
           "gfx_soft_shadows off: the compare is the hardware's, as before", "");
-    Check(soft.find("d9shadow(tex0, cmp0") != std::string::npos && soft.find("float d9shadow(") != std::string::npos && soft.find("SampleCmpLevelZero(cmp, uv + o * radius, z)") != std::string::npos,
+    Check(soft.find("d9shadow(tex0, cmp0") != std::string::npos && soft.find("float d9shadow(") != std::string::npos && soft.find("return sum * (1.0 / 16.0)") != std::string::npos,
           "on: the compare is the filtered function", "");
     Check(softNoMap == plain, "on, without a depth texture on the sampler: the shader is the same text");
 
@@ -302,7 +302,8 @@ static void SoftShadowTranslationTests()
 
     sm3::Options off, on; on.shadowMask = off.shadowMask = 1; on.softShadows = 1;
     const uint64_t keyOff = sa12::ShaderManager::OptionsKey(off), keyOn = sa12::ShaderManager::OptionsKey(on);
-    Check((keyOff >> 61) == 0 && keyOn == (keyOff | (1ull << 61)), "the cache key differs by one bit, and a shader made without the option keeps its key", "");
+    Check((keyOff >> 61) == 0 && keyOn == (keyOff | (1ull << 61) | (uint64_t(sm3::SoftShadowRevision) << 45)),
+          "the cache key has the option's bit and the filter's revision, and a shader made without the option keeps its key", "");
 
     // gfx_reversed_z: the reference of the compare is 1 minus the depth the shader computed, and a written depth is written reversed
     std::string reversedCompare, reversedSoft, reversedNoMap;
