@@ -14,6 +14,7 @@
 #include "console.h"
 #include "diag.h"
 #include "game_layout.h"
+#include "var_block.h"
 #include "stub_system.h"
 
 extern "C" void* Sa12CreateInterface(const char* name, int* rc);
@@ -25,6 +26,23 @@ extern "C" bool Sa12ApplyProductOptions();
 namespace g64ms {
 
 namespace {
+
+// What the studio renderer binds with while there is no render thread: `system` is the MaterialSystem.
+RenderContext& contextOf(void* system) { return *static_cast<RenderContext*>(static_cast<MaterialSystem*>(system)->GetRenderContext()); }
+
+sr::PlainBind PlainBindFor(MaterialSystem& system) {
+    sr::PlainBind bind;
+    bind.system = &system;
+    bind.keepValues = [](void* self, void* material) -> void* { return contextOf(self).keepValues(static_cast<IMaterial*>(material)); };
+    bind.bind = [](void*, void* context, void* material, void* values, void* glint) {
+        auto& target = *static_cast<RenderContext*>(static_cast<IMatRenderContext*>(context));
+        if (values) target.bindWithValues(static_cast<IMaterial*>(material), *static_cast<VarBlock*>(values), static_cast<ITexture*>(glint));
+        else target.bindWithoutProxies(static_cast<IMaterial*>(material));
+    };
+    bind.unbind = [](void* self, void* material) { contextOf(self).unbindValues(static_cast<IMaterial*>(material)); };
+    bind.dropValues = [](void*, void* values) { static_cast<VarBlock*>(values)->release(); };
+    return bind;
+}
 
 constexpr const char* kFileSystemVersion = "VFileSystem022";
 constexpr const char* kBaseFileSystemVersion = "VBaseFileSystem011";
@@ -93,10 +111,8 @@ void* MaterialSystem::interfaceByName(const char* name, int* returnCode) {
     }
     if (!std::strcmp(name, kMaterialExtensionName)) return static_cast<IG64MaterialSystem*>(&prefetch_);
     if (!std::strcmp(name, sr::kPlainBindName) && renderMode() == RenderMode::Immediate) {
-        static constexpr sr::PlainBind kPlainBind{[](void* context, void* material) {
-            static_cast<RenderContext*>(static_cast<IMatRenderContext*>(context))->bindWithoutProxies(static_cast<IMaterial*>(material));
-        }};
-        return const_cast<sr::PlainBind*>(&kPlainBind);
+        static sr::PlainBind plainBind = PlainBindFor(*this);
+        return &plainBind;
     }
     if (!std::strcmp(name, sr::kStudioServicesName) && renderMode() != RenderMode::Immediate) return studio_.serviceSet();
     // The shader API's interfaces that the engine, client.dll, studiorender and vguimatsurface ask the material system for

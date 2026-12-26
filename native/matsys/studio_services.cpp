@@ -124,18 +124,18 @@ void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, Re
     const auto create = [&](const std::string& name, const std::string& text) {
         auto document = std::make_unique<VmtDoc>();
         document->parseOwned(std::vector<char>(text.begin(), text.end()));
-        Material* material = materials.create(name, std::move(document));
-        if (material) material->IncrementReferenceCount();
-        return material;
+        return materials.create(name, std::move(document));
     };
     glintMaterial_ = create(kGlintMaterialName, kGlintMaterialDocument);
-    if (glintMaterial_) glintMaterial_->ensureProxies();
-    for (int i = 0; i < sr::DepthMaterialKind::kCount; ++i) {
-        const auto kind = sr::DepthMaterialKind::at(i);
-        std::string text = std::string("\"") + sr::DepthMaterialKind::kShader + "\"\n{\n";
-        for (const auto& [key, value] : kind.keys()) text += std::string("\"") + key + (value ? "\" 1\n" : "\" 0\n");
-        depthMaterials_[static_cast<size_t>(i)] = create(kind.name(), text + "}\n");
+    if (glintMaterial_) {
+        glintMaterial_->IncrementReferenceCount();
+        glintMaterial_->ensureProxies();
     }
+    depth_.make([&](const sr::DepthMaterials::Kind& kind) -> IMaterial* {
+        std::string text = std::string("\"") + sr::DepthMaterials::kShader + "\"\n{\n";
+        kind.keys([&](const char* key, int value) { text += std::string("\"") + key + "\" \"" + std::to_string(value) + "\"\n"; });
+        return create(kind.name(), text + "}\n");
+    });
 }
 
 void StudioServices::detach() {
@@ -145,12 +145,9 @@ void StudioServices::detach() {
         delete record;
     }
     pendingBinds_.clear();
+    depth_.release();
     if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
     glintMaterial_ = nullptr;
-    for (Material*& depth : depthMaterials_) {
-        if (depth) depth->DecrementReferenceCount();
-        depth = nullptr;
-    }
     if (queue_) queue_->setBeforeWait(nullptr, nullptr);
     if (context_) occluded_.detach(*context_);
     queue_ = nullptr;
@@ -252,6 +249,17 @@ sr::RenderFront::Ready StudioServices::ready(void* handle, const float* color, f
     return RenderFront::ready(handle, color, alpha, lightmap);
 }
 
+void* StudioServices::depthMaterial(void* behind, int type) {
+    Material& mesh = *materialOf(behind);
+    if ((mesh.translucentNow() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
+    return depth_.standFor(mesh, static_cast<sr::OverrideType>(type), [](IMaterial& chosen) {
+        auto& depth = static_cast<Material&>(chosen);
+        if (!depth.loadPending()) return;
+        depth.requestLoad(G64_LOAD);   // the first use, or the shaders were just reset: a shadow is not left out for a frame
+        depth.awaitLoad();
+    });
+}
+
 void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
     IMaterialVar* var = sr::shadowedMaterialVar(*materialOf(shadow));
     if (!var) return;
@@ -262,20 +270,6 @@ void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
     else if (shown && (var != shadowedVar_ || change != shadowedChange_)) materialOf(shadow)->ReportVarChanged(var);
     shadowedVar_ = var;
     shadowedChange_ = change;
-}
-
-void* StudioServices::depthMaterial(void* handle, bool colour) {
-    Material& mesh = *materialOf(handle);
-    if ((mesh.translucentNow() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
-    const sr::DepthMaterialKind kind = sr::depthMaterialKind(mesh, colour);
-    Material* depth = depthMaterials_[static_cast<size_t>(kind.index())];
-    if (!depth) return nullptr;
-    if (depth->loadPending()) {     // the first use, or the shaders were just reset: a shadow is not left out for a frame
-        depth->requestLoad(G64_LOAD);
-        depth->awaitLoad();
-    }
-    sr::lendDepthVars(mesh, *depth, kind);
-    return depth;
 }
 
 void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }

@@ -18,6 +18,7 @@
 #include "matrix_layout.h"
 #include "pixel_size.h"
 #include "material.h"
+#include "var_block.h"
 
 namespace g64ms {
 
@@ -128,6 +129,23 @@ void RenderContext::bindWithoutProxies(IMaterial* material) {
     target->Precache();
     immediate_.bind(*target, materialOf(material));
 }
+
+VarBlock* RenderContext::keepValues(IMaterial* material) {
+    Material* target = drawnMaterial(material);
+    VarBlock* values = VarBlock::capture(*target, textures_);
+    values->changeId = target->GetChangeID();
+    return values;
+}
+
+void RenderContext::bindWithValues(IMaterial* material, VarBlock& values, ITexture* glint) {
+    if (glint) {
+        for (size_t i = 0; i < values.size(); ++i)
+            if (std::strcmp(values.params()[i]->GetName(), "$glint") == 0) values.params()[i]->SetTextureValue(glint);
+    }
+    bindRecorded(*drawnMaterial(material), values.params(), values.changeId, materialOf(material));
+}
+
+void RenderContext::unbindValues(IMaterial* material) { drawnMaterial(material)->setRenderParams(nullptr, 0); }
 
 // Everything a state or draw command reads of the context itself; the shader API's state is copied by the shader API.
 void RenderContext::copyDrawState(const RenderContext& from) {

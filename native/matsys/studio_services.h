@@ -15,7 +15,7 @@
 
 #include "../sr/a2_connect.h"
 #include "../sr/context_stream.h"
-#include "../sr/depth_material.h"
+#include "../sr/depth_materials.h"
 #include "../sr/stream_record.h"
 
 #include "draw_run.h"
@@ -50,13 +50,13 @@ public:
     const std::atomic<uint32_t>* proxyChanges() override;
     void runProxies(void* material, void* proxyData) override;
     bool isTranslucent(void* material) override;
-    void* depthMaterial(void* material, bool colour) override;
     void writeEyeVars(void* material, const sr::EyeVars& vars) override;
     void writeEyeGlint(void* material, sr::TextureHandle glint) override;
     bool holdsDrawState(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
     Ready ready(void* material, const float* color, float alpha, void* lightmap) override;
+    void* depthMaterial(void* behind, int type) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;
@@ -122,7 +122,7 @@ private:
     QueuedRenderContext* context_ = nullptr;
     sr::StudioServiceSet set_{this, this};
     Material* glintMaterial_ = nullptr;
-    std::array<Material*, sr::DepthMaterialKind::kCount> depthMaterials_ = {};
+    sr::DepthMaterials depth_;
     std::vector<BindRecord*> pendingBinds_;     // game thread: prepared since the last slot was reserved
     // Game thread: records and bind lists of slots the render thread has run, for the next draws (a busy view prepares thousands
     // of binds a frame; reusing them keeps those allocations off the game thread).

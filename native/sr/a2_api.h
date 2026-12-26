@@ -158,9 +158,6 @@ public:
     virtual bool bindRunsProxies() const { return false; }
     // As the material stands now: a faded one is translucent whatever its file says.
     virtual bool isTranslucent(void* material) { (void)material; return false; }
-    // The material a mesh of `material` writes its depth with (sr/depth_material.h), with the values it needs of it; `colour` for the
-    // pass that writes depth as a colour. Null when a depth pass leaves the mesh out: blended without an alpha test, or not drawn at all.
-    virtual void* depthMaterial(void* material, bool colour) { (void)material; (void)colour; return nullptr; }
     // The modulation stock writes into the material of every mesh it goes through, drawn or filtered out: $alpha, then $color
     // (studiorender 0x4B2F, 0x4B57). It stays there until something else writes it, and Lua reads it. A null `color` leaves $color.
     // Returns hasProxies.
@@ -187,6 +184,9 @@ public:
         return !hasProxies(material) ? ProxyUse::None : countsProxies(material) ? ProxyUse::Counted : ProxyUse::Repeatable;
     }
     virtual const std::atomic<uint32_t>* proxyChanges() { return nullptr; }
+    // The material a depth pass draws `behind` with, holding what it needs of it (DepthMaterials). `type` is an OverrideType: DepthWrite
+    // or SsaoDepthWrite. Null when the pass leaves the mesh out: blended without an alpha test, or not drawn at all.
+    virtual void* depthMaterial(void* behind, int type) { (void)behind; (void)type; return nullptr; }
     // Whether modulate with these values and setLightmap without a lightmap would change nothing.
     virtual bool holdsDrawState(void* material, const float* color, float alpha) { (void)material; (void)color; (void)alpha; return false; }
     virtual float pixelWidthOfSphere(const float origin[3], float radius) = 0;

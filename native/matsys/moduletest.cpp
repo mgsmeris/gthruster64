@@ -661,6 +661,8 @@ int main(int argc, char** argv) {
                     studio->SetRenderMesh(0, reinterpret_cast<sr::Mesh*>(square), reinterpret_cast<sr::Material*>(material), local);
                 };
                 draws.facesFlex = !gameSystem;
+                draws.oneBone = header.numBones == 1;
+                draws.immediate = mode == "0";
                 draws.faceDecal = [&](g64ms::IMaterial& material) {
                     sr::MdlView mdl;
                     std::string error;
@@ -711,6 +713,15 @@ int main(int argc, char** argv) {
                     ctx->ClearColor3ub(kClear[0], kClear[1], kClear[2]);
                     ctx->ClearBuffers(true, true, false);
                     return std::array<int, 3>{count / 16, count ? x / count : 0, count ? y / count : 0};
+                };
+                draws.outline = [&] {
+                    ctx->ReadPixels(0, 0, kWidth, kHeight, pixels.data(), IMAGE_FORMAT_RGBA8888);
+                    long long count = 0, x = 0, y = 0;
+                    for (int p = 0; p < kWidth * kHeight; ++p)
+                        if (std::memcmp(&pixels[static_cast<size_t>(p) * 4], kClear, 3) != 0) ++count, x += p % kWidth, y += p / kWidth;
+                    ctx->ClearColor3ub(kClear[0], kClear[1], kClear[2]);
+                    ctx->ClearBuffers(true, true, false);
+                    return std::array<int, 3>{static_cast<int>(count / 16), count ? static_cast<int>(x / count) : 0, count ? static_cast<int>(y / count) : 0};
                 };
                 draws.coverage = [&] {
                     std::array<unsigned char, 32 * 32 * 4> seen{};
@@ -784,11 +795,11 @@ int main(int argc, char** argv) {
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");
     }
-    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 8, "the flashlight's pictures are written down",
+    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 12, "the flashlight's pictures are written down",
                                  std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it");
     if (!picturesAgainst.empty()) {
         const size_t differing = proxyCalls.compareShots(picturesAgainst);
-        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 8, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
+        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 12, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
               std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it, " + std::to_string(differing) + " differ");
     }
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");

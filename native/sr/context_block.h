@@ -53,7 +53,7 @@ struct OverrideState {
         OverrideType type;
     };
     // The material one mesh draws with: an override, else the model's own. Under a depth override (types 2 and 3) the
-    // drawer takes a depth material of the renderer in its place (RenderFront::depthMaterial).
+    // drawer takes a depth material of the renderer in its place (RenderFront::depthMaterial), so its result may be null.
     void* pick(int textureIndex, void* modelMaterial) const { return choose(textureIndex, modelMaterial).material; }
     // The same with the kind of override it is; Normal for the model's own material.
     Choice choose(int textureIndex, void* modelMaterial) const {
@@ -66,6 +66,8 @@ struct OverrideState {
         if (!chosen && !writesDepth(type)) return {modelMaterial, OverrideType::Normal};
         return {chosen, type};
     }
+    // Whether nothing of the model's own materials shows: a depth pass draws with their holes and their sway.
+    bool hidesModelMaterials() const { return forced && !writesDepth(forcedType); }
     // The material a typed override stands in front of: the one set for the texture, else the model's own.
     void* behind(int textureIndex, void* modelMaterial) const {
         return textureIndex >= 0 && textureIndex < kIndexed && byIndex[textureIndex] ? byIndex[textureIndex] : modelMaterial;

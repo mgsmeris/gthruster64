@@ -95,6 +95,10 @@ public:
     // Binds `material` for drawing with the variable copies `params` (null: the material's own variables).
     // `bound`: the material the game bound, when it draws with another (a sub-rectangle with its page).
     void bindWithoutProxies(IMaterial* material);   // the studio renderer has run them
+    // A material's variables as they are now, and a bind that draws with them, until unbindValues. `glint`: what its $glint gets, or null.
+    VarBlock* keepValues(IMaterial* material);
+    void bindWithValues(IMaterial* material, VarBlock& values, ITexture* glint);
+    void unbindValues(IMaterial* material);
     void bindRecorded(Material& material, IMaterialVar** params, uint32_t changeId, Material* bound = nullptr);   // `changeId`: of the params
     // Binds the material whose draws are skipped: the game bound one that was still loading.
     void bindHidden() { if (hidden_) immediate_.bind(*hidden_); }

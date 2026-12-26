@@ -6,6 +6,7 @@
 #include "a2_api.h"
 #include "a2_connect.h"
 #include "context_stream.h"
+#include "depth_materials.h"
 #include "geometry_api.h"
 #include "direct_path.h"
 
@@ -17,7 +18,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include "depth_material.h"
 #include "gmod/imaterialsystem.h"
 
 namespace sr {
@@ -34,12 +34,12 @@ public:
     void runProxies(void* material, void* proxyData) override;
     bool bindRunsProxies() const override { return !plainBind_; }
     bool isTranslucent(void* material) override;
-    void* depthMaterial(void* material, bool colour) override;
     void writeEyeVars(void* material, const EyeVars& vars) override;
     void writeEyeGlint(void* material, TextureHandle glint) override;
     bool modulate(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
+    void* depthMaterial(void* behind, int type) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const LightDesc* lights) override;
@@ -66,6 +66,8 @@ private:
     g64ms::IMaterial* glintMaterial() override;
     void uploadGlintImage(TextureHandle texture, const uint8_t* image) override;
 
+    void makeDepthMaterials();
+    void forget(Prepared* prepared) const;
     void adopt(Geometry& geometry) const;
     void pumpPending() const;
     bool takesMorphs();
@@ -79,9 +81,9 @@ private:
     std::vector<Prepared*> pendingBinds_;
     std::vector<std::unique_ptr<uint8_t[]>> frameData_;
     g64ms::IMaterial* glint_ = nullptr;
-    std::array<g64ms::IMaterial*, DepthMaterialKind::kCount> depthMaterials_ = {};   // made when first drawn with
     Prepared* bound_ = nullptr;
-    void* shadow_ = nullptr;   // the material setShadowedMaterial wrote last; only compared
+    void* perMesh_ = nullptr;   // the material setShadowedMaterial or depthMaterial wrote last for a mesh; only compared
+    DepthMaterials depth_;
     struct Saved;
     std::unique_ptr<Saved> saved_;
     mutable std::mutex mutex_;

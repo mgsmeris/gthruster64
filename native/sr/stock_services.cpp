@@ -63,7 +63,8 @@ struct StockFront::Saved {
 struct StockFront::Prepared {
     IMaterial* material;
     void* proxyData;
-    // A shadow's material: what stood behind this bind's mesh, as all binds of a draw are prepared before the first is carried out.
+    void* values = nullptr;   // PlainBind::keepValues, for a material whose values may be another mesh's by the time this one is drawn
+    // The same for the game's material system, of a shadow's material only: what stood behind this bind's mesh, as all binds of a draw are prepared before the first is carried out.
     IMaterialVar* shadowedVar = nullptr;
     IMaterial* shadowed = nullptr;
 };
@@ -99,14 +100,36 @@ StockFront::StockFront(g64ms::IMaterialSystem& system)
     : system_(system), plainBind_(static_cast<const PlainBind*>(system.QueryInterface(kPlainBindName))), gameThread_(std::this_thread::get_id()), saved_(std::make_unique<Saved>()) {}
 
 StockFront::~StockFront() {
-    for (Prepared* prepared : pendingBinds_) delete prepared;
+    for (Prepared* prepared : pendingBinds_) forget(prepared);
+    depth_.release();
     if (glint_) glint_->DecrementReferenceCount();
-    for (IMaterial* depth : depthMaterials_)
-        if (depth) depth->DecrementReferenceCount();
+}
+
+void StockFront::forget(Prepared* prepared) const {
+    if (prepared->values) plainBind_->dropValues(plainBind_->system, prepared->values);
+    delete prepared;
+}
+
+void StockFront::makeDepthMaterials() {
+    if (depth_.made()) return;
+    depth_.make([this](const DepthMaterials::Kind& kind) {
+        auto* tree = new ::KeyValues(DepthMaterials::kShader);
+        kind.keys([tree](const char* key, int value) { tree->SetInt(key, value); });
+        return system_.CreateMaterial(kind.name().c_str(), reinterpret_cast<g64ms::KeyValues*>(tree));
+    });
+}
+
+void* StockFront::depthMaterial(void* behind, int type) {
+    auto& mesh = *static_cast<IMaterial*>(behind);
+    if ((mesh.IsTranslucent() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
+    makeDepthMaterials();
+    perMesh_ = depth_.standFor(mesh, static_cast<OverrideType>(type), [](IMaterial&) {});
+    return perMesh_;
 }
 
 OrderedSlot StockFront::reserveOrdered() {
     pumpPending();
+    makeDepthMaterials();
     auto* slot = new Slot;
     slot->binds = std::move(pendingBinds_);
     pendingBinds_.clear();
@@ -115,7 +138,9 @@ OrderedSlot StockFront::reserveOrdered() {
 
 BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
     auto* prepared = new Prepared{static_cast<IMaterial*>(material), proxyData};
-    if (material == shadow_) {
+    if (plainBind_) {
+        if (material == perMesh_ || prepared->material->HasProxy()) prepared->values = plainBind_->keepValues(plainBind_->system, material);
+    } else if (material == perMesh_) {
         prepared->shadowedVar = shadowedMaterialVar(*prepared->material);
         if (prepared->shadowedVar) prepared->shadowed = prepared->shadowedVar->GetMaterialValue();
     }
@@ -126,21 +151,6 @@ BindToken StockFront::prepareBind(void* material, void* proxyData, bool) {
 bool StockFront::hasProxies(void* material) { return static_cast<IMaterial*>(material)->HasProxy(); }
 void StockFront::runProxies(void* material, void* proxyData) { static_cast<IMaterial*>(material)->CallBindProxy(proxyData); }
 bool StockFront::isTranslucent(void* material) { return static_cast<IMaterial*>(material)->IsTranslucent(); }
-
-void* StockFront::depthMaterial(void* handle, bool colour) {
-    auto& mesh = *static_cast<IMaterial*>(handle);
-    if ((mesh.IsTranslucent() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
-    const DepthMaterialKind kind = depthMaterialKind(mesh, colour);
-    IMaterial*& depth = depthMaterials_[static_cast<size_t>(kind.index())];
-    if (!depth) {
-        auto* tree = new ::KeyValues(DepthMaterialKind::kShader);
-        for (const auto& [key, value] : kind.keys()) tree->SetInt(key, value);
-        depth = system_.CreateMaterial(kind.name().c_str(), reinterpret_cast<g64ms::KeyValues*>(tree));
-        if (!depth) return nullptr;
-    }
-    lendDepthVars(mesh, *depth, kind);
-    return depth;
-}
 
 void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }
 void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
@@ -153,7 +163,7 @@ void StockFront::setLightmap(void* material, void* texture) {
 
 void StockFront::setShadowedMaterial(void* shadow, void* behind) {
     if (IMaterialVar* var = shadowedMaterialVar(*static_cast<IMaterial*>(shadow))) var->SetMaterialValue(cutsShadow(static_cast<IMaterial*>(behind)));
-    shadow_ = shadow;
+    perMesh_ = shadow;
 }
 
 bool StockFront::modulate(void* handle, const float* color, float alpha) {
@@ -187,7 +197,7 @@ SubStream* StockFront::openSubStream(OrderedSlot slotId) {
 void StockFront::closeSubStream(SubStream* stream) {
     Slot* slot = &static_cast<OpenStream*>(stream)->slot();
     slot->stream.reset();
-    for (Prepared* prepared : slot->binds) delete prepared;
+    for (Prepared* prepared : slot->binds) forget(prepared);
     delete slot;
     ++frame_;
     frameData_.clear();
@@ -199,6 +209,7 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
     bound_ = prepared;
     saved_->vars.clear();
     saved_->colorChanged = false;
+    if (prepared->values) return plainBind_->bind(plainBind_->system, &context, material, prepared->values, constants.glint);
     // The proxies come after the modulation, which modulate has written.
     if (constants.modulated() && !material->HasProxy()) {
         material->GetColorModulation(&saved_->color[0], &saved_->color[1], &saved_->color[2]);
@@ -237,11 +248,12 @@ void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const 
         }
     }
     if (prepared->shadowedVar) prepared->shadowedVar->SetMaterialValue(prepared->shadowed);
-    if (plainBind_) plainBind_->bind(&context, material);
+    if (plainBind_) plainBind_->bind(plainBind_->system, &context, material, nullptr, nullptr);
     else context.Bind(material, prepared->proxyData);
 }
 
 void StockFront::unbind(g64ms::IMatRenderContext&) {
+    if (bound_ && bound_->values) plainBind_->unbind(plainBind_->system, bound_->material);
     if (saved_->colorChanged && bound_) {
         bound_->material->ColorModulate(saved_->color[0], saved_->color[1], saved_->color[2]);
         bound_->material->AlphaModulate(saved_->alpha);

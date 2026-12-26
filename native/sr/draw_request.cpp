@@ -332,7 +332,8 @@ StudioDrawer::Entered StudioDrawer::readyMaterial(const ContextBlock& block, con
             entered.ran = true;   // the next mesh leaves another in the same material
         }
         if (choice.type != OverrideType::BuildShadows) {
-            entered.material = behind ? front_.depthMaterial(behind, choice.type == OverrideType::SsaoDepthWrite) : nullptr;
+            entered.material = behind ? front_.depthMaterial(behind, static_cast<int>(choice.type)) : nullptr;
+            entered.ran = true;   // the next mesh may copy its values into the same one
             return entered;
         }
     }
