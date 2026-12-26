@@ -123,7 +123,7 @@ public:
     virtual void setColorModulation(const float rgba[4]) = 0;
     virtual void setModelMatrix(const BoneMatrix& matrix) = 0;                 // a model with one bone
     virtual void setBonePalette(const BoneMatrix* bones, int count) = 0;       // all bones of the draw, copied
-    virtual void setBoneMap(const uint16_t* slotToBone, int count) = 0;        // palette slot -> bone; count 0 is the identity
+    virtual void setBoneMap(const uint16_t* slotToBone, int count) = 0;        // palette slot -> bone; count 0: every bone in the slot of its number
     virtual void setNumBoneWeights(int count) = 0;
     virtual void drawGeometry(GeometryHandle geometry, uint32_t baseVertex, uint32_t firstIndex, uint32_t indexCount) = 0;
     // One active flex of a group of the geometry: the weight stage's result for the GPU to accumulate (docs 3.5, flex.h).

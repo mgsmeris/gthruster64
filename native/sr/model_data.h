@@ -25,7 +25,7 @@ namespace sr {
 
 constexpr int kStockHardwareBones = 53;          // constant slots for bone matrices (stock refuses slots above 0x34)
 constexpr uint16_t kNoPalette = 0xFFFF;          // a rigid model: one matrix, no palette
-constexpr int kMinHardwareBones = 9;             // three vertices of three bones each must fit one palette
+constexpr int kMinHardwareBones = 10;            // three vertices of three bones each must fit one palette, behind slot 0
 
 struct BuildOptions {
     int hardwareBones = kStockHardwareBones;     // palette size; a test lowers it to force the restriping on every skinned model
@@ -33,10 +33,9 @@ struct BuildOptions {
     PaletteOrder paletteOrder = PaletteOrder::Sequential;   // see model_restrip.h; Sequential draws every triangle in the .vtx's order
 };
 
-// slot -> model bone. A palette whose slot i holds bone i is the identity: no per-draw map is needed.
+// slot -> model bone. Slot 0 is the .vtx's (model_restrip.h), the vertices name the others.
 struct BonePalette {
     std::vector<uint16_t> bones;
-    bool identity = false;
 };
 
 struct DrawRange {

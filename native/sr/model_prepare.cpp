@@ -343,7 +343,7 @@ private:
             plan.trianglePalette.assign(triangleCount, 0);
             plan.triangleWeightClass.assign(triangleCount, 1);
         } else {
-            planPalettes(groupBones_.data(), triangles_.data(), triangleCount, out_->numBones, hardwareBones_, paletteOrder_, &plan);
+            planPalettes(groupBones_.data(), triangles_.data(), triangleFirstBone_.data(), triangleCount, out_->numBones, hardwareBones_, paletteOrder_, &plan);
         }
 
         LodData& lod = *context.lod;
@@ -404,8 +404,10 @@ private:
 
     bool collectTriangles(const VtxStripGroup& group, const VtxIndex* indices) {
         triangles_.clear();
+        triangleFirstBone_.clear();
         const auto addList = [&](int first, int count) {
             for (int i = 0; i + 2 < count; i += 3) {
+                triangleFirstBone_.push_back(firstBone_);
                 triangles_.push_back(indices[first + i].value);
                 triangles_.push_back(indices[first + i + 1].value);
                 triangles_.push_back(indices[first + i + 2].value);
@@ -419,10 +421,12 @@ private:
             const VtxStrip* strip = vtx_.strip(group, s);
             if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
                 return fail("a strip's indices do not fit its group");
+            loadFirstBone(*strip);
             if (strip->flags & kStripTriStrip) {
                 for (int i = 0; i + 2 < strip->numIndices; ++i) {
                     const uint16_t a = indices[strip->indexOffset + i].value, b = indices[strip->indexOffset + i + 1].value, c = indices[strip->indexOffset + i + 2].value;
                     if (a == b || b == c || a == c) continue;
+                    triangleFirstBone_.push_back(firstBone_);
                     triangles_.push_back(a);
                     triangles_.push_back(i & 1 ? c : b);
                     triangles_.push_back(i & 1 ? b : c);
@@ -434,13 +438,18 @@ private:
         return true;
     }
 
+    // The bone the strip puts in slot 0, as stock carries its changes out (0x114E3). It stays there until another strip does.
+    void loadFirstBone(const VtxStrip& strip) {
+        const VtxBoneStateChange* changes = vtx_.boneStateChanges(strip);
+        for (int i = 0; changes && i < strip.numBoneStateChanges && changes[i].newBoneId >= 0; ++i)
+            if (changes[i].hardwareId == 0 && changes[i].newBoneId < out_->numBones) firstBone_ = static_cast<uint16_t>(changes[i].newBoneId);
+    }
+
     uint16_t internPalette(const std::vector<uint16_t>& bones) {
         const auto found = paletteIds_.find(bones);
         if (found != paletteIds_.end()) return found->second;
         BonePalette palette;
         palette.bones = bones;
-        palette.identity = true;
-        for (size_t i = 0; i < bones.size(); ++i) palette.identity = palette.identity && bones[i] == i;
         const uint16_t id = static_cast<uint16_t>(out_->palettes.size());
         out_->palettes.push_back(std::move(palette));
         paletteIds_.emplace(bones, id);
@@ -458,7 +467,7 @@ private:
             const uint16_t paletteId = rigid_ ? kNoPalette : internPalette(plan.palettes[p]);
             if (!rigid_) {
                 std::fill(slotOfBone.begin(), slotOfBone.end(), -1);
-                for (size_t slot = 0; slot < plan.palettes[p].size(); ++slot) slotOfBone[plan.palettes[p][slot]] = static_cast<int32_t>(slot);
+                for (size_t slot = 1; slot < plan.palettes[p].size(); ++slot) slotOfBone[plan.palettes[p][slot]] = static_cast<int32_t>(slot);
             }
             std::fill(remap_.begin(), remap_.end(), -1);
             remap_.resize(groupVertices_.size(), -1);
@@ -553,6 +562,8 @@ private:
     std::vector<VertexBones> groupBones_;
     std::vector<uint16_t> groupMeshVertex_;
     std::vector<uint16_t> triangles_;
+    std::vector<uint16_t> triangleFirstBone_;
+    uint16_t firstBone_ = 0;
     std::vector<int32_t> remap_;
     uint32_t firstFlexOfGroup_ = 0;
 };

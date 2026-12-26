@@ -430,5 +430,6 @@ static_assert(sizeof(VtxVertex) == 9 && sizeof(VtxStripGroup) == 25 && sizeof(Vt
               sizeof(VtxHeader) == 36 && sizeof(VtxIndex) == 2 && alignof(VtxIndex) == 1, "SDK compile of optimize.h");
 
 enum VtxStripFlag : uint8_t { kStripTriList = 1, kStripTriStrip = 2 };
+enum VtxStripGroupFlag : uint8_t { kStripGroupFlexed = 1, kStripGroupHardwareSkinned = 2, kStripGroupDeltaFlexed = 4 };
 
 }   // namespace sr

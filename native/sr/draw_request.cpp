@@ -40,7 +40,7 @@ const BoneMatrix* posedBones(RenderFront& front, const HardwareModel& model, con
     return posed;
 }
 
-// Which bone map the sub-stream currently holds: none set yet means the identity.
+// Which bone map the sub-stream currently holds: none set yet means every bone in the slot of its number.
 constexpr uint32_t kIdentityMap = 0xFFFFFFFFu;
 constexpr BoneMatrix kIdentityBone = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
 
@@ -113,12 +113,12 @@ void recordMeshes(const DrawRequest& request, SubStream& stream, MeshCursor* cur
                         cursor->weights = range.weightClass;
                         stream.setNumBoneWeights(cursor->weights);
                     }
-                    const BonePalette* palette = range.palette == kNoPalette ? nullptr : &model.palettes[range.palette];
-                    const uint32_t wanted = !palette || palette->identity ? kIdentityMap : range.palette;
-                    if (wanted != cursor->map) {
-                        cursor->map = wanted;
-                        if (wanted == kIdentityMap) stream.setBoneMap(nullptr, 0);
-                        else stream.setBoneMap(palette->bones.data(), static_cast<int>(palette->bones.size()));
+                    if (range.palette == kNoPalette) {
+                        setIdentityMap(stream, cursor);
+                    } else if (range.palette != cursor->map) {
+                        cursor->map = range.palette;
+                        const std::vector<uint16_t>& bones = model.palettes[range.palette].bones;
+                        stream.setBoneMap(bones.data(), static_cast<int>(bones.size()));
                     }
                 }
                 stream.drawGeometry(handle, range.baseVertex, range.firstIndex, range.indexCount);

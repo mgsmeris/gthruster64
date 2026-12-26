@@ -379,7 +379,7 @@ private:
         t_->palettes += data_.palettes.size();
         t_->maxPalettes = std::max(t_->maxPalettes, data_.palettes.size());
         for (const BonePalette& palette : data_.palettes) {
-            if (palette.bones.size() > static_cast<size_t>(hardwareBones_) && bones > hardwareBones_) {
+            if (palette.bones.size() > static_cast<size_t>(hardwareBones_)) {
                 ++t_->structureFailures;
                 note("structure", "palette larger than the hardware");
                 return false;
@@ -391,9 +391,7 @@ private:
                     return false;
                 }
         }
-        bool anyNonIdentity = false;
-        for (const BonePalette& palette : data_.palettes) anyNonIdentity = anyNonIdentity || !palette.identity;
-        if (anyNonIdentity) ++t_->modelsWithPalettes;
+        if (std::any_of(data_.palettes.begin(), data_.palettes.end(), [&](const BonePalette& palette) { return palette.bones.size() != static_cast<size_t>(bones) + 1; })) ++t_->modelsWithPalettes;
 
         for (int l = data_.rootLod; l < data_.numLods; ++l) {
             const LodData& lod = data_.lods[static_cast<size_t>(l)];
@@ -543,12 +541,15 @@ private:
 
     // The weight stage and the accumulate against a second reading of the .mdl's flex records, in double precision:
     // the sums of the position deltas of a random pose must agree mesh by mesh. (A model whose vertices are
-    // duplicated across palettes would count some deltas twice, so only identity-palette models are compared.)
+    // duplicated across palettes, or strip groups, would count some deltas twice, so only models with one range for every group are
+    // compared that also fit one palette.)
     void checkFlexAccumulation() {
         const MdlHeader& header = m_.mdl.header();
         if (header.numFlexDesc <= 0 || data_.flexRecords.empty()) return;
-        for (const BonePalette& palette : data_.palettes)
-            if (!palette.identity) return;
+        if (data_.numBones >= hardwareBones_) return;
+        for (const LodData& lod : data_.lods)
+            for (const GroupData& group : lod.groups)
+                if (group.numRanges > 1) return;
         std::uniform_real_distribution<float> dist(-0.2f, 1.2f);
         std::vector<float> current(static_cast<size_t>(header.numFlexDesc)), delayed(current.size());
         for (size_t i = 0; i < current.size(); ++i) {
@@ -726,7 +727,7 @@ private:
     // A model that needs several palettes must still draw its triangles in the order of the one-palette build, which is
     // the .vtx's order (alpha-blended meshes depend on it). Also counts what the greedy fit would have saved.
     void checkTriangleOrder() {
-        if (data_.numBones <= hardwareBones_) return;
+        if (data_.numBones < hardwareBones_) return;
         BuildOptions reference;
         reference.hardwareBones = 256;
         ModelData whole;
@@ -1078,7 +1079,7 @@ int main(int argc, char** argv) {
         printf("  vertices %llu source -> %llu built (%.3fx), %zu geometries, %.1f MB vertex data, %.1f MB index data\n", static_cast<unsigned long long>(t.sourceVertices),
                static_cast<unsigned long long>(t.builtVertices), t.sourceVertices ? static_cast<double>(t.builtVertices) / static_cast<double>(t.sourceVertices) : 0.0, t.geometries,
                static_cast<double>(t.vertexBytes) / 1048576.0, static_cast<double>(t.indexBytes) / 1048576.0);
-        printf("  %zu models with a non-identity palette, %zu palettes, at most %zu in a model; %zu tristrips, %zu odd weight sums, %zu mesh ids out of file order\n",
+        printf("  %zu models with more bones than a palette holds, %zu palettes, at most %zu in a model; %zu tristrips, %zu odd weight sums, %zu mesh ids out of file order\n",
                t.modelsWithPalettes, t.palettes, t.maxPalettes, t.tristrips, t.weightSumOdd, t.meshIdMismatches);
         printf("  build %.3f ms per model (single thread), publish %.3f ms; worst skin error %.2e, worst compressed normal %.2f deg\n",
                t.models ? 1000.0 * t.buildSeconds / static_cast<double>(t.models) : 0.0, t.models ? 1000.0 * t.finishSeconds / static_cast<double>(t.models) : 0.0, t.worstSkinError,

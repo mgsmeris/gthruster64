@@ -109,6 +109,8 @@ private:
     bool bound_ = false;
     std::vector<BoneMatrix> palette_;
     std::vector<uint16_t> boneMap_;       // empty: slot i is bone i
+    static constexpr uint16_t kNotLoaded = 0xFFFE;
+    std::vector<uint16_t> loadedBones_;   // slot -> the bone of the palette it has: only the changes are loaded
     bool bonesDirty_ = false;
     bool matrixPushed_ = false;
     bool flashlightOn_ = false;

@@ -217,11 +217,13 @@ void ContextStream::setModelMatrix(const BoneMatrix& matrix) {
     matrix3x4_t model;
     std::memcpy(&model, &matrix, sizeof model);
     context_.LoadMatrix(model);
+    if (!loadedBones_.empty()) loadedBones_[0] = kNotLoaded;   // the model matrix is the first bone too
 }
 
 void ContextStream::setBonePalette(const BoneMatrix* bones, int count) {
     palette_.assign(bones, bones + count);
     boneMap_.clear();
+    loadedBones_.clear();
     bonesDirty_ = true;
 }
 
@@ -269,6 +271,9 @@ void ContextStream::loadBones() {
     for (size_t slot = 0; slot < slots; ++slot) {
         const size_t bone = boneMap_.empty() ? slot : boneMap_[slot];
         if (bone >= palette_.size()) continue;
+        if (loadedBones_.size() <= slot) loadedBones_.resize(slots, kNotLoaded);
+        if (loadedBones_[slot] == bone) continue;
+        loadedBones_[slot] = static_cast<uint16_t>(bone);
         matrix3x4_t matrix;
         std::memcpy(&matrix, &palette_[bone], sizeof matrix);
         context_.LoadBoneMatrix(static_cast<int>(slot), matrix);
