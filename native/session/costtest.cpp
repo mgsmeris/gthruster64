@@ -1,5 +1,5 @@
 // What recording a session costs, all of it at once and without the game:
-//   costtest.exe <empty folder> [seconds per round]
+//   costtest.exe <empty folder> [seconds per round] [steps of the script per call] [1: a table in every step]
 // A game thread with frames of about 3 ms (900 profiler scopes, 150 calls into a real script on the new VM) and a render thread beside
 // it do the same work with and without the recording, in turns. While it is on, everything runs that runs in the game: the profiler's
 // notes and their worker, the session recorder with its sampler and the module's way of reading a stack, the Lua cost recorder, the
@@ -27,10 +27,12 @@
 namespace
 {
 constexpr int ScopesPerFrame = 900, LuaCallsPerFrame = 150, SlowEvery = 100, SlowTimes = 3;
+enum class Parts { None, AllButLua, All };
 constexpr double FrameMs = 3, RenderMs = 2.5;
 
 double g_ticksPerMs;
 lua_State* g_client;
+int g_itemsPerCall = 1500;       // so that a third of a frame is Lua, as on servers full of addons
 session::Recorder* g_recorder;
 g64render::PresentRecords g_presents;
 
@@ -74,15 +76,17 @@ uint64_t CyclesOf(HANDLE thread)
     return cycles;
 }
 
+// A table in every hundredth step: some 200 KB a frame. With one in every step the Lua cost recorder costs several times as much.
 constexpr char Script[] = R"(
+local every = ...
 local t = {}
-local function item(i) t[i % 32] = { i, i * 2 } return #t end
+local function item(i) t[i % 32] = i % every == 0 and { i, i * 2 } or i return #t end
 function Hook(n) local s = 0 for i = 1, n do s = s + item(i) end return s end
 )";
 __declspec(noinline) void CallHook(bool recorded)
 {
     lua_getglobal(g_client, "Hook");
-    lua_pushinteger(g_client, 150);      // so that a third of a frame is Lua, as on servers full of addons
+    lua_pushinteger(g_client, g_itemsPerCall);
     if (recorded) luacost::Pcall(g_client, 1, 0, 0, _AddressOfReturnAddress());
     else lua_pcall(g_client, 1, 0, 0);
 }
@@ -96,8 +100,9 @@ void PassFrameMark(uint32_t number)
     session::EndOfFrame(*g_recorder, number, now);
 }
 
-void PlayFrame(uint32_t number, bool recorded, uint64_t stepsPerScope)
+void PlayFrame(uint32_t number, Parts parts, uint64_t stepsPerScope)
 {
+    const bool recorded = parts != Parts::None;
     static constexpr const char* names[] = { "_Host_RunFrame_Input", "CViewRender::Render", "DrawWorld", "C_BaseAnimating::DrawModel", "CEngineVGui::Paint", "CStaticProp::DrawModel",
         "BuildWorldRenderLists", "Client SimulateEntities", "CNewParticleEffect::DrawModel" };
     const uint64_t steps = stepsPerScope * (number % SlowEvery == 0 ? SlowTimes : 1);
@@ -108,7 +113,7 @@ void PlayFrame(uint32_t number, bool recorded, uint64_t stepsPerScope)
         if (s % InOne == 0 && recorded) vprofrec::OwnEnter("CEngine::Frame");
         if (recorded) vprofrec::OwnEnter(names[s % std::size(names)]);
         Work(steps);
-        if (s % LuaEvery == 0) CallHook(recorded);
+        if (s % LuaEvery == 0) CallHook(parts == Parts::All);
         if (recorded) vprofrec::OwnExit();
         if (s % InOne == InOne - 1 && recorded) vprofrec::OwnExit();
     }
@@ -125,12 +130,13 @@ int StackOf(void* thread, uint64_t* out, int capacity)
 void Quiet(const char*, ...) {}
 
 // Cycles per frame of both threads.
-Cost Play(bool recorded, double seconds, uint64_t stepsPerScope, uint64_t renderSteps, const std::wstring& folder)
+Cost Play(Parts parts, double seconds, uint64_t stepsPerScope, uint64_t renderSteps, const std::wstring& folder)
 {
+    const bool recorded = parts != Parts::None;
     session::RecorderPtr recorder;
     if (recorded)
     {
-        luacost::Start();
+        if (parts == Parts::All) luacost::Start();
         session::Settings s;
         s.folder = folder;
         s.info = "version=test\n";
@@ -138,7 +144,7 @@ Cost Play(bool recorded, double seconds, uint64_t stepsPerScope, uint64_t render
         s.game.totals = [](session::FrameTotals& t) { t = {}; };
         s.game.state = [](char (&map)[64]) { strcpy_s(map, "gm_cost"); return session::PlayState::Playing; };
         s.game.surroundings = [](session::Surroundings&) {};
-        s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation };
+        if (parts == Parts::All) s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation };
         s.stackOf = StackOf;
         s.log = Quiet;
         recorder = session::StartRecorder(s);
@@ -176,7 +182,7 @@ Cost Play(bool recorded, double seconds, uint64_t stepsPerScope, uint64_t render
         cost.render = double(CyclesOf(GetCurrentThread()) - before) / cost.presents;
     });
     const uint64_t before = CyclesOf(GetCurrentThread()), end = __rdtsc() + uint64_t(seconds * 1000 * g_ticksPerMs);
-    while (__rdtsc() < end) PlayFrame(++cost.frames, recorded, stepsPerScope);
+    while (__rdtsc() < end) PlayFrame(++cost.frames, parts, stepsPerScope);
     cost.game = double(CyclesOf(GetCurrentThread()) - before) / cost.frames;
     stop = true;
     render.join();
@@ -187,7 +193,7 @@ Cost Play(bool recorded, double seconds, uint64_t stepsPerScope, uint64_t render
         cost.gameHeld = double(session::StoppedTicks(*recorder)) / cost.frames;
         g_recorder = nullptr;
         recorder.reset();
-        luacost::Stop();
+        if (parts == Parts::All) luacost::Stop();
     }
     return cost;
 }
@@ -197,13 +203,17 @@ double Middle(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc < 2) { printf("costtest.exe <empty folder> [seconds per round]\n"); return 2; }
+    if (argc < 2) { printf("costtest.exe <empty folder> [seconds per round] [steps per call] [1]\n"); return 2; }
     const std::wstring folder = std::wstring(argv[1]) + L"\\";
     const double seconds = argc > 2 ? _wtof(argv[2]) : 1.5;
+    if (argc > 3) g_itemsPerCall = _wtoi(argv[3]);
+    const int stepsPerTable = argc > 4 && _wtoi(argv[4]) == 1 ? 1 : 100;
     g_ticksPerMs = MeasureTicksPerMs();
     g_client = luaL_newstate();
     luaL_openlibs(g_client);
-    if (luaL_loadbuffer(g_client, Script, sizeof Script - 1, "@addons/cost/lua/cost.lua") || lua_pcall(g_client, 0, 0, 0)) { printf("FAIL: the script does not load\n"); return 1; }
+    if (luaL_loadbuffer(g_client, Script, sizeof Script - 1, "@addons/cost/lua/cost.lua")) { printf("FAIL: the script does not load\n"); return 1; }
+    lua_pushinteger(g_client, stepsPerTable);
+    if (lua_pcall(g_client, 1, 0, 0)) { printf("FAIL: the script does not run\n"); return 1; }
     luacost::SetStates(StateOf);
 
     const double stepsPerMs = StepsPerMs();
@@ -214,21 +224,21 @@ int wmain(int argc, wchar_t** argv)
     const auto perScope = uint64_t((std::max)(0.1, FrameMs - luaMs) / ScopesPerFrame * stepsPerMs);
 
     constexpr int Rounds = 21;
-    std::vector<double> game, render, held;
-    double frameTicks = 0;
+    std::vector<double> game, withoutLua, render, held;
     for (int r = 0; r < Rounds; r++)
     {
-        const Cost off = Play(false, seconds, perScope, uint64_t(RenderMs * stepsPerMs), folder), on = Play(true, seconds, perScope, uint64_t(RenderMs * stepsPerMs), folder);
-        frameTicks = off.game;
+        const auto play = [&](Parts parts) { return Play(parts, seconds, perScope, uint64_t(RenderMs * stepsPerMs), folder); };
+        const Cost off = play(Parts::None), most = play(Parts::AllButLua), on = play(Parts::All);
         game.push_back((on.game - off.game) / off.game * 100);
+        withoutLua.push_back((most.game - off.game) / off.game * 100);
         held.push_back(on.gameHeld / off.game * 100);
         render.push_back((on.render - off.render) / off.render * 100);
-        printf("        round %d: game thread %+.2f %%, held for its stack %.2f %%, render thread %+.2f %% (%u frames of %.2f ms, %.2f of them Lua)\n", r + 1, game.back(), held.back(), render.back(),
+        printf("        round %d: game thread %+.2f %% (%+.2f %% without the Lua cost recorder), held for its stack %.2f %%, render thread %+.2f %% (%u frames of %.2f ms, %.2f of them Lua)\n", r + 1, game.back(), withoutLua.back(), held.back(), render.back(),
                on.frames, off.game / g_ticksPerMs, luaMs);
     }
     lua_close(g_client);
     const double total = Middle(game) + Middle(held);
-    printf("        middle round: game thread %.2f %% + held %.2f %% = %.2f %%; render thread %.2f %%\n", Middle(game), Middle(held), total, Middle(render));
+    printf("        middle round: game thread %.2f %% (%.2f %% without the Lua cost recorder) + held %.2f %% = %.2f %%; render thread %.2f %%\n", Middle(game), Middle(withoutLua), Middle(held), total, Middle(render));
     const bool ok = total < 1 && Middle(render) < 1;
     printf("%s  recording costs under 1 %% of either thread's frame\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

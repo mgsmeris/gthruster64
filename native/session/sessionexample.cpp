@@ -245,7 +245,7 @@ int wmain(int argc, wchar_t** argv)
     s.game.state = [](char (&map)[64]) { strcpy_s(map, "rp_example"); return g_state; };
     s.game.surroundings = [](session::Surroundings& out)
     {
-        out.tickRate = 22; out.pingMs = uint32_t(Around(38)); out.players = uint32_t(19 + 8 * std::sin(g_seconds / 17)); out.maxPlayers = 128;
+        out.pingMs = uint32_t(Around(38)); out.players = uint32_t(19 + 8 * std::sin(g_seconds / 17)); out.maxPlayers = 128;
         out.entities = uint32_t(Around(1450, 0.03)); out.npcs = 6; out.props = 640; out.place[0] = int32_t(g_seconds / 6); out.place[1] = -7;
         out.luaHeapBytes = (310ull + uint64_t(g_seconds) % 40) << 20;
         strcpy_s(out.address, "192.0.2.1:27015");
@@ -257,6 +257,7 @@ int wmain(int argc, wchar_t** argv)
     const session::RecorderPtr recorder = session::StartRecorder(s);
     g_recorder = recorder.get();
     session::SetRenderer(*recorder, { TakePresents, TakePasses });
+    session::Refuse(*recorder, session::Source::TickRate, "the client's clock is not the one of the known build");      // to show how a report says so
     g_totals.renderThread = GetThreadId(render.native_handle());
 
     vprofrec::g_observer = { session::ClassifyScope,
