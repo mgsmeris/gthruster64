@@ -141,6 +141,14 @@ ITexture* ShaderUtil::morphTexture(StandardTextureId_t id) {
     return name ? heldTexture(id == TEXTURE_MORPH_ACCUMULATOR ? morphAccumulator_ : morphWeights_, name, kRenderTargetGroup) : nullptr;
 }
 
+// The textures held came from the services so far and go with them.
+void ShaderUtil::setTextures(TextureServices* textures) {
+    if (textures == textures_) return;
+    for (std::atomic<ITexture*>* held : {&shadowNoise_, &identityLightwarp_, &morphAccumulator_, &morphWeights_})
+        if (ITexture* texture = held->exchange(nullptr); texture && textures_) textures_->release(texture);
+    textures_ = textures;
+}
+
 // Loaded on the first bind and kept with one reference: these are bound for every flashlight or flexed draw, and a load per
 // bind would look the name up, under the texture library's lock, and take a reference each time. Two threads binding first both load; one keeps its reference.
 ITexture* ShaderUtil::heldTexture(std::atomic<ITexture*>& slot, const char* name, const char* group) {

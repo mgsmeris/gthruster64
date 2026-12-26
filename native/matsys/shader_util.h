@@ -79,7 +79,7 @@ public:
     void setColorCorrection(IColorCorrectionSystem* system) { colorCorrection_ = system; }
     IColorCorrectionSystem* colorCorrection() const { return colorCorrection_; }
     // Where the standard textures come from that are files or have a name of their own.
-    void setTextures(TextureServices* textures) { textures_ = textures; }
+    void setTextures(TextureServices* textures);
     // What TEXTURE_FRAME_BUFFER_FULL_TEXTURE_0 and _1 bind (stock 0x34A48); null: they bind nothing. Not owned, as in stock.
     static constexpr int kFrameBufferCopies = 2;
     void setFrameBufferCopy(int index, ITexture* texture) { if (index >= 0 && index < kFrameBufferCopies) frameBufferCopies_[index] = texture; }
