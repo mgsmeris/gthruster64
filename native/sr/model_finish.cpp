@@ -171,6 +171,7 @@ void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryServi
     desc.vertexCount = output->blob.vertexCount;
     desc.indexCount = output->blob.indexCount;
     desc.indexOffset = output->blob.indexOffset;
+    desc.nearest = job.lod == data.rootLod;
     for (const BlobGroup& placed : output->blob.groups) addRangeMorphs(lod, data.flexRecords, placed, output->blob, &desc.morphs);
     output->vertexBytes = output->blob.indexOffset;
     output->indexBytes = output->blob.bytes.size() - output->blob.indexOffset;

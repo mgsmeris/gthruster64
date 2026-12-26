@@ -549,7 +549,7 @@ void StudioServices::createGeometryOnRenderThread(void* executor, void* argument
     for (const sr::RangeMorph& range : desc.morphs) {
         IMorph* morph = sr::createRangeMorph(context, range);
         geometry->morphs.push_back(morph);
-        if (morph) context.prepareMorph(*morph);
+        if (morph && desc.nearest) context.prepareMorph(*morph);
     }
 }
 

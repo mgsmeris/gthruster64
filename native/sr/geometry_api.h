@@ -42,6 +42,8 @@ struct GeometryDesc {
     uint32_t vertexCount = 0, indexCount = 0;
     size_t indexOffset = 0;          // byte offset of the 16-bit indices in the blob
     std::vector<RangeMorph> morphs;  // the ranges of flexed groups
+    bool nearest = false;            // the level of detail of a model that is near: its morphs are made ready when it loads. They are large, some
+                                     // megabytes for a face, and most models are never drawn in the other levels
 };
 
 class GeometryService {

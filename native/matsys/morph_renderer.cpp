@@ -263,6 +263,7 @@ void MorphRenderer::drawMorph(int position, Morph& morph, std::span<const int> a
     Gpu& gpu = static_cast<Gpu&>(*morph.gpu());
     // A morph drawn in the frame it was made in: without them the model would show its face unflexed for that frame.
     if (!gpu.uploaded) {
+        gpu.material->Precache();
         textures_.finishUploads(gpu.delta);
         textures_.finishUploads(gpu.sideSpeed);
         gpu.uploaded = true;

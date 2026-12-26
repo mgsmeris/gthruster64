@@ -85,15 +85,21 @@ public:
         if (header.numFlexDesc > 0) {
             studio_.ForcedMaterialOverride(reinterpret_cast<sr::Material*>(plain_), sr::OverrideType::Normal);
             for (; warmUps_ > 0; --warmUps_) picture(nullptr), screen_.nextFrame();
-            flexed = true;
-            const Picture first = picture(nullptr);
-            screen_.nextFrame();
-            const Picture later = picture(nullptr);
-            flexed = false;
-            const Picture still = picture(nullptr);
+            // Also in the next level of detail, whose morphs are made at that draw.
+            for (int lod = hardware.rootLod; lod < (std::min)(hardware.rootLod + 2, hardware.numLods); ++lod) {
+                info.lod = lod;
+                flexed = true;
+                const Picture first = picture(nullptr);
+                screen_.nextFrame();
+                const Picture later = picture(nullptr);
+                flexed = false;
+                const Picture still = picture(nullptr);
+                const size_t apart = differing(first, later), moved = differing(later, still);
+                check_(apart == 0 && moved > 0, "the first flexed draw of a model has its flexes",
+                       name + ", level " + std::to_string(lod) + ": " + std::to_string(apart) + " pixels differ from the next, the flexes change " + std::to_string(moved));
+            }
+            info.lod = 0;
             studio_.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
-            const size_t apart = differing(first, later), moved = differing(later, still);
-            check_(apart == 0 && moved > 0, "the first flexed draw of a model has its flexes", name + ": " + std::to_string(apart) + " pixels differ from the next, the flexes change " + std::to_string(moved));
         }
         flexed = header.numFlexDesc > 0;
         picture(decals);   // the first use loads the materials: our material system has their textures a frame later
