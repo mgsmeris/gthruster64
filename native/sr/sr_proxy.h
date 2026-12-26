@@ -148,8 +148,10 @@ inline bool LoadModel(void* s, void* hdr, void* vtx, StudioHardwareData* hw) {
     c.b(first ? hdr : nullptr, first ? static_cast<size_t>(static_cast<const MdlHeader*>(hdr)->length) : 0);
     size_t vtxBytes = 0;
     if (first && vtx) {
+        MdlView mdl;
         VtxView view;
-        if (view.open(vtx, ByteView::kUnbounded, nullptr)) vtxBytes = view.extent();
+        if (mdl.open(hdr, static_cast<size_t>(static_cast<const MdlHeader*>(hdr)->length), nullptr) && view.open(vtx, ByteView::kUnbounded, mdl, nullptr))
+            vtxBytes = view.extent();
     }
     c.b(first && vtxBytes ? vtx : nullptr, vtxBytes);
     c.h(hw).i(hw ? hw->rootLod : 0);

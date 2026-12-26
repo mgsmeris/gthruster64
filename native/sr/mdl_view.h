@@ -128,9 +128,15 @@ struct VtxStats {
     int64_t vertices = 0, indices = 0;
 };
 
+// A strip group and a strip have eight more bytes in the .vtx of a version 49 model, unless the file fits the old layout: tools write
+// that version with either one. The game's test for it is studiorender.dll 0x61DA0.
 class VtxView {
 public:
-    bool open(const void* data, size_t size, std::string* error);
+    // `mdl` is the model the file belongs to: its version, its root LOD and its meshes decide the layout.
+    bool open(const void* data, size_t size, const MdlView& mdl, std::string* error);
+
+    // Whether strip groups and strips have the old, short layout.
+    bool shortLayout() const { return groupBytes_ == sizeof(VtxStripGroup); }
 
     const VtxHeader& header() const { return *header_; }
     const ByteView& bytes() const { return bytes_; }
@@ -140,6 +146,8 @@ public:
     const VtxModelLod* lod(const VtxModel& model, int index) const;
     const VtxMesh* mesh(const VtxModelLod& lod, int index) const;
     const VtxStripGroup* stripGroup(const VtxMesh& mesh, int index) const;
+    // How many strips of the group the game loads: all of them, or none when it refuses the group (0x640C0).
+    int stripCount(const VtxStripGroup& group) const;
     const VtxStrip* strip(const VtxStripGroup& group, int index) const;
     const VtxVertex* vertices(const VtxStripGroup& group) const;
     const VtxIndex* indices(const VtxStripGroup& group) const;
@@ -153,8 +161,13 @@ public:
     size_t extent() const;
 
 private:
+    bool fitsShortLayout(const MdlView& mdl) const;
+    bool fitsShortLayout(const VtxMesh& mesh) const;
+
     ByteView bytes_;
     const VtxHeader* header_ = nullptr;
+    int64_t groupBytes_ = sizeof(VtxStripGroup), stripBytes_ = sizeof(VtxStrip);
+    bool checksStripFlags_ = false;
 };
 
 }   // namespace sr

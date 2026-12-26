@@ -296,8 +296,11 @@ size_t VvdView::extent() const {
 // ---------------------------------------------------------------------------------------------------------------
 // .vtx
 
-bool VtxView::open(const void* data, size_t size, std::string* error) {
+bool VtxView::open(const void* data, size_t size, const MdlView& mdl, std::string* error) {
     bytes_ = ByteView(data, size);
+    groupBytes_ = sizeof(VtxStripGroup);
+    stripBytes_ = sizeof(VtxStrip);
+    checksStripFlags_ = false;
     header_ = bytes_.one<VtxHeader>(0);
     if (!header_) {
         setError(error, "vtx: header does not fit");
@@ -306,6 +309,60 @@ bool VtxView::open(const void* data, size_t size, std::string* error) {
     if (header_->version != kVtxVersion) {
         setError(error, describe("vtx: version %d", header_->version));
         return false;
+    }
+    if (header_->numLods < 1 || header_->numLods > kMaxLods) {
+        setError(error, describe("vtx: %d LODs", header_->numLods));
+        return false;
+    }
+    if (mdl.header().version > kLastShortVtxVersion && !fitsShortLayout(mdl)) {
+        groupBytes_ += kVtxTopologyBytes;
+        stripBytes_ += kVtxTopologyBytes;
+        checksStripFlags_ = true;
+    }
+    return true;
+}
+
+// Read with the short strides: the groups' data lies in the order of the groups, and the strips of each group follow each other's indices.
+bool VtxView::fitsShortLayout(const MdlView& mdl) const {
+    const MdlHeader& header = mdl.header();
+    for (int l = std::min<int>(header.rootLod, header_->numLods - 1); l < header_->numLods; ++l) {
+        for (int b = 0; b < header.numBodyParts; ++b) {
+            const MdlBodyPart* mdlBodyPart = mdl.bodyPart(b);
+            const VtxBodyPart* bodyPartEntry = bodyPart(b);
+            if (!mdlBodyPart || !bodyPartEntry) return false;
+            for (int m = 0; m < mdlBodyPart->numModels; ++m) {
+                const MdlModel* mdlModel = mdl.model(*mdlBodyPart, m);
+                const VtxModel* modelEntry = model(*bodyPartEntry, m);
+                const VtxModelLod* lodEntry = modelEntry ? lod(*modelEntry, l) : nullptr;
+                if (!mdlModel || !lodEntry) return false;
+                for (int k = 0; k < mdlModel->numMeshes; ++k) {
+                    const VtxMesh* meshEntry = mesh(*lodEntry, k);
+                    if (!meshEntry || !fitsShortLayout(*meshEntry)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool VtxView::fitsShortLayout(const VtxMesh& mesh) const {
+    int32_t vertOffset = 0, indexOffset = 0, stripOffset = 0;
+    for (int g = 0; g < mesh.numStripGroups; ++g) {
+        const VtxStripGroup* group = stripGroup(mesh, g);
+        if (!group || group->numVerts < 0 || group->numStrips < 0) return false;
+        if (group->vertOffset < vertOffset || group->indexOffset < indexOffset || group->stripOffset < stripOffset) return false;
+        vertOffset = group->vertOffset;
+        indexOffset = group->indexOffset;
+        stripOffset = group->stripOffset;
+    }
+    for (int g = 0; g < mesh.numStripGroups; ++g) {
+        const VtxStripGroup* group = stripGroup(mesh, g);
+        int64_t firstIndex = 0;
+        for (int s = 0; s < group->numStrips; ++s) {
+            const VtxStrip* stripEntry = strip(*group, s);
+            if (!stripEntry || stripEntry->indexOffset != firstIndex) return false;
+            firstIndex += stripEntry->numIndices;
+        }
     }
     return true;
 }
@@ -332,12 +389,23 @@ const VtxMesh* VtxView::mesh(const VtxModelLod& lod, int index) const {
 
 const VtxStripGroup* VtxView::stripGroup(const VtxMesh& mesh, int index) const {
     if (index < 0 || index >= mesh.numStripGroups) return nullptr;
-    return bytes_.one<VtxStripGroup>(bytes_.offsetOf(&mesh) + mesh.stripGroupOffset + int64_t{index} * sizeof(VtxStripGroup));
+    return bytes_.one<VtxStripGroup>(bytes_.offsetOf(&mesh) + mesh.stripGroupOffset + int64_t{index} * groupBytes_);
+}
+
+// The game looks for tristrips in the long layout with the stride of the short one. What it reads there decides, so that is read here too.
+int VtxView::stripCount(const VtxStripGroup& group) const {
+    if (!checksStripFlags_) return group.numStrips;
+    const int64_t firstFlags = bytes_.offsetOf(&group) + group.stripOffset + static_cast<int64_t>(offsetof(VtxStrip, flags));
+    for (int s = 0; s < group.numStrips; ++s) {
+        const uint8_t* flags = bytes_.one<uint8_t>(firstFlags + int64_t{s} * sizeof(VtxStrip));
+        if (!flags || *flags > kStripTriList) return 0;
+    }
+    return group.numStrips;
 }
 
 const VtxStrip* VtxView::strip(const VtxStripGroup& group, int index) const {
     if (index < 0 || index >= group.numStrips) return nullptr;
-    return bytes_.one<VtxStrip>(bytes_.offsetOf(&group) + group.stripOffset + int64_t{index} * sizeof(VtxStrip));
+    return bytes_.one<VtxStrip>(bytes_.offsetOf(&group) + group.stripOffset + int64_t{index} * stripBytes_);
 }
 
 const VtxVertex* VtxView::vertices(const VtxStripGroup& group) const {
@@ -396,7 +464,7 @@ std::string VtxView::validate(const MdlView& mdl, VtxStats* stats) const {
                         for (int i = 0; i < group->numIndices; ++i)
                             if (groupIndices[i].value >= group->numVerts)
                                 return describe("strip group %d/%d/%d/%d/%d: index %d is %u of %d vertices", b, m, l, k, g, i, groupIndices[i].value, group->numVerts);
-                        for (int s = 0; s < group->numStrips; ++s) {
+                        for (int s = 0, strips = stripCount(*group); s < strips; ++s) {
                             const VtxStrip* stripEntry = strip(*group, s);
                             if (!stripEntry) return describe("strip %d/%d/%d/%d/%d/%d does not fit", b, m, l, k, g, s);
                             ++counted.strips;
@@ -437,13 +505,13 @@ size_t VtxView::extent() const {
                 for (int k = 0; k < lodEntry->numMeshes; ++k) {
                     const VtxMesh* meshEntry = mesh(*lodEntry, k);
                     if (!meshEntry) continue;
-                    reach(meshEntry, meshEntry->stripGroupOffset + int64_t{meshEntry->numStripGroups} * sizeof(VtxStripGroup));
+                    reach(meshEntry, meshEntry->stripGroupOffset + int64_t{meshEntry->numStripGroups} * groupBytes_);
                     for (int g = 0; g < meshEntry->numStripGroups; ++g) {
                         const VtxStripGroup* group = stripGroup(*meshEntry, g);
                         if (!group) continue;
                         reach(group, group->vertOffset + int64_t{group->numVerts} * sizeof(VtxVertex));
                         reach(group, group->indexOffset + int64_t{group->numIndices} * sizeof(VtxIndex));
-                        reach(group, group->stripOffset + int64_t{group->numStrips} * sizeof(VtxStrip));
+                        reach(group, group->stripOffset + int64_t{group->numStrips} * stripBytes_);
                         for (int s = 0; s < group->numStrips; ++s) {
                             const VtxStrip* stripEntry = strip(*group, s);
                             if (stripEntry) reach(stripEntry, stripEntry->boneStateChangeOffset + int64_t{stripEntry->numBoneStateChanges} * sizeof(VtxBoneStateChange));

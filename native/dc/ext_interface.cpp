@@ -13,6 +13,7 @@ public:
     bool WaitIdle(int timeoutMs) override { return modelCache().waitIdle(timeoutMs); }
     void SetMapName(const char* name) override { modelCache().setMapName(name); }
     void SetWarmListDirectory(const char* directory) override { modelCache().setWarmListDirectory(directory); }
+    void GetFileSizes(const void* studioHdr, const void* vtx, FileSizes* sizes) override { *sizes = modelCache().fileSizes(studioHdr, vtx); }
 };
 
 }   // namespace

@@ -62,6 +62,8 @@ class ModelBuild : public std::enable_shared_from_this<ModelBuild> {
 public:
     // True once the worker finished reading the files (successfully or not); finish() has something to do from then on.
     bool prepared() const { return stage_.load(std::memory_order_acquire) >= Stage::Prepared; }
+    // Whether the .vtx has the short strip groups; known once prepared.
+    bool shortVtxLayout() const { return vtx_.shortLayout(); }
 
 private:
     friend class ModelBuildService;

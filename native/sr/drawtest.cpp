@@ -50,7 +50,7 @@ std::vector<std::unique_ptr<Published>> publishModels(const PackLibrary& library
         VvdView vvd;
         ModelData data;
         if (!model->mdl.open(model->files.mdl.data(), model->files.mdl.size(), &error) || !vvd.open(model->files.vvd.data(), model->files.vvd.size(), &error) ||
-            !model->vtx.open(model->files.vtx.data(), model->files.vtx.size(), &error) || !prepareModel(model->mdl, vvd, model->vtx, BuildOptions{}, &data, &error))
+            !model->vtx.open(model->files.vtx.data(), model->files.vtx.size(), model->mdl, &error) || !prepareModel(model->mdl, vvd, model->vtx, BuildOptions{}, &data, &error))
             continue;
         FinishResult result;
         if (!finishModel(model->mdl, std::move(data), materials, geometry, &model->hardware, &result, &error)) continue;

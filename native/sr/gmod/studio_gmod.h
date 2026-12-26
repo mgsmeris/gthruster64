@@ -210,6 +210,8 @@ constexpr uint32_t kVvdId = 0x56534449;        // "IDSV"
 constexpr uint32_t kVvdThinId = 0x56434449;    // "IDCV": vertex data compressed in memory, refused by stock
 constexpr int32_t kVvdVersion = 4;
 constexpr int32_t kVtxVersion = 7;
+constexpr int32_t kLastShortVtxVersion = 48;   // of the .mdl: a later one may have the long strip groups and strips
+constexpr int64_t kVtxTopologyBytes = 8;       // what the long ones have more: a count and an offset nothing reads
 constexpr int kMaxLods = 8;                    // MAX_NUM_LODS
 constexpr int kMaxBonesPerVertex = 3;
 

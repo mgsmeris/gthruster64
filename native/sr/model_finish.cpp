@@ -27,17 +27,18 @@ std::string joinPath(const char* directory, const char* name) {
 // (the error material) and, to get the warning printed, looks every directory up again with complaints on (063100).
 // Material errors do not create a material of their own: the model keeps the error material.
 MaterialInfo resolveTexture(const MdlView& mdl, MaterialSource& source, int texture) {
-    const char* name = mdl.textureName(texture);
+    const auto text = [](const char* found) { return found ? found : ""; };   // null when it lies outside the file
+    const char* name = text(mdl.textureName(texture));
     MaterialInfo info;
     if (mdl.header().flags & kHeaderObsoleteMaterials) return source.findMaterial(kObsoleteMaterial);
     if (mdl.header().numCdTextures == 0) return source.findMaterial(name);
     for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) {
-        info = source.findMaterial(joinPath(mdl.cdTexture(dir), name).c_str());
+        info = source.findMaterial(joinPath(text(mdl.cdTexture(dir)), name).c_str());
         if (!info.isError && info.material) break;
     }
     if (info.isError || !info.material) {
         const std::string prefix = std::string(mdl.name()) + " : ";
-        for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) source.reportMissing(joinPath(mdl.cdTexture(dir), name).c_str(), prefix.c_str());
+        for (int dir = 0; dir < mdl.header().numCdTextures; ++dir) source.reportMissing(joinPath(text(mdl.cdTexture(dir)), name).c_str(), prefix.c_str());
     }
     return info;
 }
@@ -148,7 +149,8 @@ std::vector<GeometryJob> planGeometry(const MdlView& mdl, const ModelData& data,
             VertexFormat requested = 0;
             for (int family = 0; family < header.numSkinFamilies; ++family) {
                 const int16_t* row = mdl.skinFamily(family);
-                const int texture = row ? row[lod.groups[g].textureSlot] : 0;
+                const int slot = lod.groups[g].textureSlot;
+                const int texture = row && slot >= 0 && slot < header.numSkinRef ? row[slot] : 0;
                 if (texture >= 0 && texture < header.numTextures) requested |= infos[static_cast<size_t>(texture)].vertexFormat;
             }
             byFormat[completeFormat(requested, skinned)].push_back(g);

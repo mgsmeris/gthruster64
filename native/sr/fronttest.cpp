@@ -703,7 +703,7 @@ public:
 
 class FakeFiles final : public ModelFileSource {
 public:
-    bool inputs(const void* studioHdr, const void*, PrepareInputs* out) override {
+    bool inputs(const void* studioHdr, const void*, size_t, PrepareInputs* out) override {
         const auto found = files.find(studioHdr);
         if (found == files.end()) return false;
         const ModelFiles& model = *found->second;

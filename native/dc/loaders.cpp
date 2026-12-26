@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace g64dc {
 
@@ -370,7 +371,9 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
                 built = job->builtOk;
             } else {
                 const Block* header = e.types[static_cast<int>(DataType::StudioHdr)].block.get();
+                const std::vector<uint8_t>* outer = std::exchange(loadingVtx_, &job->result);   // the renderer may ask for other data, which can load too
                 built = callHost<bool>(studioRender_, kStudioRenderLoadModel, header->bytes.data(), job->result.data(), &block->hardware);
+                loadingVtx_ = outer;
             }
             ok = acceptHardware(built, *block);
             block->accountedBytes = job->result.size();   // the mesh files stand for the renderer's footprint, which only it knows
@@ -623,23 +626,41 @@ void MdlCache::touchAllData(MdlHandle handle) {
 // ---------------------------------------------------------------------------------------------
 // VStudioDataCache005
 
-void* MdlCache::cacheVertexData(const void* studioHdr) {
-    if (!studioHdr) return nullptr;
-    const ByteView view(studioHdr, hdr::Size);
-    const int32_t hdr2 = view.i32(hdr::Studiohdr2Index);
+namespace {
+
+// The handle the cache wrote into a header it loaded.
+MdlHandle handleOf(const void* studioHdr) {
+    const int32_t hdr2 = ByteView(studioHdr, hdr::Size).i32(hdr::Studiohdr2Index);
     uint64_t handle = kInvalidMdlHandle;
     if (hdr2 > 0) std::memcpy(&handle, static_cast<const uint8_t*>(studioHdr) + hdr2 + hdr2::CacheHandle, sizeof handle);
-    if (handle >= kInvalidMdlHandle) return nullptr;
-    return const_cast<void*>(getData(static_cast<MdlHandle>(handle), DataType::Vertexes, 0, true));
+    return handle < kInvalidMdlHandle ? static_cast<MdlHandle>(handle) : kInvalidMdlHandle;
+}
+
+}   // namespace
+
+void* MdlCache::cacheVertexData(const void* studioHdr) {
+    const MdlHandle handle = studioHdr ? handleOf(studioHdr) : kInvalidMdlHandle;
+    return handle == kInvalidMdlHandle ? nullptr : const_cast<void*>(getData(handle, DataType::Vertexes, 0, true));
+}
+
+ext::IG64DataCache::FileSizes MdlCache::fileSizes(const void* studioHdr, const void* vtx) const {
+    ext::IG64DataCache::FileSizes sizes;
+    const MdlHandle handle = studioHdr ? handleOf(studioHdr) : kInvalidMdlHandle;
+    if (const Entry* e = handle == kInvalidMdlHandle ? nullptr : entry(handle)) {
+        const Block* header = e->types[static_cast<int>(DataType::StudioHdr)].block.get();
+        const Block* vertexes = e->types[static_cast<int>(DataType::Vertexes)].block.get();
+        if (header && header->bytes.data() == studioHdr) sizes.header = header->bytes.size();
+        if (vertexes) sizes.vertexes = vertexes->bytes.size();
+    }
+    if (loadingVtx_ && loadingVtx_->data() == vtx) sizes.vtx = loadingVtx_->size();
+    return sizes;
 }
 
 bool MdlCache::verifyHeaders(const void* studioHdr) {
     if (!studioHdr) return false;
     const ByteView view(studioHdr, hdr::Size);
-    const int32_t hdr2 = view.i32(hdr::Studiohdr2Index);
-    uint64_t handle = kInvalidMdlHandle;
-    if (hdr2 > 0) std::memcpy(&handle, static_cast<const uint8_t*>(studioHdr) + hdr2 + hdr2::CacheHandle, sizeof handle);
-    Entry* e = handle < kInvalidMdlHandle ? entry(static_cast<MdlHandle>(handle)) : nullptr;
+    const MdlHandle handle = handleOf(studioHdr);
+    Entry* e = handle == kInvalidMdlHandle ? nullptr : entry(handle);
     if (!e) return false;
     const std::string modelName = e->errorModel ? "models/error.mdl" : e->name;
     const int checksum = view.i32(hdr::Checksum);

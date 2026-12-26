@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
         VtxView vtx;
         ModelData data;
         if (!mdl.open(files.mdl.data(), files.mdl.size(), &error) || !vvd.open(files.vvd.data(), files.vvd.size(), &error) ||
-            !vtx.open(files.vtx.data(), files.vtx.size(), &error) || !prepareModel(mdl, vvd, vtx, BuildOptions(), &data, &error) || mdl.header().numBones > kMaxStudioBones) {
+            !vtx.open(files.vtx.data(), files.vtx.size(), mdl, &error) || !prepareModel(mdl, vvd, vtx, BuildOptions(), &data, &error) || mdl.header().numBones > kMaxStudioBones) {
             ++skipped;
             continue;
         }

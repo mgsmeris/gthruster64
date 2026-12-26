@@ -91,7 +91,7 @@ public:
         const void* vvdBytes = dataCache_ ? callSlot<void*>(dataCache_, kDataCacheCacheVertexData, studioHdr) : nullptr;
         if (!studioHdr || !vtxData || !vvdBytes) return false;
         const size_t mdlBytes = static_cast<const MdlHeader*>(studioHdr)->length;
-        if (!mdl.open(studioHdr, mdlBytes, nullptr) || !vtx.open(vtxData, ByteView::kUnbounded, nullptr) ||
+        if (!mdl.open(studioHdr, mdlBytes, nullptr) || !vtx.open(vtxData, ByteView::kUnbounded, mdl, nullptr) ||
             !vvd.open(vvdBytes, ByteView::kUnbounded, nullptr))
             return false;
 

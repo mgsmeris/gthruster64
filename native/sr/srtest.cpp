@@ -80,7 +80,7 @@ void testViews(const sr::PackLibrary& library) {
     std::string error;
     check(mdl.open(files.mdl.data(), files.mdl.size(), &error) && mdl.validate(nullptr).empty(), "mdl opens and validates", error);
     check(vvd.open(files.vvd.data(), files.vvd.size(), &error) && vvd.validate(nullptr).empty(), "vvd opens and validates", error);
-    check(vtx.open(files.vtx.data(), files.vtx.size(), &error) && vtx.validate(mdl, nullptr).empty(), "vtx opens and validates", error);
+    check(vtx.open(files.vtx.data(), files.vtx.size(), mdl, &error) && vtx.validate(mdl, nullptr).empty(), "vtx opens and validates", error);
     check(vtx.extent() == files.vtx.size() && vvd.extent() <= files.vvd.size(), "extents follow the files' own offsets");
 
     // Each mutation must be refused, by open() or by validate(), never read past the buffer.
@@ -92,7 +92,7 @@ void testViews(const sr::PackLibrary& library) {
         VtxView t;
         bool bad = !m.open(copy.mdl.data(), copy.mdl.size(), nullptr) || !m.validate(nullptr).empty();
         bad = bad || !v.open(copy.vvd.data(), copy.vvd.size(), nullptr) || !v.validate(nullptr).empty();
-        bad = bad || !t.open(copy.vtx.data(), copy.vtx.size(), nullptr) || !t.validate(m, nullptr).empty();
+        bad = bad || !t.open(copy.vtx.data(), copy.vtx.size(), m, nullptr) || !t.validate(m, nullptr).empty();
         bad = bad || v.header().checksum != m.header().checksum;     // the three files must belong together
         check(bad, what);
     };
@@ -359,7 +359,7 @@ void testIntentRealModel(const sr::PackLibrary& library) {
     VvdView vvd;
     VtxView vtx;
     check(mdl.open(files.mdl.data(), files.mdl.size(), nullptr) && vvd.open(files.vvd.data(), files.vvd.size(), nullptr) &&
-          vtx.open(files.vtx.data(), files.vtx.size(), nullptr), "male_01 opens");
+          vtx.open(files.vtx.data(), files.vtx.size(), mdl, nullptr), "male_01 opens");
 
     // LOD 0 vertices after the fixups.
     int64_t rawCount = 0;

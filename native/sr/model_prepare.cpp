@@ -44,6 +44,7 @@ public:
     bool run(std::string* error) {
         error_ = error;
         const MdlHeader& header = mdl_.header();
+        if (header.numTextures < 0 || header.numSkinRef < 0) return fail(format("%d textures, %d skin slots", header.numTextures, header.numSkinRef));
         if (vvd_.header().checksum != header.checksum || vtx_.header().checksum != header.checksum) return fail("the three files do not share a checksum");
         if (header.numBones < 1 || header.numBones > kBoneIdLimit) return fail(format("%d bones", header.numBones));
         if (!source_.open(vvd_, error)) return false;
@@ -392,12 +393,13 @@ private:
         for (size_t i = 0; i < groupVertices_.size(); ++i) addFlexesOf(flexes, groupMeshVertex_[i], static_cast<uint32_t>(i), &lod->decalFlexDeltas);
         data->numDecalFlexDeltas = static_cast<uint32_t>(lod->decalFlexDeltas.size()) - data->firstDecalFlexDelta;
         std::stable_sort(lod->decalFlexDeltas.begin() + data->firstDecalFlexDelta, lod->decalFlexDeltas.end(), byRecord);
-        for (int s = 0; s < group.numStrips; ++s) {
+        for (int s = 0, strips = vtx_.stripCount(group); s < strips; ++s) {
             const VtxStrip* strip = vtx_.strip(group, s);
             if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
                 return fail("a strip's indices do not fit its group");
             appendDecalStripTriangles((strip->flags & kStripTriStrip) != 0, indices + strip->indexOffset, strip->numIndices, &lod->decalIndices);
         }
+        dropTrianglesOutside(group.numVerts, data->firstDecalIndex, &lod->decalIndices);
         data->decalIndexCount = static_cast<uint32_t>(lod->decalIndices.size()) - data->firstDecalIndex;
         return true;
     }
@@ -405,19 +407,13 @@ private:
     bool collectTriangles(const VtxStripGroup& group, const VtxIndex* indices) {
         triangles_.clear();
         triangleFirstBone_.clear();
-        const auto addList = [&](int first, int count) {
-            for (int i = 0; i + 2 < count; i += 3) {
-                triangleFirstBone_.push_back(firstBone_);
-                triangles_.push_back(indices[first + i].value);
-                triangles_.push_back(indices[first + i + 1].value);
-                triangles_.push_back(indices[first + i + 2].value);
-            }
+        // A damaged file can name vertices the group does not have.
+        const auto add = [&](uint16_t a, uint16_t b, uint16_t c) {
+            if (std::max({a, b, c}) >= group.numVerts) return;
+            triangleFirstBone_.push_back(firstBone_);
+            triangles_.insert(triangles_.end(), {a, b, c});
         };
-        if (group.numStrips == 0) {
-            addList(0, group.numIndices);
-            return true;
-        }
-        for (int s = 0; s < group.numStrips; ++s) {
+        for (int s = 0, strips = vtx_.stripCount(group); s < strips; ++s) {
             const VtxStrip* strip = vtx_.strip(group, s);
             if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group.numIndices)
                 return fail("a strip's indices do not fit its group");
@@ -426,13 +422,12 @@ private:
                 for (int i = 0; i + 2 < strip->numIndices; ++i) {
                     const uint16_t a = indices[strip->indexOffset + i].value, b = indices[strip->indexOffset + i + 1].value, c = indices[strip->indexOffset + i + 2].value;
                     if (a == b || b == c || a == c) continue;
-                    triangleFirstBone_.push_back(firstBone_);
-                    triangles_.push_back(a);
-                    triangles_.push_back(i & 1 ? c : b);
-                    triangles_.push_back(i & 1 ? b : c);
+                    if (i & 1) add(a, c, b);
+                    else add(a, b, c);
                 }
             } else {
-                addList(strip->indexOffset, strip->numIndices);
+                const VtxIndex* list = indices + strip->indexOffset;
+                for (int i = 0; i + 2 < strip->numIndices; i += 3) add(list[i].value, list[i + 1].value, list[i + 2].value);
             }
         }
         return true;

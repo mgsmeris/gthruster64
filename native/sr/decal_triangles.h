@@ -5,6 +5,7 @@
 #pragma once
 #include "gmod/studio_gmod.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -26,6 +27,18 @@ inline void appendDecalStripTriangles(bool triangleStrip, const VtxIndex* indice
         out->push_back(indices[i + 1].value);
         out->push_back(indices[i + 2].value);
     }
+}
+
+// Takes out the triangles, from the one at `first`, that name a vertex their group does not have: a damaged file can hold them.
+inline void dropTrianglesOutside(int numVertices, size_t first, std::vector<uint16_t>* triangles) {
+    size_t kept = first;
+    for (size_t i = first; i + 2 < triangles->size(); i += 3) {
+        const uint16_t* triangle = triangles->data() + i;
+        if (std::max({triangle[0], triangle[1], triangle[2]}) >= numVertices) continue;
+        std::copy_n(triangle, 3, triangles->data() + kept);
+        kept += 3;
+    }
+    triangles->resize(kept);
 }
 
 }   // namespace sr

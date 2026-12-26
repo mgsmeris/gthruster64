@@ -9,7 +9,7 @@ std::shared_ptr<ModelBuild> ModelBuildService::prepare(const PrepareInputs& inpu
         using Stage = ModelBuild::Stage;
         const PrepareInputs& in = build->inputs_;
         const bool ok = build->mdl_.open(in.mdl.get(), in.mdlSize, &build->error_) && build->vvd_.open(in.vvd.get(), in.vvdSize, &build->error_) &&
-                        build->vtx_.open(in.vtx.get(), in.vtxSize, &build->error_) &&
+                        build->vtx_.open(in.vtx.get(), in.vtxSize, build->mdl_, &build->error_) &&
                         prepareModel(build->mdl_, build->vvd_, build->vtx_, in.options, &build->data_, &build->error_);
         build->stage_.store(ok ? Stage::Prepared : Stage::PreparingFailed, std::memory_order_release);
     });

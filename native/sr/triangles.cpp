@@ -145,16 +145,14 @@ bool buildTriangleGeometry(const MdlView& mdl, const VvdView& vvd, const VtxView
                         const VtxIndex* indices = group ? vtx.indices(*group) : nullptr;
                         if (!group || (group->numVerts && !groupVertices) || (group->numIndices && !indices)) return (*error = "a strip group does not fit", false);
                         groupTriangles.clear();
-                        for (int s = 0; s < group->numStrips; ++s) {
+                        for (int s = 0, strips = vtx.stripCount(*group); s < strips; ++s) {
                             const VtxStrip* strip = vtx.strip(*group, s);
                             if (!strip || strip->numIndices < 0 || strip->indexOffset < 0 || int64_t{strip->indexOffset} + strip->numIndices > group->numIndices)
                                 return (*error = "a strip's indices do not fit its group", false);
                             appendDecalStripTriangles((strip->flags & kStripTriStrip) != 0, indices + strip->indexOffset, strip->numIndices, &groupTriangles);
                         }
-                        for (const uint16_t index : groupTriangles) {
-                            if (index >= group->numVerts) return (*error = "an index lies outside its strip group", false);
-                            built.lodIndices[static_cast<size_t>(lod)].push_back(groupVertices[index].origMeshVertId);
-                        }
+                        dropTrianglesOutside(group->numVerts, 0, &groupTriangles);
+                        for (const uint16_t index : groupTriangles) built.lodIndices[static_cast<size_t>(lod)].push_back(groupVertices[index].origMeshVertId);
                     }
                 }
             }

@@ -16,11 +16,16 @@
 #include "model_finish.h"
 #include "sr_fake_geometry.h"
 
+#define NOMINMAX
+#include <windows.h>
+#undef near
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <string>
 #include <cstdio>
 #include <cstring>
@@ -1045,7 +1050,7 @@ Totals runPass(const PackLibrary& library, const std::vector<std::string>& paths
                 if (!library.loadModel(paths[i], model.files) || model.files.vtx.empty() || model.files.vvd.empty()) continue;
                 std::string error;
                 if (!model.mdl.open(model.files.mdl.data(), model.files.mdl.size(), &error) || !model.vvd.open(model.files.vvd.data(), model.files.vvd.size(), &error) ||
-                    !model.vtx.open(model.files.vtx.data(), model.files.vtx.size(), &error))
+                    !model.vtx.open(model.files.vtx.data(), model.files.vtx.size(), model.mdl, &error))
                     continue;
                 ModelTest(model, hardwareBones, static_cast<unsigned>(i) * 2654435761u + 1, &local).run();
             }
@@ -1058,6 +1063,146 @@ Totals runPass(const PackLibrary& library, const std::vector<std::string>& paths
 }
 
 }   // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// The long layout of strip groups and strips, which no model of the game's packs has
+
+// The file with every strip group and strip rewritten eight bytes longer, behind the old ones, each group's data behind its strips.
+std::vector<uint8_t> withLongGroups(std::vector<uint8_t> file) {
+    const auto append = [&file](size_t bytes) {
+        const size_t at = file.size();
+        file.resize(at + bytes);
+        return at;
+    };
+    const auto read = [&file]<class T>(size_t at, T* value) { std::memcpy(value, file.data() + at, sizeof(T)); };
+    const auto write = [&file]<class T>(size_t at, const T& value) { std::memcpy(file.data() + at, &value, sizeof(T)); };
+    const auto distance = [](size_t from, size_t to) { return static_cast<int32_t>(static_cast<int64_t>(to) - static_cast<int64_t>(from)); };
+    VtxHeader header;
+    read(0, &header);
+    for (int b = 0; b < header.numBodyParts; ++b) {
+        const size_t partAt = static_cast<size_t>(header.bodyPartOffset) + b * sizeof(VtxBodyPart);
+        VtxBodyPart part;
+        read(partAt, &part);
+        for (int m = 0; m < part.numModels; ++m) {
+            const size_t modelAt = partAt + part.modelOffset + m * sizeof(VtxModel);
+            VtxModel model;
+            read(modelAt, &model);
+            for (int l = 0; l < model.numLods; ++l) {
+                const size_t lodAt = modelAt + model.lodOffset + l * sizeof(VtxModelLod);
+                VtxModelLod lod;
+                read(lodAt, &lod);
+                for (int k = 0; k < lod.numMeshes; ++k) {
+                    const size_t meshAt = lodAt + lod.meshOffset + k * sizeof(VtxMesh);
+                    VtxMesh mesh;
+                    read(meshAt, &mesh);
+                    const size_t oldGroups = meshAt + mesh.stripGroupOffset, groups = append((sizeof(VtxStripGroup) + kVtxTopologyBytes) * mesh.numStripGroups);
+                    mesh.stripGroupOffset = distance(meshAt, groups);
+                    write(meshAt, mesh);
+                    for (int g = 0; g < mesh.numStripGroups; ++g) {
+                        const size_t oldAt = oldGroups + g * sizeof(VtxStripGroup), groupAt = groups + g * (sizeof(VtxStripGroup) + kVtxTopologyBytes);
+                        VtxStripGroup group;
+                        read(oldAt, &group);
+                        const size_t oldStrips = oldAt + group.stripOffset, strips = append((sizeof(VtxStrip) + kVtxTopologyBytes) * group.numStrips);
+                        for (int s = 0; s < group.numStrips; ++s) {
+                            const size_t oldStrip = oldStrips + s * sizeof(VtxStrip), stripAt = strips + s * (sizeof(VtxStrip) + kVtxTopologyBytes);
+                            VtxStrip strip;
+                            read(oldStrip, &strip);
+                            strip.boneStateChangeOffset += distance(stripAt, oldStrip);
+                            write(stripAt, strip);
+                        }
+                        const auto move = [&](int32_t* offset, size_t bytes) {
+                            const size_t to = append(bytes);
+                            std::memcpy(file.data() + to, file.data() + oldAt + *offset, bytes);
+                            *offset = distance(groupAt, to);
+                        };
+                        move(&group.vertOffset, sizeof(VtxVertex) * group.numVerts);
+                        move(&group.indexOffset, sizeof(VtxIndex) * group.numIndices);
+                        group.stripOffset = distance(groupAt, strips);
+                        write(groupAt, group);
+                    }
+                }
+            }
+        }
+    }
+    return file;
+}
+
+template <class T>
+bool sameBytes(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+int testLayouts(const PackLibrary& library) {
+    int failures = 0;
+    const auto check = [&failures](bool ok, const std::string& what) {
+        printf("  %s: %s\n", ok ? "ok  " : "FAIL", what.c_str());
+        failures += !ok;
+    };
+    printf("both layouts of a .vtx\n");
+    int withSeveral = 0;
+    for (const char* name : {"models/humans/group01/male_01.mdl", "models/humans/group01/female_01.mdl", "models/kleiner.mdl"}) {
+        ModelFiles files;
+        if (!library.loadModel(name, files) || files.vtx.empty()) {
+            check(false, std::string(name) + " is there");
+            continue;
+        }
+        BuildOptions options;
+        options.keepDecalGeometry = true;
+        std::string error;
+        const auto build = [&](const std::vector<uint8_t>& vtxFile, VtxView* vtx, ModelData* data) {
+            MdlView mdl;
+            VvdView vvd;
+            return mdl.open(files.mdl.data(), files.mdl.size(), &error) && vvd.open(files.vvd.data(), files.vvd.size(), &error) &&
+                   vtx->open(vtxFile.data(), vtxFile.size(), mdl, &error) && prepareModel(mdl, vvd, *vtx, options, data, &error);
+        };
+        VtxView vtx, later, longer, cut;
+        ModelData data, laterData, longData, cutData;
+        const bool built = build(files.vtx, &vtx, &data);
+        reinterpret_cast<MdlHeader*>(files.mdl.data())->version = kLastShortVtxVersion + 1;
+        check(built && build(files.vtx, &later, &laterData) && later.shortLayout(), std::string(name) + ": a later model with the short layout is read as that");
+        std::vector<uint8_t> longFile = withLongGroups(files.vtx);
+        const bool longBuilt = build(longFile, &longer, &longData);
+        bool same = longBuilt && longData.lods.size() == data.lods.size();
+        size_t strips = 0;
+        for (size_t l = 0; same && l < data.lods.size(); ++l) {
+            const LodData &a = data.lods[l], &b = longData.lods[l];
+            same = sameBytes(a.vertices, b.vertices) && sameBytes(a.indices, b.indices) && sameBytes(a.ranges, b.ranges) && sameBytes(a.decalIndices, b.decalIndices);
+            strips += a.ranges.size();
+        }
+        check(same && !longer.shortLayout() && longer.extent() == longFile.size(),
+              std::string(name) + ": the long layout builds the same model, " + std::to_string(strips) + " ranges " + error);
+        // Every length of the file, some of them: refused or built, never read past its end (the last page after it is not there).
+        for (size_t part = 1; part < 16; ++part) {
+            const size_t size = longFile.size() * part / 16, whole = (size + 0xFFFF) & ~size_t{0xFFFF};
+            auto* pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, whole + 0x10000, MEM_RESERVE, PAGE_NOACCESS));
+            VirtualAlloc(pages, whole, MEM_COMMIT, PAGE_READWRITE);
+            uint8_t* end = pages + whole;
+            const uint8_t* start = static_cast<uint8_t*>(std::memcpy(end - (size & ~size_t{15}), longFile.data(), size & ~size_t{15}));
+            MdlView mdl;
+            VvdView vvd;
+            mdl.open(files.mdl.data(), files.mdl.size(), &error);
+            vvd.open(files.vvd.data(), files.vvd.size(), &error);
+            if (cut.open(start, size & ~size_t{15}, mdl, &error)) prepareModel(mdl, vvd, cut, options, &cutData, &error);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+        // The game looks for tristrips with the short stride in the long layout too, and drops the group when it finds one.
+        const VtxStripGroup* several = nullptr;
+        const VtxModelLod* first = longer.lod(*longer.model(*longer.bodyPart(0), 0), 0);
+        for (int k = 0; k < first->numMeshes && !several; ++k) {
+            const VtxMesh* mesh = longer.mesh(*first, k);
+            for (int g = 0; g < mesh->numStripGroups && !several; ++g)
+                if (const VtxStripGroup* group = longer.stripGroup(*mesh, g); group->numStrips > 1) several = group;
+        }
+        if (!several) continue;
+        ++withSeveral;
+        const int before = longer.stripCount(*several);
+        const size_t flagsOfSecond = static_cast<size_t>(reinterpret_cast<const uint8_t*>(longer.strip(*several, 0)) - longFile.data()) + sizeof(VtxStrip) + offsetof(VtxStrip, flags);
+        longFile[flagsOfSecond] = kStripTriStrip;
+        check(before == several->numStrips && longer.stripCount(*several) == 0, std::string(name) + ": a tristrip flag where the short stride finds it drops the group");
+    }
+    check(withSeveral > 0, "a model has a group of several strips");
+    return failures;
+}
 
 int main(int argc, char** argv) {
     std::string gameDirectory = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
@@ -1081,7 +1226,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    int failures = 0;
+    int failures = testLayouts(library);
     for (const int hardwareBones : {kStockHardwareBones, 12}) {
         const auto start = std::chrono::steady_clock::now();
         const Totals t = runPass(library, paths, hardwareBones, threads);

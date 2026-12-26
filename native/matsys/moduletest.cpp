@@ -194,9 +194,10 @@ std::string fullPath(const char* path) {
 // A square of 2 * half that faces the eye of the pictures, both its sides.
 // Whether a strip group of the model as it is drawn near is not marked for the hardware's skinning.
 bool skinnedOnCpu(const sr::ModelFiles& files) {
+    sr::MdlView mdl;
     sr::VtxView vtx;
     std::string error;
-    if (!vtx.open(files.vtx.data(), files.vtx.size(), &error)) return false;
+    if (!mdl.open(files.mdl.data(), files.mdl.size(), &error) || !vtx.open(files.vtx.data(), files.vtx.size(), mdl, &error)) return false;
     for (int b = 0; const sr::VtxBodyPart* part = vtx.bodyPart(b); ++b)
         for (int m = 0; const sr::VtxModel* model = vtx.model(*part, m); ++m)
             if (const sr::VtxModelLod* lod = vtx.lod(*model, 0))
@@ -237,6 +238,18 @@ std::string option(int argc, char** argv, const char* name, const char* fallback
 }
 
 }   // namespace
+
+// The bones of the model as its file has it: every bone undoes its pose.
+void setRestPose(const std::vector<sr::BonePose>& poses, sr::Matrix3x4* bones) {
+    for (size_t b = 0; b < poses.size(); ++b) {
+        const auto& in = reinterpret_cast<const float(&)[3][4]>(poses[b].poseToBone);
+        auto& out = reinterpret_cast<float(&)[3][4]>(bones[b]);
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) out[r][c] = in[c][r];
+            out[r][3] = -(in[0][r] * in[0][3] + in[1][r] * in[1][3] + in[2][r] * in[2][3]);
+        }
+    }
+}
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -407,7 +420,10 @@ int main(int argc, char** argv) {
     studio->UpdateConfig(studioConfig);
 
     sr::PackLibrary library;
-    library.mount(sr::defaultPacks(root));
+    // Only the models of one folder, for files the game's packs have none like.
+    const std::string folder = option(argc, argv, "folder", "");
+    if (folder.empty()) library.mount(sr::defaultPacks(root));
+    else library.mountFolder(folder);
     if (decalBones || flashlightShadows) {
         parity::DecalBonesTest::Screen screen;
         screen.width = g_width;
@@ -537,7 +553,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> paths = library.modelPaths();
     // Evenly over all of them, so that characters with flexes and eyes, props and weapons are in it.
     std::vector<std::string> chosen;
-    for (size_t i = 0; i < modelCount && !paths.empty(); ++i) chosen.push_back(paths[i * paths.size() / modelCount]);
+    for (size_t i = 0, count = (std::min)(modelCount, paths.size()); i < count; ++i) chosen.push_back(paths[i * paths.size() / count]);
 
     sr::Material* decal = reinterpret_cast<sr::Material*>(system->FindMaterial("decals/blood1_subrect", "Decal textures", true, nullptr));
     parity::ModelColourTest colours;
@@ -580,6 +596,8 @@ int main(int argc, char** argv) {
                     auto& header = *reinterpret_cast<sr::MdlHeader*>(model->files.mdl.data());
                     convertFlexes(model->files.mdl);
                     model->bones.assign(static_cast<size_t>((std::max)(header.numBones, 1)), {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0});
+                    if (sr::MdlView mdl; !folder.empty() && header.numBones > 1 && mdl.open(model->files.mdl.data(), model->files.mdl.size(), nullptr))
+                        setRestPose(sr::readBonePoses(mdl), reinterpret_cast<sr::Matrix3x4*>(model->bones.data()));
                     model->flexes.assign(static_cast<size_t>((std::max)(header.numFlexDesc, 1)), 0.5f);
                     g_models.push_back(std::move(model));
                     Model& placed = *g_models.back();
@@ -743,15 +761,7 @@ int main(int argc, char** argv) {
                         if (const sr::MdlBodyPart* body = mdl.bodyPart(part))
                             if (const sr::MdlModel* first = mdl.model(*body, 0); first && first->numEyeballs > 0) eyeball = mdl.eyeball(*first, 0);
                     if (!eyeball || eyeball->bone < 0 || static_cast<size_t>(eyeball->bone) >= poses.size()) return false;
-                    // As the file has it: every bone undoes its pose.
-                    for (size_t b = 0; b < poses.size(); ++b) {
-                        const auto& in = reinterpret_cast<const float(&)[3][4]>(poses[b].poseToBone);
-                        auto& out = reinterpret_cast<float(&)[3][4]>(bones[b]);
-                        for (int r = 0; r < 3; ++r) {
-                            for (int c = 0; c < 3; ++c) out[r][c] = in[c][r];
-                            out[r][3] = -(in[0][r] * in[0][3] + in[1][r] * in[1][3] + in[2][r] * in[2][3]);
-                        }
-                    }
+                    setRestPose(poses, bones);
                     const auto& bone = reinterpret_cast<const float(&)[3][4]>(bones[eyeball->bone]);
                     float at[3], ahead[3];
                     for (int r = 0; r < 3; ++r) {
@@ -845,7 +855,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        while (g_models.size() > loadedAtOnce || (next >= chosen.size() && !g_models.empty())) unload(frames % g_models.size());
+        // The last ones stay until they are compared.
+        const bool waits = comparesDraws && std::any_of(g_models.begin(), g_models.end(), [](const auto& model) { return model->framesDrawn <= kFramesToStream; });
+        while (g_models.size() > loadedAtOnce || (next >= chosen.size() && !waits && !g_models.empty())) unload(frames % g_models.size());
         ctx->EndRender();
         system->EndFrame();
         system->SwapBuffers();

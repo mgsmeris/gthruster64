@@ -5,6 +5,7 @@
 // the build that reads them (docs/datacache-rewrite.md 4.3).
 #pragma once
 #include "studio_front.h"
+#include "../dc/gmod/g64_ext.h"
 
 namespace sr {
 
@@ -13,15 +14,17 @@ public:
     // Both interfaces come from the engine's factory; null when the factory does not answer.
     static std::unique_ptr<EngineModelFiles> connect(CreateInterfaceFn factory);
 
-    bool inputs(const void* studioHdr, const void* optimizedData, PrepareInputs* out) override;
+    bool inputs(const void* studioHdr, const void* optimizedData, size_t optimizedBytes, PrepareInputs* out) override;
     const void* studioHeader(MdlHandle handle) override;
     StudioHardwareData* hardwareData(MdlHandle handle) override;
 
 private:
-    EngineModelFiles(void* studioDataCache, void* mdlCache) : studioDataCache_(studioDataCache), mdlCache_(mdlCache) {}
+    EngineModelFiles(void* studioDataCache, void* mdlCache, g64dc::ext::IG64DataCache* ours)
+        : studioDataCache_(studioDataCache), mdlCache_(mdlCache), ours_(ours) {}
 
     void* studioDataCache_;
     void* mdlCache_;
+    g64dc::ext::IG64DataCache* ours_;   // knows the sizes of the files; null with the game's data cache
 };
 
 }   // namespace sr

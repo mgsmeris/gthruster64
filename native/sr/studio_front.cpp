@@ -95,7 +95,7 @@ float largestStretch(const BoneMatrix& bone) {
 }
 
 bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
-    return mdl->open(inputs.mdl.get(), inputs.mdlSize, error) && vvd->open(inputs.vvd.get(), inputs.vvdSize, error) && vtx->open(inputs.vtx.get(), inputs.vtxSize, error);
+    return mdl->open(inputs.mdl.get(), inputs.mdlSize, error) && vvd->open(inputs.vvd.get(), inputs.vvdSize, error) && vtx->open(inputs.vtx.get(), inputs.vtxSize, *mdl, error);
 }
 
 bool openHeader(const void* studioHdr, MdlView* view) {
@@ -190,7 +190,7 @@ void StudioRenderFront::GetCurrentConfig(StudioRenderConfig& config) { config = 
 bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardwareData* hardwareData) {
     if (!attached()) return false;
     PrepareInputs inputs;
-    if (!services_->files->inputs(studioHdr, vtxData, &inputs)) {
+    if (!services_->files->inputs(studioHdr, vtxData, 0, &inputs)) {
         report("LoadModel: the model's files are not available");
         return false;
     }
@@ -211,7 +211,10 @@ bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardware
         report("LoadModel failed: " + (error.empty() ? std::string("timed out") : error));
         return false;
     }
-    static_cast<MdlHeader*>(studioHdr)->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
+    auto* header = static_cast<MdlHeader*>(studioHdr);
+    header->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
+    // As the game does: from here on the version says which layout the .vtx has (0x61DA0).
+    if (build->shortVtxLayout()) header->version = std::min(header->version, kLastShortVtxVersion);
     if (HardwareModel* model = hardwareModelOf(hardwareData)) {
         const auto* vtx = static_cast<const uint8_t*>(inputs.vtx.get());
         model->optimizedData.assign(vtx, vtx + inputs.vtxSize);
@@ -744,7 +747,7 @@ void StudioRenderFront::DestroyDecalList(DecalHandle handle) {
 bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* studioHdr) {
     if (model.decals) return true;
     PrepareInputs inputs;
-    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), &inputs)) return false;
+    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), model.optimizedData.size(), &inputs)) return false;
     inputs.options.keepDecalGeometry = true;
     inputs.options.hardwareBones = services_->hardwareBones;
     MdlView mdl;
@@ -763,7 +766,7 @@ bool StudioRenderFront::ensureDecalGeometry(HardwareModel& model, const void* st
 bool StudioRenderFront::ensureTriangleGeometry(HardwareModel& model, const void* studioHdr) {
     if (model.triangles) return true;
     PrepareInputs inputs;
-    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), &inputs)) return false;
+    if (!attached() || !services_->files->inputs(studioHdr, optimizedDataOf(model), model.optimizedData.size(), &inputs)) return false;
     MdlView mdl;
     VvdView vvd;
     VtxView vtx;

@@ -99,6 +99,12 @@ public:
     virtual void SetMapName(const char* name) = 0;
     // Where the warm lists live; the default is gthruster64\modeluse next to the game folder.
     virtual void SetWarmListDirectory(const char* directory) = 0;
+    // The bytes of a loaded model's header, of its flattened .vvd, and of `vtx` while the studio renderer's LoadModel is being called
+    // with it; 0 for what is not there. Game thread.
+    struct FileSizes {
+        size_t header = 0, vertexes = 0, vtx = 0;
+    };
+    virtual void GetFileSizes(const void* studioHdr, const void* vtx, FileSizes* sizes) = 0;
 
 protected:
     ~IG64DataCache() = default;

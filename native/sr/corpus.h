@@ -20,6 +20,8 @@ public:
 
     // Mounts each "_dir.vpk"; returns how many could be read.
     size_t mount(const std::vector<std::string>& packs);
+    // Adds the .mdl files directly in a folder, with the files beside them, under "models/". Mounted packs come first.
+    void mountFolder(const std::string& folder);
     // Every "models/**/*.mdl", sorted, each name once.
     std::vector<std::string> modelPaths() const;
     bool read(const std::string& path, std::vector<uint8_t>& out) const;

@@ -165,6 +165,7 @@ public:
     bool waitIdle(int timeoutMs);
     void setMapName(const char* name) { warm_.setMapName(name ? name : ""); }
     void setWarmListDirectory(const char* directory) { warm_.setDirectory(directory ? directory : ""); }
+    ext::IG64DataCache::FileSizes fileSizes(const void* studioHdr, const void* vtx) const;
 
     size_t bytesInUse(DataType section) const;   // accounted bytes of ModelData, ModelMesh, AnimBlock
     // Frees the least recently used evictable data until the accounted bytes are within the budget; returns the
@@ -238,6 +239,7 @@ private:
     ext::IG64MaterialSystem* materialExt_ = nullptr;  // G64MaterialSystem001, when the material system is ours
     void* physics_ = nullptr;
     void* hardwareConfig_ = nullptr;
+    const std::vector<uint8_t>* loadingVtx_ = nullptr;   // the file LoadModel is being called with
     void* notify_ = nullptr;
     const G64Core* core_ = nullptr;
 

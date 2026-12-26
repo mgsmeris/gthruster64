@@ -36,8 +36,9 @@ class ModelFileSource {
 public:
     virtual ~ModelFileSource() = default;
     // The three files of the model whose in-memory header is `studioHdr`; `optimizedData` is the .vtx the engine handed to
-    // LoadModel, or null when the caller has none (decals rebuild a model without a LoadModel call).
-    virtual bool inputs(const void* studioHdr, const void* optimizedData, PrepareInputs* out) = 0;
+    // LoadModel, or null when the caller has none (decals rebuild a model without a LoadModel call). `optimizedBytes` is its size, 0
+    // when the caller does not know it.
+    virtual bool inputs(const void* studioHdr, const void* optimizedData, size_t optimizedBytes, PrepareInputs* out) = 0;
     // IMDLCache::GetStudioHdr.
     virtual const void* studioHeader(MdlHandle handle) = 0;
     // IMDLCache::GetHardwareData: null while the model has no hardware data (not loaded, or its build is pending).

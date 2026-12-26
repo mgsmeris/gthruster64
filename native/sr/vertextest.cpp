@@ -119,7 +119,7 @@ void testVertices(const StockStudioRender& stock, const PackLibrary& library, co
         MdlView mdl;
         VvdView vvd;
         VtxView vtx;
-        if (!mdl.open(files.mdl.data(), files.mdl.size(), &error) || !vvd.open(files.vvd.data(), files.vvd.size(), &error) || !vtx.open(files.vtx.data(), files.vtx.size(), &error)) continue;
+        if (!mdl.open(files.mdl.data(), files.mdl.size(), &error) || !vvd.open(files.vvd.data(), files.vvd.size(), &error) || !vtx.open(files.vtx.data(), files.vtx.size(), mdl, &error)) continue;
         VertexSource source;
         if (!source.open(vvd, &error)) continue;
         stage = "flat";

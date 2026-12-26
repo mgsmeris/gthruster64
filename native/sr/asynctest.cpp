@@ -153,7 +153,7 @@ void testEquality(const std::vector<std::pair<std::string, Files>>& models) {
         std::string problem;
         mdl.open(files.mdl->data(), files.mdl->size(), &problem);
         vvd.open(files.vvd->data(), files.vvd->size(), &problem);
-        vtx.open(files.vtx->data(), files.vtx->size(), &problem);
+        vtx.open(files.vtx->data(), files.vtx->size(), mdl, &problem);
         FinishResult syncResult;
         const bool built = status == BuildStatus::Ready && prepareModel(mdl, vvd, vtx, BuildOptions{}, &data, &problem) &&
                            finishModel(mdl, std::move(data), materials, syncGeometry, &syncData, &syncResult, &problem);

@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -15,9 +17,12 @@ using g64fs::VpkArchive;
 
 struct PackLibrary::Impl {
     std::vector<std::shared_ptr<VpkArchive>> archives;
+    std::vector<std::filesystem::path> folders;
 };
 
 namespace {
+
+const std::string kModels = "models/";
 
 bool readEntry(const VpkArchive& archive, g64fs::PackEntryId entry, std::vector<uint8_t>& out) {
     out.resize(archive.entrySize(entry));
@@ -54,8 +59,13 @@ size_t PackLibrary::mount(const std::vector<std::string>& packs) {
     return mounted;
 }
 
+void PackLibrary::mountFolder(const std::string& folder) { impl_->folders.emplace_back(folder); }
+
 std::vector<std::string> PackLibrary::modelPaths() const {
     std::vector<std::string> paths;
+    for (const auto& folder : impl_->folders)
+        for (const auto& file : std::filesystem::directory_iterator(folder))
+            if (file.path().extension() == ".mdl") paths.push_back(kModels + file.path().filename().string());
     for (const auto& archive : impl_->archives) collectModels(*archive, "models", paths);
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
@@ -65,6 +75,12 @@ std::vector<std::string> PackLibrary::modelPaths() const {
 bool PackLibrary::read(const std::string& path, std::vector<uint8_t>& out) const {
     for (const auto& archive : impl_->archives) {
         if (const g64fs::PackEntryId entry = archive->find(path); entry != g64fs::kNoPackEntry) return readEntry(*archive, entry, out);
+    }
+    for (const auto& folder : impl_->folders) {
+        std::ifstream file(folder / path.substr((std::min)(path.size(), kModels.size())), std::ios::binary);
+        if (!file) continue;
+        out.assign(std::istreambuf_iterator<char>(file), {});
+        return true;
     }
     return false;
 }
@@ -134,7 +150,7 @@ ModelResult checkModel(const PackLibrary& packs, const std::string& path) {
     }
 
     VtxView vtx;
-    if (!vtx.open(files.vtx.data(), files.vtx.size(), &error)) {
+    if (!vtx.open(files.vtx.data(), files.vtx.size(), mdl, &error)) {
         result.failure = error;
         return result;
     }

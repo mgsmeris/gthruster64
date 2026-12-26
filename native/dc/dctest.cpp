@@ -872,11 +872,27 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
         stock.world.setExtensions(nullptr, nullptr);
         OurImage plain;
         if (!bringUp(options, counter, plain, "")) { expect(false, "our DLL did not come up"); return; }
+        // What the renderer is told of the files it is given: the .vtx's last byte lies inside its allocation, the header's length is right.
+        static g64dc::ext::IG64DataCache* asked;
+        static int answered, wrong;
+        asked = plain.extension;
+        answered = wrong = 0;
+        g_loadModelRefuses = [](const void* studioHdr, const void* vtx) {
+            g64dc::ext::IG64DataCache::FileSizes sizes;
+            asked->GetFileSizes(studioHdr, vtx, &sizes);
+            ++answered;
+            wrong += sizes.vtx < vtx::VerifySize || sizes.header < static_cast<size_t>(ByteView(studioHdr, hdr::Size).i32(hdr::Length));
+            asked->GetFileSizes(studioHdr, studioHdr, &sizes);
+            wrong += sizes.vtx != 0;
+            return false;
+        };
         for (MdlHandle h : handlesOf(plain, 0, count)) {
             conform::vcall<void>(plain.mdl(), mdl::TouchAllData, h);
             conform::vcall<void>(plain.mdl(), mdl::FinishPendingLoads);
             hasMesh.push_back(conform::vcall<void*>(plain.mdl(), mdl::GetHardwareData, h) != nullptr);
         }
+        g_loadModelRefuses = nullptr;
+        expect(answered > 0 && wrong == 0, "the renderer learns the sizes of the files it loads (%d models, %d wrong)", answered, wrong);
         plain.image.shutdownAndDisconnect();
     }
 
