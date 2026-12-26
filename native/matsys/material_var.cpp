@@ -455,6 +455,7 @@ void MaterialVar::SetTextureValue(ITexture* texture) {   // 0x27A80
     texture_ = texture;
     clearNumbers();
     setType(MATERIAL_VAR_TYPE_TEXTURE);
+    if (owner_) keepTexture();   // stock holds a reference (0x27B0F): the material the texture came with may go first
     changed();
 }
 
