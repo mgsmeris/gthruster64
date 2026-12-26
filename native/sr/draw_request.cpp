@@ -1,6 +1,7 @@
 #include "draw_request.h"
 
 #include "eyes.h"
+#include "vec_math.h"
 
 #include <algorithm>
 #include <array>
@@ -154,6 +155,7 @@ void placeDecalVertices(const DrawRequest& request) {
         flexDecal(request, *decal.mesh, first);
     }
     if (request.model->numBones <= 1) return;
+    constexpr float kOffTheSkin = 0.1f;   // along the normal (stock 0x90B6C, at 0x8DDE and 0x9931); a model with one bone has it on the skin
     for (DynamicVertex& vertex : std::span(request.placedDecals, placed)) {
         float position[3] = {}, normal[3] = {};
         for (int k = 0; k < vertex.numBones; ++k) {
@@ -166,7 +168,8 @@ void placeDecalVertices(const DrawRequest& request) {
                 normal[row] += vertex.weight[k] * turned;
             }
         }
-        std::memcpy(vertex.position, position, sizeof position);
+        if (vertex.numBones > 1) normalizeLikeStock(normal);   // 0xB4A0
+        for (int row = 0; row < 3; ++row) vertex.position[row] = position[row] + kOffTheSkin * normal[row];
         std::memcpy(vertex.normal, normal, sizeof normal);
         vertex.numBones = 0;
     }

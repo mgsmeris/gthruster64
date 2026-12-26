@@ -481,6 +481,14 @@ void testDecalsOfManyBones() {
     DecalLodView view;
     view.shown.push_back({nullptr, mesh.get()});
     view.shown.push_back({nullptr, moved.get()});
+    // A flex moves the first vertex of the second decal, in the model: before the bones do.
+    FlexRecord flex;
+    flex.target[1] = flex.target[2] = flex.target[3] = 1.0f;
+    model.flexRecords.push_back(flex);
+    FlexDelta delta{};
+    delta.position = {10, 0, 0};
+    moved->flexDeltas.push_back(delta);
+    float flexWeight = 1.0f;
     const std::array<BindToken, 2> binds{1, 1};
     std::vector<DynamicVertex> room(6);
     ContextBlock context;
@@ -496,6 +504,8 @@ void testDecalsOfManyBones() {
     request.decals = &view;
     request.decalBinds = binds.data();
     request.placedDecals = room.data();
+    request.flexDelayedWeights = request.flexWeights = &flexWeight;
+    request.numFlexWeights = 1;
 
     std::vector<fake::Op> ops;
     std::atomic<bool> filled = false;
@@ -504,9 +514,12 @@ void testDecalsOfManyBones() {
     recordDraw(request, recording);
     recording.replay(stream);
 
-    std::vector<DynamicVertex> expected(3, DynamicVertex{{44, -3, 10}, {0, -1, 0}, {0.5f, 0.25f}, {56, 4, 0}, 0, {0.75f, 0.25f, 0}});
+    float normal[3] = {0, -1, 0};
+    normalizeLikeStock(normal);
+    std::vector<DynamicVertex> expected(3, DynamicVertex{{44, -3 + 0.1f * normal[1], 10}, {0, normal[1], 0}, {0.5f, 0.25f}, {56, 4, 0}, 0, {0.75f, 0.25f, 0}});
     std::vector<DynamicVertex> expectedMoved = expected;
     for (DynamicVertex& other : expectedMoved) other.position[0] += 100.0f;
+    expectedMoved[0].position[0] += 10.0f;
     const uint64_t first = fake::hashBytes(expected.data(), sizeof(DynamicVertex) * expected.size()), second = fake::hashBytes(expectedMoved.data(), sizeof(DynamicVertex) * expected.size());
     const uint64_t palette = fake::hashBytes(bones.data(), sizeof(BoneMatrix) * bones.size());
     int64_t weights = -1;
@@ -517,7 +530,7 @@ void testDecalsOfManyBones() {
         if (op.code == fake::OpCode::Palette) bonesBack = op.a == palette;
         if (op.code == fake::OpCode::Dynamic) ++(weights == 0 && !bonesBack && op.a == ((placed + others) % 2 ? second : first) ? placed : others);
     }
-    check(placed == 4 && others == 0 && bonesBack, "the decals of a model with more bones than the shaders have are drawn where its bones are");
+    check(placed == 4 && others == 0 && bonesBack, "the decals of a model with more bones than the shaders have are drawn where its flexes and bones have them, a little off the skin");
 }
 
 void testDecalsAgainstStock(const StockStudioRender& stock) {

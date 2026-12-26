@@ -12,6 +12,7 @@
 #include <functional>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace parity {
@@ -63,14 +64,22 @@ public:
         info.studioHdr = files.mdl.data();
         info.hardwareData = &hardware;
         for (sr::Vec3& side : info.ambientCube) side = {0.6f, 0.6f, 0.6f};
+        bool flexed = false;   // every third in full
         const auto picture = [&](sr::DecalHandle shown) {
             info.decals = shown;
             screen_.look(eye);
             sr::DrawModelResults results = {};
-            studio_.DrawModel(&results, info, bones.data(), nullptr, nullptr, {0, 0, 0}, sr::kDrawNoFlexes);
+            float *flexes = nullptr, *delayed = nullptr;
+            if (flexed) {
+                studio_.LockFlexWeights(header.numFlexDesc, &flexes, &delayed);
+                for (int f = 0; f < header.numFlexDesc; ++f) flexes[f] = delayed[f] = f % 3 == 0 ? 1.0f : 0.0f;
+                studio_.UnlockFlexWeights();
+            }
+            studio_.DrawModel(&results, info, bones.data(), flexes, delayed, {0, 0, 0}, flexed ? 0 : sr::kDrawNoFlexes);
             return screen_.read();
         };
-        picture(decals);   // the first use loads the materials: our material system has their textures a frame later
+        flexed = header.numFlexDesc > 0;
+        picture(decals);   // the first use loads the materials and the morphs: our material system has their textures a frame later
         screen_.nextFrame();
         screen_.look(eye);
         const Picture empty = screen_.read();
@@ -83,7 +92,9 @@ public:
         state->m_FarZ = 1000000.0f;
         for (float& c : state->m_Color) c = 0.3f;
         sr::Matrix4x4 projection = {{{0, 0, 0, 0.5f}, {0, 0, 0, 0.5f}, {0, 0, 0, 0.5f}, {0, 0, 0, 1}}};
-        for (const bool lit : {false, true}) {
+        for (const auto& [lit, flexes] : {std::pair(false, false), std::pair(false, true), std::pair(true, true), std::pair(true, false)}) {
+            flexed = flexes && header.numFlexDesc > 0;
+            studio_.ClearAllShadows();
             if (lit) studio_.AddShadow(nullptr, nullptr, reinterpret_cast<sr::FlashlightState*>(flashlight), &projection, nullptr);
             const Picture plain = picture(nullptr), painted = picture(decals);
             size_t body = 0, on = 0, off = 0;
@@ -92,7 +103,7 @@ public:
                     body += differs(plain, empty, x, y);
                     if (differs(painted, plain, x, y)) ++(beside(plain, empty, x, y) ? on : off);
                 }
-            check_(body > 200 && on > body / 50 && off == 0, "decals of a model with many bones are on the model" + std::string(lit ? ", under a flashlight" : ""),
+            check_(body > 200 && on > body / 50 && off == 0, "decals of a model with many bones are on the model" + std::string(lit ? ", under a flashlight" : "") + (flexed ? ", with flexes" : ""),
                    name + ", " + std::to_string(header.numBones) + " bones: " + std::to_string(body) + " pixels of the model, decals on " + std::to_string(on) + ", beside it on " + std::to_string(off));
         }
         studio_.ClearAllShadows();

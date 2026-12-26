@@ -463,7 +463,7 @@ int main(int argc, char** argv) {
             model->name = g_model = name;
             if (!library.loadModel(name, model->files)) { check(false, "the model is there", name); continue; }
             model->files.vvd = withoutFixups(model->files.vvd);
-            reinterpret_cast<sr::MdlHeader*>(model->files.mdl.data())->flags |= kFlexesConverted;
+            convertFlexes(model->files.mdl);
             g_models.push_back(std::move(model));   // where the model cache looks for the vertices
             Model& placed = *g_models.back();
             check(studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware), "the model loads", name);
