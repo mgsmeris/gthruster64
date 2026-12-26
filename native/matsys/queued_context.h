@@ -108,6 +108,9 @@ public:
     // result to the caller, who takes its own references on both objects. False when the material is not ready: its draws are skipped.
     // `tinted`: the draws bring a $color and $alpha of their own, so those of the snapshot may be old ones.
     bool prepareBind(Material& material, void* proxyData, PreparedBind* prepared, bool tinted = false, bool runsProxies = true);
+    // Game thread: a model draw that the studio services record themselves has left `material` bound, its proxies run. The bind is recorded
+    // when something is drawn with it; the services' own binds are not this context's.
+    void boundByModel(Material& material);
     // Game thread: the material a bind of `material` draws with, loaded and initialised by its shader; null while it cannot be drawn.
     Material* readyMaterial(Material& material);
 
@@ -358,7 +361,12 @@ private:
     // Keeps `object` alive until the buffer being recorded was executed; once per buffer.
     void keepTexture(ITexture* texture);
     const char* copyString(const char* text);
-    void bindMaterial(Material& material, void* proxyData);
+    void bindMaterial(Material& material, void* proxyData, bool runsProxies = true);
+    // Keeps the material alive until the buffer being recorded was executed.
+    void keepMaterial(Material& material);
+    void settleBind() {
+        if (bindOwed_) bindMaterial(*currentMaterial_, nullptr, false);
+    }
     void bindStandIn(Material& material);
     void drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount);
     void drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount);
@@ -399,6 +407,7 @@ private:
     ITexture* frameBufferCopies_[kFrameBufferCopies] = {};
     Material* currentMaterial_ = nullptr;
     bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
+    bool bindOwed_ = false;        // boundByModel: the render thread has not been told
     void* lastProxyData_ = nullptr;
     // What dynamic draws sent the render thread, noted every 10 s: draws, those that sent a mesh's data again, indices, vertex bytes.
     struct DynamicTally { uint64_t draws = 0, again = 0, indices = 0, vertexBytes = 0; int64_t since = 0; } dynamicTally_;

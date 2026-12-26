@@ -57,6 +57,7 @@ public:
     void setShadowedMaterial(void* shadow, void* behind) override;
     Ready ready(void* material, const float* color, float alpha, void* lightmap) override;
     void* depthMaterial(void* behind, int type) override;
+    void leaveBound(void* material) override;
     bool modulate(void* material, const float* color, float alpha) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;

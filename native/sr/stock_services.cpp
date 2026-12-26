@@ -171,6 +171,12 @@ void StockFront::setShadowedMaterial(void* shadow, void* behind) {
     perMesh_ = shadow;
 }
 
+// The draws are carried out by now, but the last mesh stock binds may be one that is not drawn.
+void StockFront::leaveBound(void* material) {
+    g64ms::IMatRenderContext* context = system_.GetRenderContext();
+    if (plainBind_ && context->GetCurrentMaterial() != material) plainBind_->bind(plainBind_->system, context, material, nullptr, nullptr);
+}
+
 bool StockFront::modulate(void* handle, const float* color, float alpha) {
     auto* material = static_cast<IMaterial*>(handle);
     material->AlphaModulate(alpha);

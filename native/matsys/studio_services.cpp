@@ -260,6 +260,8 @@ void* StudioServices::depthMaterial(void* behind, int type) {
     });
 }
 
+void StudioServices::leaveBound(void* material) { context_->boundByModel(*materialOf(material)); }
+
 void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
     IMaterialVar* var = sr::shadowedMaterialVar(*materialOf(shadow));
     if (!var) return;

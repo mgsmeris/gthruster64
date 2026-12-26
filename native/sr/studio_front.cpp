@@ -686,7 +686,10 @@ bool StudioRenderFront::propHoldsWhite(const void* hardwareData, int skin) const
 
 void StudioRenderFront::passPropBy(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
     auto* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
-    if (attached() && hardware) drawer_->passUndrawn(context_.current(), argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passesFor(info, flags)));
+    if (!attached() || !hardware) return;
+    DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passesFor(info, flags));
+    args.leavesBound = false;
+    drawer_->passUndrawn(context_.current(), args);
 }
 
 void StudioRenderFront::DrawStaticPropDecals(const DrawModelInfo& info, const Matrix3x4& modelToWorld) {

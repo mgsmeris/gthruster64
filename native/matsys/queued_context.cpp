@@ -325,6 +325,7 @@ QueuedRenderContext::~QueuedRenderContext() {
 }
 
 void QueuedRenderContext::endFrame() {
+    settleBind();   // while the model that left it still holds the material
     frameStartDepthClears_ = sceneDepthClears_;
     queue_.endFrame();
     renderData_.nextFrame();
@@ -446,10 +447,26 @@ bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, Prepared
     return true;
 }
 
-void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
+void QueuedRenderContext::keepMaterial(Material& material) {
+    const uint64_t serial = queue_.bufferSerial();
+    if (material.lastQueuedFrame() == serial) return;
+    material.IncrementReferenceCount();
+    queue_.recording().retain(&material, &releaseMaterial);
+    material.setLastQueuedFrame(serial);
+}
+
+void QueuedRenderContext::boundByModel(Material& material) {
+    keepMaterial(material);
+    currentMaterial_ = &material;
+    currentHidden_ = false;
+    bindOwed_ = true;
+}
+
+void QueuedRenderContext::bindMaterial(Material& material, void* proxyData, bool runsProxies) {
     lastProxyData_ = proxyData;
+    bindOwed_ = false;
     PreparedBind prepared;
-    if (!prepareBind(material, proxyData, &prepared)) {
+    if (!prepareBind(material, proxyData, &prepared, false, runsProxies)) {
         bindStandIn(material);
         return;
     }
@@ -460,12 +477,8 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData) {
     FrameBuffer& buffer = queue_.recording();
     const uint64_t serial = queue_.bufferSerial();
     // Both are kept alive until the render thread has run the frame: it reports the bound one from GetCurrentMaterial.
-    for (Material* kept : {&drawn, &material}) {
-        if (kept->lastQueuedFrame() == serial) continue;
-        kept->IncrementReferenceCount();
-        buffer.retain(kept, &releaseMaterial);
-        kept->setLastQueuedFrame(serial);
-    }
+    keepMaterial(drawn);
+    keepMaterial(material);
     if (block->lastBuffer != serial) {
         block->addRef();
         buffer.retain(block, &releaseBlock);
@@ -926,6 +939,7 @@ IMesh* QueuedRenderContext::GetDynamicMesh(bool buffered, IMesh* vertexOverride,
 IMesh* QueuedRenderContext::GetDynamicMeshEx(VertexFormat_t format, bool buffered, IMesh* vertexOverride, IMesh* indexOverride, IMaterial* autoBind) {
     if (autoBind) Bind(autoBind, nullptr);
     if (!currentMaterial_) return nullptr;
+    settleBind();
     // A mesh in the bound material's own format needs the format, which a loading material only has when its load has ended: the
     // game thread waits for it (as it did for the shader's first snapshots) and the bind is made again with the real material.
     if (currentHidden_ && format == 0) {
@@ -949,6 +963,7 @@ void QueuedRenderContext::drawMesh(QueuedMesh& mesh, int firstIndex, int indexCo
         drawDynamic(mesh, firstIndex, indexCount);
         return;
     }
+    settleBind();
     if (currentHidden_) return;
     auto* command = queue_.recording().append<MeshCommand>(&runDrawStatic, CommandKind::Draw);
     command->mesh = &mesh;
@@ -1036,6 +1051,7 @@ void QueuedRenderContext::offerWorldTriangles(QueuedMesh& mesh, int firstIndex, 
 void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount) {
     const bool again = mesh.isDrawn();
     mesh.drawn();
+    settleBind();
     if (!currentMaterial_ || currentHidden_) return;
     offerWorldTriangles(mesh, firstIndex, indexCount);
     FrameBuffer& buffer = queue_.recording();
@@ -1282,6 +1298,7 @@ void QueuedRenderContext::BindIndexBuffer(IIndexBuffer* buffer, int offsetInByte
     *queue_.recording().append<BindIndexCommand>(&runBindIndex) = {front, buffer, offsetInBytes};
 }
 void QueuedRenderContext::Draw(MaterialPrimitiveType_t primitiveType, int firstIndex, int numIndices) {
+    settleBind();
     if (currentHidden_) return;
     record(&RenderContext::Draw, primitiveType, firstIndex, numIndices);
 }

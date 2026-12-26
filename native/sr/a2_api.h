@@ -184,6 +184,8 @@ public:
         return !hasProxies(material) ? ProxyUse::None : countsProxies(material) ? ProxyUse::Counted : ProxyUse::Repeatable;
     }
     virtual const std::atomic<uint32_t>* proxyChanges() { return nullptr; }
+    // After the draw of a model, seen or not: stock leaves its last material bound, and Lua's next mesh without one of its own is drawn with it.
+    virtual void leaveBound(void* material) { (void)material; }
     // The material a depth pass draws `behind` with, holding what it needs of it (DepthMaterials). `type` is an OverrideType: DepthWrite
     // or SsaoDepthWrite. Null when the pass leaves the mesh out: blended without an alpha test, or not drawn at all.
     virtual void* depthMaterial(void* behind, int type) { (void)behind; (void)type; return nullptr; }

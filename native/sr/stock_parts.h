@@ -39,6 +39,7 @@ public:
     bool modulate(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
+    void leaveBound(void* material) override;
     void* depthMaterial(void* behind, int type) override;
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const Vec4* ambientCube) override;

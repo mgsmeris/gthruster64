@@ -290,6 +290,7 @@ struct StudioDrawer::MeshPass {
     std::pmr::vector<uint32_t>* meshIds;
     void* lightmap = nullptr;                                  // of the draw's colour meshes: the first one's (stock 0x4C6B)
     std::pmr::vector<std::pair<int, void*>>* eyes = nullptr;   // the eyes gone through and their materials
+    void** bound = nullptr;                                    // takes the material of the last mesh gone through, if there is one
 };
 
 static bool isFlashlight(const ShadowCaster& shadow) { return !shadow.material && shadow.state.hasFlashlightState; }
@@ -366,6 +367,7 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
     const int only = args.flags & (kDrawOpaqueOnly | kDrawTranslucentOnly);
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
     bool ran = false, met = false;
+    void* last = nullptr;
     std::array<std::byte, 512> storage;
     std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size());
     std::pmr::vector<std::pair<uint32_t, void*>> translucent(&memory);
@@ -381,6 +383,7 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
             const Entered entered = enterMesh(block, args, pass, texture, own);
             ran |= entered.ran;
             if (!entered.material) return;
+            last = entered.material;   // stock binds it before it asks which pass it belongs to
             const bool bindRuns = front_.bindRunsProxies();
             if (entered.proxies && !bindRuns) front_.runProxies(entered.material, pass.proxyData);
             const bool blended = entered.plain                                      ? second
@@ -393,18 +396,22 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
             if (!second && blended && pass.binds && only == 0) translucent.emplace_back(mesh, entered.material);
         });
     };
+    const auto finish = [&] {
+        if (last && pass.bound) *pass.bound = last;
+        return ran;
+    };
     if (only == kDrawTranslucentOnly) {
         round(true);
-        return ran;
+        return finish();
     }
     round(false);
-    if (!met || only != 0) return ran;
+    if (!met || only != 0) return finish();
     if (ran) round(true);
     else for (const auto& [mesh, material] : translucent) {
         writeEyeOf(mesh, material);
         add(mesh, material);
     }
-    return ran;
+    return finish();
 }
 
 // One bind per material of the list, without an entity (stock 0x84F0).
@@ -430,19 +437,21 @@ struct StudioDrawer::Prepared {
 // flashlight, the decals again for every flashlight. A shadow with a material draws nothing: stock goes through the meshes for it without
 // their flags, and leaves each out for that (0x122B3). Modulation and proxies happen here, on the
 // game thread, whether the draw is seen or not; `out` takes the binds, and is null for a draw that is left out.
-void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
+void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
     const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
     // Counted first: a proxy that draws a model may change the front's list of shadows.
     const std::span<const ShadowCaster> shadows(args.shadows, args.shadows ? static_cast<size_t>(args.numShadows) : 0);
     const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
     MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr,
                  args.colorMeshes ? args.colorMeshes->lightmap : nullptr, out ? &out->eyes : nullptr};
+    void *boundMesh = nullptr, *bound = nullptr;
+    own.bound = &boundMesh;
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
-        if (gone && !ran) return;     // it would change nothing
-        ran = walkMeshes(block, model, geometry, args, own);
+        if (!gone || ran) ran = walkMeshes(block, model, geometry, args, own);   // else it would change nothing
         own.binds = nullptr;          // the flashlights draw with the binds of the first time
         gone = true;
+        if (boundMesh) bound = boundMesh;
     };
     if (args.passes & kPassModel) goThrough();
 
@@ -451,6 +460,8 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     if (wantsDecals) decals = args.decals->view(lod);
     const auto goThroughDecals = [&] {
         if (args.runsProxies && !(out && front_.bindRunsProxies())) runDecalProxies(*decals);
+        for (const ShownDecal& decal : decals->shown)
+            if (decal.material) bound = decal.material;
     };
     if (decals) {
         if (args.passes & kPassDecals) goThroughDecals();
@@ -462,6 +473,7 @@ void StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model
     if (decals && (args.passes & kPassLitDecals))
         for (auto i = flashlights; i > 0; --i) goThroughDecals();
     if (out) out->decals = std::move(decals);
+    return bound;
 }
 
 void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args) {
@@ -470,7 +482,8 @@ void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args) 
     float metric = 0;
     const float sphere = args.lod == kLodComputed ? front_.pixelWidthOfSphere(args.origin, 0.5f) : 0.0f;
     const int lod = resolveDrawLod(*args.hardware, args.lod, sphere, &metric);
-    if (!model->lodGeometry[static_cast<size_t>(lod)].groups.empty()) prepare(block, *model, lod, args, nullptr);
+    if (!model->lodGeometry[static_cast<size_t>(lod)].groups.empty())
+        if (void* bound = prepare(block, *model, lod, args, nullptr); bound && args.leavesBound) front_.leaveBound(bound);
 }
 
 bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results) {
@@ -496,7 +509,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         for (int s = 0; s < args.numShadows; ++s)
             if (isFlashlight(args.shadows[s])) flashlights.push_back(args.shadows[s].state);
     Prepared prepared(&lists);
-    prepare(*block, *model, lod, args, &prepared);
+    void* const bound = prepare(*block, *model, lod, args, &prepared);
 
     auto* request = new (front_.allocFrameData(sizeof(DrawRequest), 16)) DrawRequest();
     request->model = model;
@@ -557,6 +570,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         open_.push_back(request);
         if (open_.size() >= batchSize_) flush();
     }
+    if (bound && args.leavesBound) front_.leaveBound(bound);
     return true;
 }
 

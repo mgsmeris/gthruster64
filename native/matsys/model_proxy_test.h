@@ -75,8 +75,8 @@ public:
         std::function<void(g64ms::ITexture* lightmap)> setLightmap;   // of the colour meshes the draws have; null: they have none
         std::function<std::array<int, 3>()> picture;      // what the middle of the target shows; clears it
         std::function<bool(g64ms::IMaterial& decal)> faceDecal;   // the last of the model: looks at its face and puts a decal there; false without one
-        bool immediate = true;                            // no render thread
-        bool oneBone = false;                             // of the model
+        bool skinnedOnCpu = false;                        // stock skins a part of the model itself: it sways as the drawn part does not
+        std::function<void()> square;                     // a mesh in the middle of the target, with the material that is bound
         bool facesFlex = true;                            // false for a pair that makes no morphs (0x42E10)
         std::function<std::array<int, 3>()> decalPlace;   // of the white pixels: a sixteenth of how many, and their middle; clears the target
         std::function<std::array<int, 3>()> outline;      // of what was drawn: a sixteenth of how many pixels, and their middle; clears the target
@@ -149,6 +149,7 @@ public:
         shadowedMaterials(studio, materials, draws);
         depthMaterials(studio, materials, draws);
         countedColours(studio, draws);
+        meshesAfterModels(studio, decals, draws);
         if (models_ == 1) textures();
         draws.picture();
 
@@ -332,7 +333,7 @@ public:
         blow({30.0f, 40.0f, 0.0f});
         for (const sr::OverrideType type : {sr::OverrideType::DepthWrite, sr::OverrideType::SsaoDepthWrite})
             for (g64ms::IMaterial* behind : {made_[2], made_[1], holes_[0], holes_[1], twoSided_, leaves_[0], leaves_[1], made_[4]}) {
-                if (!swaysAsStock(behind, draws)) continue;
+                if (draws.skinnedOnCpu && (behind == leaves_[0] || behind == leaves_[1])) continue;
                 for (int i = 0; i < materials && i < 32; ++i) studio.ForcedMaterialOverrideByIndex(i, asStudio(behind), false);
                 studio.ForcedMaterialOverride(asStudio(made_[2]), type);
                 const std::string name = "depth " + std::to_string(static_cast<int>(type)) + " of " + behind->GetName();
@@ -342,23 +343,36 @@ public:
                 addShot(name, seen);
                 studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
                 studio.ResetMaterialOverridesByIndex();
-                // With a render thread the context of the game thread does not learn what our studio renderer bound; stock's does.
-                if (draws.immediate) line(valuesOf(system_.GetRenderContext()->GetCurrentMaterial()));
+                line(valuesOf(system_.GetRenderContext()->GetCurrentMaterial()));
             }
         // The leaves themselves, lit and not, for what sways as their depth has to.
         for (g64ms::IMaterial* material : leaves_) {
-            if (!swaysAsStock(material, draws)) continue;
+            if (draws.skinnedOnCpu) break;
             studio.ForcedMaterialOverride(asStudio(material), sr::OverrideType::Normal);
             draws.outline();
-            draws.model(0);
+            draws.model(sr::kDrawNoFlexes);   // the pair the pictures are taken with makes no flexes
             addShot(std::string("sways: ") + material->GetName(), draws.outline());
             studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
         }
         blow({0.0f, 0.0f, 0.0f});
     }
 
-    // The sway turns with the matrix in slot 0. Stock loads what the .vtx's strip puts there (0x11400), our strips have their own order.
-    bool swaysAsStock(const g64ms::IMaterial* material, const Draws& draws) const { return draws.oneBone || (material != leaves_[0] && material != leaves_[1]); }
+    // A mesh a script draws after a model without a material of its own has the one the model left.
+    void meshesAfterModels(sr::IStudioRenderGMod& studio, sr::DecalHandle decals, const Draws& draws) {
+        for (g64ms::IMaterial* material : {unlit_, coloured_, counted_, made_[3]})
+            for (const bool decaled : {false, true}) {
+                system_.GetRenderContext()->Bind(unlit_, nullptr);
+                studio.ForcedMaterialOverride(asStudio(material), sr::OverrideType::Normal);
+                draws.setDecals(decaled ? decals : nullptr);
+                proxies_.count = 0;
+                draws.model(0);
+                draws.picture();
+                draws.square();
+                addShot(std::string("mesh after a model with ") + material->GetName() + (decaled ? " and decals" : ""), draws.picture());
+                studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+            }
+        draws.setDecals(nullptr);
+    }
 
     // A proxy that gives every mesh of one material another colour: each is drawn with its own.
     void countedColours(sr::IStudioRenderGMod& studio, const Draws& draws) {
@@ -581,6 +595,7 @@ private:
     void line(std::string text) { lines_.push_back(std::move(text)); }
     void record(const std::string& name, const std::function<void()>& draw) {
         line("- " + name);
+        system_.GetRenderContext()->Bind(unlit_, nullptr);
         proxies_.calls.clear();
         proxies_.recording = true;
         draw();
@@ -588,6 +603,8 @@ private:
         calls_ += proxies_.calls.size();
         lines_.insert(lines_.end(), proxies_.calls.begin(), proxies_.calls.end());
         // What Lua reads afterwards.
+        const g64ms::IMaterial* bound = system_.GetRenderContext()->GetCurrentMaterial();
+        line(std::string("bound ") + (bound ? bound->GetName() : "none"));
         for (g64ms::IMaterial* material : made_) {
             float r, g, b;
             material->GetColorModulation(&r, &g, &b);

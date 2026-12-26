@@ -185,6 +185,20 @@ std::string fullPath(const char* path) {
 }
 
 // A square of 2 * half that faces the eye of the pictures, both its sides.
+// Whether a strip group of the model as it is drawn near is not marked for the hardware's skinning.
+bool skinnedOnCpu(const sr::ModelFiles& files) {
+    sr::VtxView vtx;
+    std::string error;
+    if (!vtx.open(files.vtx.data(), files.vtx.size(), &error)) return false;
+    for (int b = 0; const sr::VtxBodyPart* part = vtx.bodyPart(b); ++b)
+        for (int m = 0; const sr::VtxModel* model = vtx.model(*part, m); ++m)
+            if (const sr::VtxModelLod* lod = vtx.lod(*model, 0))
+                for (int k = 0; const sr::VtxMesh* mesh = vtx.mesh(*lod, k); ++k)
+                    for (int g = 0; const sr::VtxStripGroup* group = vtx.stripGroup(*mesh, g); ++g)
+                        if (!(group->flags & sr::kStripGroupHardwareSkinned)) return true;
+    return false;
+}
+
 ::IMesh* makeSquare(g64ms::IMatRenderContext& context, g64ms::IMaterial& material, float half) {
     ::IMesh* mesh = context.CreateStaticMesh(material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, "Other textures");
     MeshDesc_t desc;
@@ -661,8 +675,17 @@ int main(int argc, char** argv) {
                     studio->SetRenderMesh(0, reinterpret_cast<sr::Mesh*>(square), reinterpret_cast<sr::Material*>(material), local);
                 };
                 draws.facesFlex = !gameSystem;
-                draws.oneBone = header.numBones == 1;
-                draws.immediate = mode == "0";
+                draws.skinnedOnCpu = header.numBones > 1 && skinnedOnCpu(model.files);
+                ::IMesh* after = nullptr;
+                draws.square = [&] {
+                    if (!after) after = makeSquare(*ctx, *ctx->GetCurrentMaterial(), radius * 0.2f);
+                    ctx->MatrixMode(MATERIAL_MODEL);
+                    ctx->PushMatrix();
+                    ctx->LoadIdentity();
+                    ctx->Translate(middle[0] - radius, middle[1], middle[2]);
+                    after->Draw();
+                    ctx->PopMatrix();
+                };
                 draws.faceDecal = [&](g64ms::IMaterial& material) {
                     sr::MdlView mdl;
                     std::string error;
@@ -744,7 +767,7 @@ int main(int argc, char** argv) {
                 };
                 proxyCalls.run(model.name, *studio, header.numTextures, proxyDecals, draws);
                 studio->DestroyDecalList(proxyDecals);
-                if (square) ctx->DestroyStaticMesh(square);
+                for (::IMesh* mesh : {square, after}) if (mesh) ctx->DestroyStaticMesh(mesh);
             }
         }
         if (propPass && next >= chosen.size() && !propsPassed) {
@@ -795,11 +818,11 @@ int main(int argc, char** argv) {
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");
     }
-    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() > proxyCalls.shots() / 12, "the flashlight's pictures are written down",
+    if (!pictures.empty()) check(proxyCalls.writeShots(pictures) && proxyCalls.brightened() >= 3 * proxyCalls.models(), "the flashlight's pictures are written down",
                                  std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it");
     if (!picturesAgainst.empty()) {
         const size_t differing = proxyCalls.compareShots(picturesAgainst);
-        check(differing == 0 && proxyCalls.brightened() > proxyCalls.shots() / 12, "a flashlight lights the model, its decals and a mesh in its place as stock's does",
+        check(differing == 0 && proxyCalls.brightened() >= 3 * proxyCalls.models(), "a flashlight lights the model, its decals and a mesh in its place as stock's does",
               std::to_string(proxyCalls.shots()) + " pictures, " + std::to_string(proxyCalls.brightened()) + " brighter under it, " + std::to_string(differing) + " differ");
     }
     check(loaded > chosen.size() / 4 && drawn > loaded && seen > 0, "models load, draw and unload");
