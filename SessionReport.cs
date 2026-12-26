@@ -70,6 +70,8 @@ sealed class SessionAnalysis
     public double Average, Median, P95, P99, P999, Worst, Low1, Low01;
     /// <summary>The recorder's cost as shares of the play time: scopes and frame records of the game thread, the render thread's part, stopped threads.</summary>
     public double OverheadShare;
+    /// <summary>What the exact Lua times cost on top, estimated; null: they were taken, but how long Lua ran is not known.</summary>
+    public double? LuaOverheadShare = 0;
     readonly double scopeNs;
 
     public SessionAnalysis(SessionFile file)
@@ -428,6 +430,19 @@ sealed class SessionAnalysis
         double stopped = 0;
         for (int i = 0; i < File.Seconds.Rows; i++) stopped += File.Seconds.Ms("suspended", i);
         OverheadShare = (game + stopped) / Math.Max(1e-9, Play.Sum(x => x.Ms));
+        if (File.LuaRows.Count == 0) return;
+        const double OfLuaTime = 0.035;     // native/session/costtest.cpp: some 2.5 to 4 % of the time Lua runs, more for scripts that make very many tables
+        LuaOverheadShare = Missing("stages") ? null : OfLuaTime * (MeanMs("lua_hooks", Play) + MeanMs("lua_panels", Play)) / Math.Max(1e-9, Average);
+    }
+    public string OverheadLine()
+    {
+        string measured = FormattableString.Invariant($"{OverheadShare * 100:F2} %");
+        return LuaOverheadShare switch
+        {
+            null => $"at least {measured} of the frame time (scopes, records and stacks, measured; what the exact Lua times cost is not in it and not known)",
+            0 => $"{measured} of the frame time (scopes, records and stacks, measured; no exact Lua times were taken)",
+            double lua => FormattableString.Invariant($"about {(OverheadShare + lua) * 100:F1} % of the frame time ({measured} measured for scopes, records and stacks, and about {lua * 100:F1} % estimated for the exact Lua times)"),
+        };
     }
 
     // ---- the marker key
@@ -518,7 +533,7 @@ static class SessionReport
         if (a.Play.Count == 0) return t.AppendLine("No frames of play were recorded.").ToString();
         t.AppendLine($"{a.Play.Count} frames of play, {1000 / a.Average:F0} fps on average; 1 % low {a.Low1:F0}, 0.1 % low {a.Low01:F0}");
         t.AppendLine($"frame ms: average {a.Average:F2}  median {a.Median:F2}  p95 {a.P95:F2}  p99 {a.P99:F2}  p99.9 {a.P999:F2}  worst {a.Worst:F1}");
-        t.AppendLine($"recording cost {a.OverheadShare * 100:F2} % of the frame time (scopes, records and stacks; what exact Lua times cost comes on top)");
+        t.AppendLine($"recording cost {a.OverheadLine()}");
         t.AppendLine().AppendLine("What limited the frames");
         t.AppendLine("  " + string.Join("   ", Enumerable.Range(0, a.LimitShare.Length).Where(i => a.LimitShare[i] > 0).OrderByDescending(i => a.LimitShare[i])
             .Select(i => $"{SessionAnalysis.LimitNames[i]} {a.LimitShare[i] * 100:F1} %")));

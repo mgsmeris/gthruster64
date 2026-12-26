@@ -120,7 +120,7 @@ for (const w of document.querySelectorAll('.wrap')) {
         if (a.Markers.Count > 0) Panel(b, "Markers (F9)", "The five seconds before each.", () => Markers(b, a));
         Panel(b, "Session", "", () =>
         {
-            b.Append($"<p class=\"hint\">Recording cost {F(a.OverheadShare * 100)} % of the frame time on the game thread (measured: {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope, and the time threads were stopped for stacks; what exact Lua times cost comes on top).</p>");
+            b.Append($"<p class=\"hint\">Recording cost {E(a.OverheadLine())}, on the game thread; {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope.</p>");
             b.Append("<details><summary>Options in use</summary><table>");
             foreach (var (k, v) in info.OrderBy(k => k.Key, StringComparer.Ordinal)) b.Append($"<tr><td>{E(k)}</td><td>{E(v)}</td></tr>");
             b.Append("</table></details>");
