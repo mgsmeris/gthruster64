@@ -69,6 +69,7 @@ public:
         std::function<void()> propDecals, propShadows;
         std::function<void(int count)> array;
         std::function<void(const sr::Vec3& target)> lookAt;
+        std::function<void(bool on)> lightEyes;           // a light in front of the face
         std::function<void(sr::DecalHandle)> setDecals;
         std::function<void(g64ms::IMaterial& material)> addDecal;
         std::function<void(g64ms::IMaterial* material)> renderMesh;   // draws a square of this material in the model's place, null: the model again
@@ -181,6 +182,23 @@ public:
             g64ms::IMaterialVar& glint = *eyes.FindVar("$glint", nullptr, true);
             line(std::string("$glint ") + (glint.IsDefined() ? reinterpret_cast<g64tex::gmod::ITexture*>(glint.GetTextureValue())->GetName() : "none"));
         }
+
+        // A light makes a glint, and drawing it binds the eye's material once more.
+        draws.lightEyes(true);
+        studio.ForcedMaterialOverride(asStudio(litEyes_), sr::OverrideType::Normal);
+        const auto litEyes = [&](const std::string& how) {
+            for (const int flags : {0, int(sr::kDrawOpaqueOnly), int(sr::kDrawTranslucentOnly)}) record("eyes in the light " + std::to_string(flags) + how, [&] { draws.model(flags); });
+            g64ms::IMaterialVar& glint = *litEyes_->FindVar("$glint", nullptr, true);
+            const std::string made = glint.type() == g64ms::MATERIAL_VAR_TYPE_TEXTURE ? textureIn(glint) : "none";
+            glints_ += made.find("_rt_eyeglint") != std::string::npos;
+            line("$glint " + made);
+        };
+        litEyes("");
+        studio.AddShadow(nullptr, reinterpret_cast<void*>(72), light, &projection, nullptr);
+        litEyes(", flashlight");
+        studio.ClearAllShadows();
+        studio.ForcedMaterialOverride(nullptr, sr::OverrideType::Normal);
+        draws.lightEyes(false);
 
         // The proxy's $alpha and $color are drawn, not the draw's: as a material without proxies that is drawn with it.
         constexpr float half[3] = {0.5f, 1.0f, 0.5f}, grey[3] = {0.25f, 0.25f, 0.25f};
@@ -477,6 +495,7 @@ public:
 
     size_t models() const { return models_; }
     size_t calls() const { return calls_; }
+    size_t glints() const { return glints_; }   // drawn into the render target
     size_t eyeVars() const { return written_; }
     // The pictures where the draw's $alpha would have shown, and those that show it.
     size_t pictures() const { return pictures_; }
@@ -547,12 +566,13 @@ private:
                  create("g64proxy_plain", "VertexLitGeneric", {{"$model", "1"}}, {}),
                  create("g64proxy_glass", "UnlitGeneric", {{"$model", "1"}, {"$translucent", "1"}}, {{"G64Alpha", 0.25f}, {"G64Last", 0.0f}}),
                  create("g64proxy_plainglass", "VertexLitGeneric", {{"$model", "1"}, {"$translucent", "1"}}, {})};
-        const auto eyes = [&](const char* name, const char* translucent) {
+        const auto eyes = [&](const char* name, const char* translucent, std::initializer_list<std::pair<const char*, float>> called = {}) {
             return create(name, "UnlitGeneric", {{"$model", "1"}, {"$translucent", translucent}, {"$eyeorigin", "[0 0 0]"}, {"$eyeup", "[0 0 0]"}, {"$irisu", "[0 0 0 0]"}, {"$irisv", "[0 0 0 0]"},
-                                                 {"$glintu", "[0 0 0 0]"}, {"$glintv", "[0 0 0 0]"}, {"$glint", "0"}}, {});
+                                                 {"$glintu", "[0 0 0 0]"}, {"$glintv", "[0 0 0 0]"}, {"$glint", "0"}}, called);
         };
         coloured_ = create("g64proxy_colored", "UnlitGeneric", {{"$model", "1"}}, {{"G64Color", 0.25f}});
         eyes_ = {eyes("g64proxy_eyes0", "0"), eyes("g64proxy_eyes1", "1")};
+        litEyes_ = eyes("g64proxy_eyes2", "0", {{"G64Eye", 0.0f}, {"G64EyeToo", 0.0f}});
         shadowBuild_ = create("g64proxy_shadowbuild", "ShadowBuild", {{"$model", "1"}}, {});
         holes_ = {create("g64proxy_holes0", "VertexLitGeneric", {{"$model", "1"}, {"$alphatest", "1"}, {"$basetexture", kHoles}}, {}),
                   create("g64proxy_holes1", "VertexLitGeneric", {{"$model", "1"}, {"$alphatest", "1"}, {"$basetexture", kHoles}, {"$basetexturetransform", "center .5 .5 scale 1 1 rotate 180 translate 0 0"}}, {})};
@@ -620,7 +640,8 @@ private:
     std::vector<std::string> lines_;
     std::string model_;
     std::vector<Shot> shots_;
-    size_t brightened_ = 0;
+    size_t brightened_ = 0, glints_ = 0;
+    g64ms::IMaterial* litEyes_ = nullptr;   // with proxies
     g64ms::IMaterial *unlit_ = nullptr, *coloured_ = nullptr, *shadowBuild_ = nullptr;
     std::array<g64ms::IMaterial*, 2> holes_{};   // alpha tested, one with its texture turned round
     std::array<g64ms::IMaterial*, 2> eyes_{}, leaves_{};   // leaves: that sway in the wind, the second alpha tested

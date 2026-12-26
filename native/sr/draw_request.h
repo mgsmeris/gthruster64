@@ -86,7 +86,7 @@ struct DrawRequest {
     const ShadowState* flashlights = nullptr;   // the model is drawn once more under each (frame arena)
     int numFlashlights = 0;
     const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
-    const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye is drawn
+    const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye drawn takes one
 };
 
 // Records one draw. Reads only `request`; safe on any thread.
@@ -138,7 +138,8 @@ private:
     struct Entered;
     struct MeshPass;
     struct Prepared;
-    void writeEye(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, void* material);
+    void enterEye(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const Entered& entered);
+    EyeGlintDraw glintOf(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const BoneMatrix& bone);
     Entered enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own);
     Entered readyMaterial(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, const OverrideState::Choice& choice, int texture, void* own);
     bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass);
@@ -147,7 +148,6 @@ private:
     void* prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);
     void makeRoomForPlacedDecals(DrawRequest* request);
     void applyEyelids(const DrawArgs& args, DrawRequest* request);
-    void prepareEyeGlints(const DrawArgs& args, DrawRequest* request);
     void submit(std::vector<DrawRequest*> batch);
 
     RenderFront& front_;

@@ -1,4 +1,5 @@
 #include "render_queue.h"
+#include "draw_run.h"
 
 #include <algorithm>
 #include <cassert>
@@ -249,6 +250,7 @@ void RenderQueue::executePending() {
 
 void RenderQueue::renderThreadMain() {
     SetThreadDescription(GetCurrentThread(), kRenderThreadName);
+    t_rendersFrames = true;
     nativeThreadId_.store(GetCurrentThreadId(), std::memory_order_release);
     for (;;) {
         Job job;

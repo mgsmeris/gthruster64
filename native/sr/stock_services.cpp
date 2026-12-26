@@ -133,12 +133,21 @@ void* StockFront::depthMaterial(void* behind, int type) {
     return perMesh_;
 }
 
+void StockFront::beginDraw() { draws_.push_back({pendingBinds_.size(), frameData_.size()}); }
+
+void StockFront::endDraw() {
+    // What was allocated between draws goes with the outermost one.
+    frameData_.resize(draws_.size() > 1 ? draws_.back().frameData : 0);
+    draws_.pop_back();
+}
+
 OrderedSlot StockFront::reserveOrdered() {
     pumpPending();
     makeDepthMaterials();
     auto* slot = new Slot;
-    slot->binds = std::move(pendingBinds_);
-    pendingBinds_.clear();
+    const auto own = pendingBinds_.begin() + static_cast<ptrdiff_t>(draws_.empty() ? 0 : draws_.back().binds);
+    slot->binds.assign(own, pendingBinds_.end());
+    pendingBinds_.erase(own, pendingBinds_.end());
     return reinterpret_cast<OrderedSlot>(slot);
 }
 
@@ -163,6 +172,8 @@ bool StockFront::isTranslucent(void* material) { return static_cast<IMaterial*>(
 
 void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }
 void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
+
+bool StockFront::takesGlint(void* material) { return eyeGlintVar(*static_cast<IMaterial*>(material)) != nullptr; }
 
 void StockFront::setLightmap(void* material, void* texture) {
     if (plainBind_) return plainBind_->setLightmap(plainBind_->system, material, texture);
@@ -197,7 +208,7 @@ void StockFront::setAmbientCube(const Vec4* ambientCube) { ContextStream::setAmb
 void StockFront::setLocalLights(int lightCount, const LightDesc* lights) { ContextStream::setLocalLights(*system_.GetRenderContext(), lightCount, lights); }
 
 void* StockFront::allocFrameData(size_t bytes, size_t alignment) {
-    // Draws are carried out where they are recorded, so the memory is needed until the current draw ends; it is released with the frame.
+    // Draws are carried out where they are recorded, so the memory is needed until the current draw ends (endDraw).
     frameData_.push_back(std::make_unique<uint8_t[]>(bytes + alignment));
     const uintptr_t address = reinterpret_cast<uintptr_t>(frameData_.back().get());
     return reinterpret_cast<void*>((address + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1));
@@ -214,11 +225,8 @@ void StockFront::closeSubStream(SubStream* stream) {
     Slot* slot = &static_cast<OpenStream*>(stream)->slot();
     slot->stream.reset();
     for (Prepared* prepared : slot->binds) forget(prepared);
-    slot->binds.clear();
-    if (pendingBinds_.empty()) pendingBinds_.swap(slot->binds);   // the next draw's have room then
     delete slot;
     ++frame_;
-    frameData_.clear();
 }
 
 void StockFront::bind(g64ms::IMatRenderContext& context, BindToken token, const DrawConstants& constants) {

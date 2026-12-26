@@ -140,10 +140,15 @@ void ContextStream::setEyeParams(const EyeShaderParams& params) {
 }
 
 void ContextStream::setGlint(const EyeGlintDraw& glint) {
+    const bool drawn = !glint.image && glint.vertices && token_;
     if (glint.image) host_.uploadGlintImage(glint.texture, glint.image);
-    else if (glint.vertices) drawGlintTarget(glint);
+    if (drawn) {
+        if (host_.bindRunsProxies()) applyBinding();   // stock's bind before the glint; the one after it follows below
+        drawGlintTarget(glint);
+    }
     constants_.glint = glint.texture;
     bindingDirty_ = true;
+    if (drawn) applyBinding();
 }
 
 void ContextStream::setColorStream(const ColorStream* stream) {
@@ -291,7 +296,9 @@ void ContextStream::loadBones() {
     }
 }
 
-// Stock 0x1800261C0: the glint quads are drawn into the 32x32 target with the matrices cleared, then the context is put back.
+// Stock 0x1800261C0: the glint quads are drawn into the 32x32 target with the matrices cleared, then the context is put back. The eye's
+// material is bound again by the caller, with the values prepared for it: this may be the render thread, and a bind through the interface
+// calls the material's proxies, which may be Lua.
 void ContextStream::drawGlintTarget(const EyeGlintDraw& glint) {
     g64ms::IMaterial* material = host_.glintMaterial();
     if (!material || !glint.quadCount) return;
@@ -299,8 +306,6 @@ void ContextStream::drawGlintTarget(const EyeGlintDraw& glint) {
     bound_ = false;
     auto* target = static_cast<g64ms::ITexture*>(glint.texture);
     context_.PushRenderTargetAndViewport(target);
-    g64ms::IMaterial* const previousMaterial = context_.GetCurrentMaterial();
-    void* const previousProxy = context_.GetCurrentProxy();
     const MaterialHeightClipMode_t heightClip = context_.GetHeightClipMode();
     const int numBones = context_.GetCurrentNumBones();
     const bool clipping = context_.EnableClipping(false);
@@ -338,12 +343,10 @@ void ContextStream::drawGlintTarget(const EyeGlintDraw& glint) {
         context_.PopMatrix();
     }
     context_.PopRenderTargetAndViewport();
-    if (previousMaterial) context_.Bind(previousMaterial, previousProxy);
     context_.SetNumBoneWeights(numBones);
     context_.SetHeightClipMode(heightClip);
     context_.EnableClipping(clipping);
     context_.SetFlashlightMode(flashlight);
-    bindingDirty_ = true;
 }
 
 }   // namespace sr

@@ -53,6 +53,7 @@
 #include "../sr/bone_pose.h"
 #include "../sr/corpus.h"
 #include "../sr/gmod/istudiorender_gmod.h"
+#include "../sr/lighting.h"
 
 namespace {
 
@@ -686,6 +687,14 @@ int main(int argc, char** argv) {
                     prop([&] { studio->DrawModelArray(info, count, instances.data(), sizeof(sr::ModelArrayInstance), 0); });
                 };
                 draws.lookAt = [&](const sr::Vec3& target) { studio->SetEyeViewTarget(model.files.mdl.data(), 0, target); };
+                draws.lightEyes = [&](bool on) {
+                    sr::LightDesc lamp = {};
+                    lamp.type = sr::kLightPoint;
+                    lamp.color = {1, 1, 1};
+                    lamp.position = {40, 30, 70};   // where the eyes look
+                    lamp.attenuation0 = 1.0f;
+                    studio->SetLocalLights(on ? 1 : 0, on ? &lamp : nullptr);
+                };
                 draws.setDecals = [&](sr::DecalHandle decals) { info.decals = decals; };
                 std::vector<sr::ColorMeshInfo> colorMeshes(1024);
                 draws.setLightmap = [&](g64ms::ITexture* lightmap) {
@@ -852,6 +861,7 @@ int main(int argc, char** argv) {
         check(differing == 0 && proxyCalls.calls() > 0, "the draws call the proxies stock's do, in the same order",
               std::to_string(proxyCalls.models()) + " models, " + std::to_string(proxyCalls.calls()) + " calls, " + std::to_string(differing) + " cases differ");
         check(proxyCalls.eyeVars() > 0, "the draws leave the eyes' projections in their materials", std::to_string(proxyCalls.eyeVars()));
+        check(proxyCalls.glints() > 0, "eyes in the light have a glint, and their proxies run again after it", std::to_string(proxyCalls.glints()));
         // The game's studio renderer shows nothing in this window.
         if (studioName == "ours") check(proxyCalls.wrongPictures() == 0 && proxyCalls.pictures() > 0, "a proxy's $alpha and $color are drawn, not the draw's",
               std::to_string(proxyCalls.pictures()) + " pictures, " + std::to_string(proxyCalls.wrongPictures()) + " wrong");

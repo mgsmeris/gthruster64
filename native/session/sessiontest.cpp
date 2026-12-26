@@ -77,7 +77,8 @@ static uint32_t LuaRows(luacost::Row* out, uint32_t capacity, uint64_t calls)
     const luacost::Row rows[] = {
         { "HUDPaint", "", 0, 1, luacost::Kind::Hook, luacost::Realm::Client, true, 0, 0, calls, calls * 900000, calls * 100000, 1200000, 0, 0 },
         { "", file.c_str(), 17, 2, luacost::Kind::Function, luacost::Realm::Client, false, 0, uint32_t(calls), 0, calls * 800000, calls * 700000, 0, calls * 200000, calls * 4096 },
-        { timer.c_str(), "", 3, 3, luacost::Kind::Panel, luacost::Realm::Client, true, 0, 0, calls, calls * 100000, calls * 100000, 150000, 0, 0 } };
+        // its own time shrinks a little from second to second, as totals do when the clock's rate is measured anew
+        { timer.c_str(), "", 3, 3, luacost::Kind::Panel, luacost::Realm::Client, true, 0, 0, calls, calls * 100000, 5000000 - calls * 100, 150000, 0, 0 } };
     const uint32_t n = (std::min)(capacity, uint32_t(std::size(rows)));
     std::copy_n(rows, n, out);
     return n;
@@ -124,6 +125,7 @@ static uint32_t TakePresents(G64PresentRecord* out, uint32_t capacity, uint64_t*
 
 struct ReadFile_
 {
+    size_t luaCells = 0; ptrdiff_t luaBelowZero = 0;
     std::map<int, int> blocks;                                          // of each type
     std::map<int, std::vector<std::string>> columns;                    // by table
     std::map<int, std::vector<std::vector<uint32_t>>> rows;
@@ -202,6 +204,14 @@ static ReadFile_ Parse(const std::string& file)
                 for (int shift = 0; shift < 32; shift += 8)
                     for (uint32_t r = 0; r < rows; r++) out.rows[p[0]][first + r][column] |= uint32_t(p[c++]) << shift;
         }
+        else if (h.type == uint16_t(session::BlockType::LuaSecond))
+            for (size_t c = 8; c + 32 <= payload.size(); c += 32)
+            {
+                uint32_t cells[8];     // the row's number first
+                memcpy(cells, p + c, sizeof cells);
+                out.luaCells++;
+                out.luaBelowZero += std::count(cells + 1, cells + 8, UINT32_MAX);
+            }
         else if (h.type == uint16_t(session::BlockType::SlowFrame))
         {
             session::SlowFrameHeader slow;
@@ -419,6 +429,7 @@ static void TestKnownFrames(const std::wstring& folder)
     Check(f.Cell(3, 3, "players") == 63 && int32_t(f.Cell(3, 3, "x256")) == -3 && f.Cell(3, 3, "tick_rate") == 66, "the second's figures too");
     Check(f.slow.size() == 1 && f.slow[0].number == KnownSlow && f.slow[0].scopes == 3 && f.slow[0].luaRows == 3, "the one slow frame has its scopes and Lua rows",
           std::to_string(f.slow.size()) + " slow");
+    Check(f.luaCells >= 3 && f.luaBelowZero == 0, "a Lua total that shrinks a little adds nothing", std::to_string(f.luaBelowZero) + " below zero of " + std::to_string(f.luaCells));
     Check(f.blocks.at(int(session::BlockType::LuaSecond)) >= 1 && f.blocks.at(int(session::BlockType::Event)) >= 7, "Lua seconds, markers and state changes");
 
     using session::SourceState;

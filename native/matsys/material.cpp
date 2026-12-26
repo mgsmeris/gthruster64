@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "diag.h"
+#include "draw_run.h"
 #include "gmod/ishader.h"
 #include "material_dict.h"
 #include "render/textures/gmod_texture.h"
@@ -848,7 +849,8 @@ void Material::buildProxies() {
 
 void Material::ensureProxies() {
     settle();
-    if (precachedVars_ && !proxiesBuilt_) buildProxies();
+    // Making them may run Lua. A load the render thread does while the game thread waits leaves them for the next bind.
+    if (precachedVars_ && !proxiesBuilt_ && !onDrawingThread()) buildProxies();
 }
 
 void Material::Uncache(bool preserveVars) {
@@ -1185,6 +1187,11 @@ const char* Material::GetShaderName() const {
 }
 void Material::CallBindProxy(void* renderable) {
     if (Material* page = subRectPage()) return page->CallBindProxy(renderable);
+    if (onDrawingThread()) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) Note("proxies of \"%s\" asked for on a drawing thread: not called\n", name_.c_str());
+        return;
+    }
     ensureProxies();
     proxies_.bind(renderable);
 }

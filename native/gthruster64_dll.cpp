@@ -4596,12 +4596,12 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* info)
         static_cast<unsigned long long>(info->ExceptionRecord->NumberParameters > 1 ? p[1] : 0), GetCurrentThreadId());
     // the callers, unwound from the fault's context with the x64 unwind tables; a stack pointer that leads nowhere readable
     // gives none
-    constexpr int Callers = 12;
+    constexpr int Callers = 32;
     CONTEXT ctx = *info->ContextRecord;
     DWORD64 rips[Callers + 1];   // the fault's own address first
     DWORD64 low = 0, high = 0;
     const int frames = ReadableRange(ctx.Rsp, low, high) ? UnwindWithin(ctx, low, high, rips, int(std::size(rips))) : 0;
-    char line[1024];
+    char line[1900];
     size_t used = 0;
     for (int frame = 1; frame < frames; frame++)
     {

@@ -145,6 +145,9 @@ public:
     // Whether a draw's sub-stream may be recorded later and on another thread. A front that executes a stream where it records it (the stock
     // material system's context) says false, and the drawer records every draw inline, in order, on the game thread.
     virtual bool recordsAsynchronously() const { return true; }
+    // Around each draw, from its first allocation until it is recorded. Draws nest: a proxy may be Lua that draws a model.
+    virtual void beginDraw() {}
+    virtual void endDraw() {}
     // Game thread.
     virtual OrderedSlot reserveOrdered() = 0;
     // `tinted`: the draw's setColorModulation is not plain white, so the draw does not use the $color and $alpha the material has now;
@@ -166,6 +169,8 @@ public:
     // The variables of an eye's material that it has (game thread, before its bind), and the glint made for it.
     virtual void writeEyeVars(void* material, const EyeVars& vars) { (void)material; (void)vars; }
     virtual void writeEyeGlint(void* material, TextureHandle glint) { (void)material; (void)glint; }
+    // Whether the material has $glint: stock makes no glint for one without it.
+    virtual bool takesGlint(void* material) { (void)material; return true; }
     // Whether the shader reads the model matrix of a model with bones, the one in slot 0, besides the skinning: to sway, or because it does not
     // skin. Asked after prepareBind; true where the front cannot tell.
     virtual bool readsModelMatrix(void* material) { (void)material; return true; }

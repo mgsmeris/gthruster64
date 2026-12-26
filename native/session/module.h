@@ -169,7 +169,7 @@ static void ReadSurroundings(session::Surroundings& s)
         Refuse(Source::RenderWait, g_closedFrames(&frames, &thread) ? nullptr : "another material system draws");
     }
     Refuse(Source::LimiterWait, engineframe::Idle() ? nullptr : "engine_frame is off or was refused, so its wait is among the unnamed time");
-    Refuse(Source::Collector, g_vmSite0 >= 0 ? nullptr : NoNewVm);
+    Refuse(Source::Collector, g_newVm ? nullptr : NoNewVm);
     Refuse(Source::LuaMemory, g_newVm ? nullptr : NoNewVm);
     Refuse(Source::FileReads, g_core.load(std::memory_order_acquire) ? nullptr : "gthruster64_core.dll is not loaded");
     s.luaHeapBytes = g_luaHeapBytes.load(std::memory_order_relaxed);

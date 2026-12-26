@@ -28,6 +28,8 @@ public:
     ~StockFront() override;
 
     bool recordsAsynchronously() const override { return false; }
+    void beginDraw() override;
+    void endDraw() override;
     OrderedSlot reserveOrdered() override;
     BindToken prepareBind(void* material, void* proxyData, bool tinted) override;
     bool readsModelMatrix(void* material) override { return !plainBind_ || plainBind_->readsModelMatrix(material); }
@@ -37,6 +39,7 @@ public:
     bool isTranslucent(void* material) override;
     void writeEyeVars(void* material, const EyeVars& vars) override;
     void writeEyeGlint(void* material, TextureHandle glint) override;
+    bool takesGlint(void* material) override;
     bool modulate(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
@@ -82,6 +85,10 @@ private:
     std::optional<bool> takesMorphs_;
     std::vector<Prepared*> pendingBinds_, spareBinds_;
     std::vector<std::unique_ptr<uint8_t[]>> frameData_;
+    struct Outer {
+        size_t binds, frameData;
+    };
+    std::vector<Outer> draws_;   // the draws under way, each with what was there before it: that belongs to those around it
     g64ms::IMaterial* glint_ = nullptr;
     Prepared* bound_ = nullptr;
     void* perMesh_ = nullptr;   // the material setShadowedMaterial or depthMaterial wrote last for a mesh; only compared

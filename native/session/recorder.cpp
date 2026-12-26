@@ -764,8 +764,10 @@ private:
 
     LuaCells CellsOf(const luacost::Row& r, const LuaBefore& b) const
     {
-        return { Since(b.calls, r.calls), NsUnits(r.inclusiveNs - b.inclusive), NsUnits(r.exclusiveNs - b.exclusive), NsUnits(r.worstNs),
-                 NsUnits(r.interpretedNs - b.interpreted), Since(b.samples, r.samples), Since(b.bytes, r.allocBytes) };
+        // The clock's rate is measured anew for every snapshot, so a total that stood still may come out a little lower than before.
+        const auto grown = [this](uint64_t before, uint64_t now) { return now > before ? NsUnits(now - before) : 0; };
+        return { Since(b.calls, r.calls), grown(b.inclusive, r.inclusiveNs), grown(b.exclusive, r.exclusiveNs), NsUnits(r.worstNs),
+                 grown(b.interpreted, r.interpretedNs), Since(b.samples, r.samples), Since(b.bytes, r.allocBytes) };
     }
     void LuaSecond(const LuaSnapshot& snapshot)
     {
@@ -784,7 +786,7 @@ private:
             if (r.id >= luacost::MaxRows) continue;
             LuaBefore& b = luaBefore_[r.id];
             const LuaCells cells = CellsOf(r, b);
-            b = { r.calls, r.inclusiveNs, r.exclusiveNs, r.interpretedNs, r.allocBytes, r.samples };
+            b = { r.calls, (std::max)(b.inclusive, r.inclusiveNs), (std::max)(b.exclusive, r.exclusiveNs), (std::max)(b.interpreted, r.interpretedNs), r.allocBytes, r.samples };
             if (cells.calls || cells.inclusive || cells.bytes) changed.push_back({ &r, cells });
         }
         if (!file_.IsOpen() || changed.empty()) return;

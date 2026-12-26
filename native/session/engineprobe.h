@@ -88,7 +88,7 @@ private:
     static constexpr int SlotNetworkable = 0, SlotHighestIndex = 6;                                 // IClientEntityList
     static constexpr int SlotUnknown = 0, SlotClass = 2, SlotDormant = 8;                           // IClientNetworkable
     static constexpr int SlotAbsOrigin = 9;                                                         // IClientEntity
-    static constexpr size_t OffMaxClients = 0x14, OffTickInterval = 0x1C;                           // CGlobalVarsBase
+    static constexpr size_t OffTickInterval = 0x28;    // the game's CGlobalVarsBase: its times are doubles, unlike the SDK's
     static constexpr size_t OffClassName = 0x10;                                                    // ClientClass::m_pNetworkName
 
     template <typename T> static T At(const void* p, size_t offset)
@@ -182,8 +182,8 @@ private:
     {
         if (const unsigned char* const globals = globals_ ? *globals_ : nullptr)
         {
-            const float interval = At<float>(globals, OffTickInterval);
-            if (interval > 0) out.tickRate = uint32_t(1 / interval + 0.5f);
+            const double interval = At<double>(globals, OffTickInterval);
+            if (interval > 0.001 && interval < 1) out.tickRate = uint32_t(1 / interval + 0.5);
         }
     }
     void ReadPlace(Surroundings& out)
@@ -191,12 +191,17 @@ private:
         if (placeWanted_)
             if (void* const player = Networkable(Method<int (*)(void*)>(engine_, SlotLocalPlayer)(engine_)))
             {
-                // C_BaseEntity::GetAbsOrigin hands out the vector it keeps unless it is out of date; the vector is read, the method is not called
+                // C_BaseEntity::GetAbsOrigin hands out one of two vectors: another place, when its flag is set, or the entity's own, which it
+                // brings up to date first. The vector is read, the method is not called.
                 const void* const entity = Method<void* (*)(void*)>(player, SlotUnknown)(player);
                 const auto* const code = Method<const unsigned char*>(entity, SlotAbsOrigin);
-                if (Has(code, "40534883EC2080B9????????00488BD9740D488D81????????"))
+                if (Has(code, "40534883EC2080B9????????00488BD9740D488D81????????4883C4205BC3E8????????488D83????????"))
+                {
+                    const bool moved = At<uint8_t>(entity, At<uint32_t>(code, 8)) != 0;
+                    const size_t vector = At<uint32_t>(code, moved ? 21 : 39);
                     for (size_t axis = 0; axis < 3; axis++)
-                        out.place[axis] = int32_t(std::lround(At<float>(entity, At<uint32_t>(code, 21) + axis * sizeof(float)) / PlaceSteps));
+                        out.place[axis] = int32_t(std::lround(At<float>(entity, vector + axis * sizeof(float)) / PlaceSteps));
+                }
                 else
                 {
                     placeWanted_ = false;

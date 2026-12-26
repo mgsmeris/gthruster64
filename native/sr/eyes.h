@@ -48,10 +48,15 @@ void storeEyeVars(Material& material, const EyeVars& vars) {
     store("$glintv", tokens[5], vars.glintV, 4);
 }
 
+template <class Material>
+auto* eyeGlintVar(Material& material) {
+    static unsigned int token = 0;
+    return material.FindVarFast("$glint", &token);
+}
+
 template <class Texture, class Material>
 void storeEyeGlint(Material& material, TextureHandle glint) {
-    static unsigned int token = 0;
-    if (auto* var = material.FindVarFast("$glint", &token)) var->SetTextureValue(static_cast<Texture*>(glint));
+    if (auto* var = eyeGlintVar(material)) var->SetTextureValue(static_cast<Texture*>(glint));
 }
 
 // The eyelids of an eyeball (stock 0x180025550): the lids turn with the eye. Each lid's angle comes from its three flexes (raiser, neutral,

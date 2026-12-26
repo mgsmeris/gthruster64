@@ -1,4 +1,4 @@
-build 0.2.79
+build 0.2.80
 0c83a03905fea5fde3cc92d80b0020efc247a2a3900b54eeeab9ba12f49ce6db gmod_win64.exe
 f65f5e99a05677b83fa80ded5e6426614ab158f66b5f6a04875467e93df52a1d bin\win64\engine.dll
 405619a25797b2b79c88d707b90b71e92f8974889b7ab5b2aa1129db250dff66 garrysmod\bin\win64\client.dll

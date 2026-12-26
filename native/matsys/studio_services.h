@@ -53,6 +53,7 @@ public:
     bool isTranslucent(void* material) override;
     void writeEyeVars(void* material, const sr::EyeVars& vars) override;
     void writeEyeGlint(void* material, sr::TextureHandle glint) override;
+    bool takesGlint(void* material) override;
     bool holdsDrawState(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;

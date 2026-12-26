@@ -275,6 +275,7 @@ void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
 
 void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }
 void StudioServices::writeEyeGlint(void* material, sr::TextureHandle glint) { sr::storeEyeGlint<ITexture>(*materialOf(material), glint); }
+bool StudioServices::takesGlint(void* material) { return sr::eyeGlintVar(*materialOf(material)) != nullptr; }
 
 // Lua may read the values right after the draw, so a material that is still loading (one the shaders were just reset for) is waited for.
 bool StudioServices::modulate(void* handle, const float* color, float alpha) {

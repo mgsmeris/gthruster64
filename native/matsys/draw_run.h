@@ -44,6 +44,10 @@ struct DrawRunThread {
 };
 
 inline thread_local DrawRunThread* t_drawRun = nullptr;
+inline thread_local bool t_rendersFrames = false;   // the render thread, while there is one
+
+// Whether this thread draws what the game thread recorded. Proxies may be Lua and never run on it.
+inline bool onDrawingThread() { return t_rendersFrames || t_drawRun != nullptr; }
 
 // A model draw's slot command (CommandKind::Slot) as its owner tells it: filled yet, may it run on a worker, and its draws.
 struct SlotWeight {

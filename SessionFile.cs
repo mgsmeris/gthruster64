@@ -218,8 +218,10 @@ sealed class SessionFile
     static List<(uint, LuaCells)> ReadLua(ref Cursor p, int count)
     {
         var rows = new List<(uint, LuaCells)>();
-        for (; count > 0; count--) rows.Add((p.U32(), new LuaCells(p.U32(), p.U32(), p.U32(), p.U32(), p.U32(), p.U32(), p.U32())));
+        for (; count > 0; count--) rows.Add((p.U32(), new LuaCells(p.U32(), Time(p.U32()), Time(p.U32()), p.U32(), Time(p.U32()), p.U32(), p.U32())));
         return rows;
+        // Recordings made before 0.2.80 have the largest number where a time came out a little below zero.
+        static uint Time(uint units) => units == uint.MaxValue ? 0 : units;
     }
 
     SlowFrame ReadSlowFrame(ref Cursor p)

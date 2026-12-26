@@ -1345,7 +1345,7 @@ EyeDrawResult drawEyes(StudioDrawer::Mode mode, unsigned threads, const EyeScena
     front.BeginFrame();
     StudioRenderConfig config = {};
     config.eyeGlintPixelWidthLodThreshold = scenario.pixelWidthThreshold;
-    config.flags = 1;
+    config.flags = 1 | kConfigEyes;
     front.UpdateConfig(config);
     front.SetViewState({150, 0, 70}, {0, -1, 0}, {0, 0, 1}, {1, 0, 0});
     front.SetEyeViewTarget(nullptr, 0, {150, 0, 70});

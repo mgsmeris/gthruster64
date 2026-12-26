@@ -80,6 +80,8 @@ public:
                               const ColorStream* colors, const FlexDraw* flex) = 0;
     // The draws that follow are a static prop's model pass (SubStream::setGroupable), until it is called with false.
     virtual void groupDraws(bool on) { (void)on; }
+    // Whether bind() calls the material's proxies, as the stock material system's does. Else they have run on the game thread.
+    virtual bool bindRunsProxies() const { return false; }
     // `___glintbuildmaterial`, the material the render target glint is drawn with; null when it cannot be made.
     virtual g64ms::IMaterial* glintMaterial() = 0;
     // Writes the 32x32 BGRA image of an eye's glint into a procedural texture. Where this runs is the host's rule.

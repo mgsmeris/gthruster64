@@ -8,7 +8,7 @@ namespace sr {
 
 // The number goes up with every change of the classes behind it: a studiorender.dll beside a g64render.dll of another version gets no
 // answer then, and draws through the stock interfaces instead of calling through the wrong slots.
-constexpr const char kStudioServicesName[] = "G64StudioServices010";
+constexpr const char kStudioServicesName[] = "G64StudioServices011";
 
 // Plain pointers, so nothing crosses the DLL border but the abstract classes of a2_api.h and geometry_api.h. The objects live as long as
 // the material system does; they work once its device exists (the first BeginFrame of the engine).
