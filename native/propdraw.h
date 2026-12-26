@@ -174,12 +174,16 @@ struct Scratch
 };
 inline Scratch g_scratch;
 
-// The models that have a prop with a colour. A static prop keeps its colour as long as the map, so each is asked once: `asked` has a
-// mark of the prop and its place for every ModelInstance_t. Another prop in the place of one means another map.
+// The models that have a prop with a colour, or with a lightmap texture. A static prop keeps both as long as the map, so each is asked
+// once: `asked` has a mark of the prop and its place for every ModelInstance_t. Another prop in the place of one means another map.
 struct Colours
 {
     std::vector<uint32_t> asked;
     std::vector<const char*> models;
+    // Bits of a mark, for a prop that was hidden whenever it was gone through.
+    static constexpr uint32_t LightmapKnown = 2;    // it has none
+    static constexpr uint32_t LightmapLoaded = 4;   // the engine has been asked once to load what tells
+    static constexpr uint32_t Bits = LightmapKnown | LightmapLoaded;
     bool Has(const char* model) const { return std::find(models.begin(), models.end(), model) != models.end(); }
 };
 inline Colours g_colours;
@@ -375,7 +379,7 @@ inline uint32_t MarkOf(const Prop& prop)
     memcpy(&across, origin, sizeof across);
     memcpy(&height, &origin[2], sizeof height);
     const uint64_t both = (reinterpret_cast<uintptr_t>(prop.renderable) + height ^ across) * 0x9E3779B97F4A7C15ull;
-    return static_cast<uint32_t>(both >> 32) | 1;
+    return (static_cast<uint32_t>(both >> 32) | 1) & ~Colours::Bits;
 }
 
 inline void AskColour(const Prop& prop)
@@ -401,7 +405,7 @@ inline bool FindModels(Scratch& s, const Prop* props, int count, void* modelCach
         s.modelOf[size_t(i)] = i > 0 && prop.model == props[i - 1].model ? s.modelOf[size_t(i) - 1] : FindModel(s, modelCache, prop.model);
         uint32_t& asked = g_colours.asked[prop.instance];
         const uint32_t mark = MarkOf(prop);
-        if (asked == mark) continue;
+        if ((asked & ~Colours::Bits) == mark) continue;
         if (asked && mayRestart)
         {
             std::fill(g_colours.asked.begin(), g_colours.asked.end(), 0);
@@ -443,6 +447,23 @@ inline void PassBy(const Scratch& s)
     }
 }
 
+// Whether a hidden prop has a lightmap texture, which the engine's draw of it would leave in the materials. ToEngine: it has to load the
+// prop's baked lighting before anybody knows, which it does only where it draws; asked for once, then in one pass of 64.
+enum class HiddenLightmap { No, Yes, ToEngine };
+inline HiddenLightmap LightmapOf(char* modelRender, const Prop& prop, const Model& model)
+{
+    uint32_t& known = g_colours.asked[prop.instance];
+    if (known & Colours::LightmapKnown) return HiddenLightmap::No;
+    if ((known & Colours::LightmapLoaded) && ((g_counts.passes + prop.instance) & 63)) return HiddenLightmap::No;
+    const char* colors = nullptr;
+    const char* instance = At<const char*>(modelRender, 0x18) + size_t(prop.instance) * InstanceSize;
+    const Baked baked = BakedLighting(modelRender, instance, model, &colors);
+    if (baked == Baked::Usable && At<void*>(colors, offsetof(sr::ColorMeshInfo, lightmap))) return HiddenLightmap::Yes;
+    if (baked == Baked::Usable || (baked == Baked::Absent && !model.bakedLight)) known |= Colours::LightmapKnown;
+    known |= Colours::LightmapLoaded;
+    return baked == Baked::Engine ? HiddenLightmap::ToEngine : HiddenLightmap::No;
+}
+
 // Sorts the props into those hidden (passedBy if they leave something), those to draw here (records) and those for the engine (toEngine).
 // False when the array is the engine's: a prop has a lightmap texture, which every draw of its materials leaves in them or takes away,
 // so the order of all of them counts.
@@ -459,6 +480,16 @@ inline bool Gather(Scratch& s, char* modelRender, const Prop* props, int count, 
         Model& model = s.models[static_cast<size_t>(index)];
         if (!model.hardware) continue;
         const bool hidden = g_pass->hidden(model.hardware, prop.modelToWorld);
+        if (hidden)
+        {
+            const HiddenLightmap lightmap = LightmapOf(modelRender, prop, model);
+            if (lightmap == HiddenLightmap::Yes)
+            {
+                g_colours.models.push_back(prop.model);
+                return false;
+            }
+            if (lightmap == HiddenLightmap::ToEngine) { s.toEngine.push_back(prop); continue; }
+        }
         g_counts.hidden += hidden;
         if (hidden && !ToPassBy(model, static_cast<int16_t>(prop.skin))) continue;
         Record record = { &prop, nullptr, nullptr, index, 0, NoLighting };

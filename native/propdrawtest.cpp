@@ -40,7 +40,7 @@ struct SceneModel
     bool proxies = false, repeats = false;
 };
 
-struct SceneMaterial { float color[3]; };
+struct SceneMaterial { float color[4]; const void* lightmap = nullptr; };   // the last draw's; the fourth of the colour is unused
 
 struct SceneRenderable { void** vtable; float color[3]; };
 
@@ -114,7 +114,12 @@ static void RecordDraw(char kind, const sr::DrawModelInfo* info, const float* ma
 // What the draw leaves in the model's materials.
 static void LeaveColour(const sr::DrawModelInfo* info)
 {
-    for (void* material : ModelWith(info->hardwareData)->materials) memcpy(static_cast<SceneMaterial*>(material)->color, g_state.color, 12);
+    for (void* material : ModelWith(info->hardwareData)->materials)
+    {
+        auto* left = static_cast<SceneMaterial*>(material);
+        memcpy(left->color, g_state.color, 12);
+        left->lightmap = info->colorMeshes ? static_cast<const sr::ColorMeshInfo*>(info->colorMeshes)->lightmap : nullptr;
+    }
 }
 
 static const SceneModel* ModelWith(const void* hardware)
@@ -437,7 +442,7 @@ static void Compare(const char* name, std::mt19937& random, int scenes, int mode
     if (wrong) printf("        %zu differ\n", wrong);
     for (const auto& [field, count] : fields) printf("        %s: %zu\n", field.c_str(), count);
     if (wholeOrder) Expect(order == 0, std::string(name) + ": in the engine's order");
-    Expect(colours == 0, std::string(name) + ": the same colour is left in every material");
+    Expect(colours == 0, std::string(name) + ": the same colour and lightmap are left in every material");
     Expect(proxies == 0, std::string(name) + ": the props with proxies are gone through in the engine's order, hidden or not (" + std::to_string(proxied) + ")");
     Expect(missed == 0, std::string(name) + ": every model, skin and LOD with repeatable proxies is gone through");
     Expect(results == 0 && balance == 0, std::string(name) + ": the same result, and every lock and matrix given back");
