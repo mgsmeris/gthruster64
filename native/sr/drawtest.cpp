@@ -78,7 +78,7 @@ void testOverrides() {
     state.forceOverride(&c, OverrideType::DepthWrite);
     check(state.pick(4, &own) == &c && state.pick(3, &own) == &c, "a typed forced override blocks the by-index ones");
     state.forceOverride(nullptr, OverrideType::DepthWrite);
-    check(state.pick(4, &own) == nullptr, "a depth override without a material draws nothing");
+    check(state.pick(4, &own) == nullptr && state.choose(4, &own).type == OverrideType::DepthWrite, "a depth override without a material, the client's, stays one: the drawer takes a depth material");
     state.forceOverride(nullptr, OverrideType::Normal);
     check(state.pick(4, &own) == &own, "the engine's clear keeps the model's material while no global is set");
 

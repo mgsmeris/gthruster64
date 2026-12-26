@@ -48,6 +48,8 @@ if /i "%1"=="test" (
   obj\moduletest.exe 1 studio=ours decals=1 || exit /b 1
   obj\moduletest.exe 2 studio=ours decals=1 || exit /b 1
   if exist obj\sa12\shaderapidx9.dll (obj\moduletest.exe 2 system=game studio=ours files=game decals=1 || exit /b 1)
+  obj\moduletest.exe 1 studio=ours files=game shadows=1 || exit /b 1
+  obj\moduletest.exe 2 studio=ours files=game shadows=1 quality=soft,reversed map=2048 || exit /b 1
   obj\moduletest.exe 1 studio=ours || exit /b 1
   obj\moduletest.exe 2 studio=ours files=ours || exit /b 1
   obj\moduletest.exe 2 studio=ours files=game || exit /b 1

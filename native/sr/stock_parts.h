@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "depth_material.h"
 #include "gmod/imaterialsystem.h"
 
 namespace sr {
@@ -32,7 +33,7 @@ public:
     void runProxies(void* material, void* proxyData) override;
     bool bindRunsProxies() const override { return true; }
     bool isTranslucent(void* material) override;
-    bool leavesNoDepth(void* material) override;
+    void* depthMaterial(void* material, bool colour) override;
     void writeEyeVars(void* material, const EyeVars& vars) override;
     void writeEyeGlint(void* material, TextureHandle glint) override;
     bool modulate(void* material, const float* color, float alpha) override;
@@ -74,6 +75,7 @@ private:
     std::vector<Prepared*> pendingBinds_;
     std::vector<std::unique_ptr<uint8_t[]>> frameData_;
     g64ms::IMaterial* glint_ = nullptr;
+    std::array<g64ms::IMaterial*, DepthMaterialKind::kCount> depthMaterials_ = {};   // made when first drawn with
     Prepared* bound_ = nullptr;
     struct Saved;
     std::unique_ptr<Saved> saved_;

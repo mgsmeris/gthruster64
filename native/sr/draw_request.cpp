@@ -271,8 +271,8 @@ struct StudioDrawer::Entered {
 };
 
 // What stock does with one mesh before its bind (studiorender 0x45F0): the material drawn gets the modulation of the context, then its
-// proxies run. Behind a typed override the material it stands in front of gets full alpha; a shadow build binds it as well, a depth
-// pass may leave the mesh out for it and leaves the depth material's own colour alone.
+// proxies run. Behind a typed override the material it stands in front of gets full alpha; a shadow build binds it as well. A depth
+// pass draws with the depth material that suits it, whatever material came with the override, and leaves that one's colour alone.
 StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own) {
     const OverrideState::Choice choice = pass.overrides.choose(texture, own);
     Entered entered;
@@ -289,7 +289,7 @@ StudioDrawer::Entered StudioDrawer::enterMesh(const ContextBlock& block, const D
             entered.ran = true;
         }
         if (choice.type != OverrideType::BuildShadows) {
-            if (behind && front_.leavesNoDepth(behind)) entered.material = nullptr;
+            entered.material = behind ? front_.depthMaterial(behind, choice.type == OverrideType::SsaoDepthWrite) : nullptr;
             return entered;
         }
     }

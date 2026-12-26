@@ -235,7 +235,7 @@ inline void StateTests(IShaderShadow* shadow, IShaderAPI* api)
     Sa12DepthState(shadowMap, DXGI_FORMAT_D16_UNORM, &func, &enabled, &bias, &slope);
     Check(bias == 7 && slope == 2.0f, "shadow map bias on a 16 bit buffer is what it was", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
     Sa12DepthState(shadowMap, DXGI_FORMAT_D32_FLOAT, &func, &enabled, &bias, &slope);
-    Check(bias == -1678 && slope == -2.0f, "shadow map bias on a float buffer: the float's step of 2^-24 in [0.5, 1), pushed the reversed way", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
+    Check(bias == -26844 && slope == -2.0f, "shadow map bias on a float buffer: sixteen of the float's steps for one of stock's, pushed the reversed way", (std::to_string(bias) + ", " + std::to_string(slope)).c_str());
 
     shadow->SetDefaultState();
     shadow->EnableDepthTest(false);

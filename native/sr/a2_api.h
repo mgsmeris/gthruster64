@@ -157,8 +157,9 @@ public:
     virtual bool bindRunsProxies() const { return false; }
     // As the material stands now: a faded one is translucent whatever its file says.
     virtual bool isTranslucent(void* material) { (void)material; return false; }
-    // Whether a depth pass leaves the material out: blended without an alpha test, or not drawn at all.
-    virtual bool leavesNoDepth(void* material) { (void)material; return false; }
+    // The material a mesh of `material` writes its depth with (sr/depth_material.h), with the values it needs of it; `colour` for the
+    // pass that writes depth as a colour. Null when a depth pass leaves the mesh out: blended without an alpha test, or not drawn at all.
+    virtual void* depthMaterial(void* material, bool colour) { (void)material; (void)colour; return nullptr; }
     // The modulation stock writes into the material of every mesh it goes through, drawn or filtered out: $alpha, then $color
     // (studiorender 0x4B2F, 0x4B57). It stays there until something else writes it, and Lua reads it. A null `color` leaves $color.
     // Returns hasProxies.

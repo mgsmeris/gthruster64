@@ -174,7 +174,8 @@ bool MaterialSystem::UpdateConfig(bool forceUpdate) {
         if (live()) live()->drain();
         cvar_->ProcessQueuedMaterialThreadConVarSets();
     }
-    if (!live()) return false;
+    // Before there is a device as well: the engine reads the console so (0x112359, 0x11275F), and hands the result to SetMode, which writes
+    // all of it back into the console. Without it the shadow map bias of the constructor (0.5, 262144) would replace the console's.
     return OverrideConfig(configFromConsole(), forceUpdate);
 }
 

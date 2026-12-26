@@ -28,7 +28,8 @@ using MdlHandle = uint16_t;
 using DecalHandle = void*;
 using ProxyData = void*;
 
-enum class OverrideType : int32_t { Normal = 0, BuildShadows, DepthWrite, SsaoDepthWrite };
+// One byte: the client and the engine pass it in r8b and leave the rest of the register as it was (client 0x309C10), and stock keeps a byte (0x61BC7).
+enum class OverrideType : uint8_t { Normal = 0, BuildShadows, DepthWrite, SsaoDepthWrite };
 
 constexpr int kAddDecalToAllLods = -1;
 constexpr int kStudioRenderSlotCount = 53;

@@ -75,6 +75,7 @@ constexpr uint32_t Sm1TextureBits(int stage, uint32_t type) { return type << (2 
 // set of the OpenGL tutorials' shadow chapter), rotated by interleaved gradient noise (Jimenez 2014) per
 // pixel so that the 16 taps do not show as bands. Each tap is itself a bilinear compare. The disc's radius
 // is a fixed width in the map: 2.5 texels of a 1024 map, so a larger map keeps the same width in the world.
+constexpr float SoftShadowTexels = 2.5f, SoftShadowMapSize = 1024.0f;   // as below
 inline const char* SoftShadowHlsl()
 {
     return R"hlsl(

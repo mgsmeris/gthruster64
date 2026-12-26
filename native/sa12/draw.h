@@ -1770,6 +1770,10 @@ public:
         }
         // 2^bits steps per 1.0 on the UNORM buffers (D16 and D24). A float buffer counts 2^(23 - exponent(z)):
         // 2^24 for depth in [0.5, 1) and finer toward 0, so a reversed buffer's bias shrinks with the distance.
+        // A shadow map's surfaces are many near planes away, where that leaves next to nothing of the bias: sixteen steps for one make it
+        // the stock bias, up to twice, at 16 near planes (64 units of the player's flashlight).
+        constexpr double ReversedShadowSteps = 16.0;
+        if (s.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS && IsReversedDepth(dsf)) depthUnits *= float(ReversedShadowSteps);
         double steps = double(depthUnits) * (dsf == DXGI_FORMAT_D16_UNORM ? 65536.0 : 16777216.0);
         // a reversed buffer (depth.h) counts a nearer surface as a larger value: the bias pushes the other way
         if (IsReversedDepth(dsf)) { steps = -steps; slope = -slope; }

@@ -120,12 +120,20 @@ void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, Re
     }, this);
     context_ = &context;
     occluded_.attach(queue, context);
-    auto document = std::make_unique<VmtDoc>();
-    document->parseOwned(std::vector<char>(std::begin(kGlintMaterialDocument), std::end(kGlintMaterialDocument) - 1));
-    glintMaterial_ = materials.create(kGlintMaterialName, std::move(document));
-    if (glintMaterial_) {
-        glintMaterial_->IncrementReferenceCount();
-        glintMaterial_->ensureProxies();
+    const auto create = [&](const std::string& name, const std::string& text) {
+        auto document = std::make_unique<VmtDoc>();
+        document->parseOwned(std::vector<char>(text.begin(), text.end()));
+        Material* material = materials.create(name, std::move(document));
+        if (material) material->IncrementReferenceCount();
+        return material;
+    };
+    glintMaterial_ = create(kGlintMaterialName, kGlintMaterialDocument);
+    if (glintMaterial_) glintMaterial_->ensureProxies();
+    for (int i = 0; i < sr::DepthMaterialKind::kCount; ++i) {
+        const auto kind = sr::DepthMaterialKind::at(i);
+        std::string text = std::string("\"") + sr::DepthMaterialKind::kShader + "\"\n{\n";
+        for (const auto& [key, value] : kind.keys()) text += std::string("\"") + key + (value ? "\" 1\n" : "\" 0\n");
+        depthMaterials_[static_cast<size_t>(i)] = create(kind.name(), text + "}\n");
     }
 }
 
@@ -138,6 +146,10 @@ void StudioServices::detach() {
     pendingBinds_.clear();
     if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
     glintMaterial_ = nullptr;
+    for (Material*& depth : depthMaterials_) {
+        if (depth) depth->DecrementReferenceCount();
+        depth = nullptr;
+    }
     if (queue_) queue_->setBeforeWait(nullptr, nullptr);
     if (context_) occluded_.detach(*context_);
     queue_ = nullptr;
@@ -211,9 +223,18 @@ bool StudioServices::holdsModulation(void* handle, const float* color, float alp
     return material->holdsModulation(color, alpha);
 }
 
-bool StudioServices::leavesNoDepth(void* handle) {
-    Material& material = *materialOf(handle);
-    return (material.translucentNow() && !material.IsAlphaTested()) || material.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
+void* StudioServices::depthMaterial(void* handle, bool colour) {
+    Material& mesh = *materialOf(handle);
+    if ((mesh.translucentNow() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
+    const sr::DepthMaterialKind kind = sr::depthMaterialKind(mesh, colour);
+    Material* depth = depthMaterials_[static_cast<size_t>(kind.index())];
+    if (!depth) return nullptr;
+    if (depth->loadPending()) {     // the first use, or the shaders were just reset: a shadow is not left out for a frame
+        depth->requestLoad(G64_LOAD);
+        depth->awaitLoad();
+    }
+    sr::lendDepthVars(mesh, *depth, kind);
+    return depth;
 }
 
 void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }

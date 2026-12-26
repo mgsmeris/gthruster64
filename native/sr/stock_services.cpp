@@ -96,6 +96,8 @@ StockFront::StockFront(g64ms::IMaterialSystem& system) : system_(system), gameTh
 StockFront::~StockFront() {
     for (Prepared* prepared : pendingBinds_) delete prepared;
     if (glint_) glint_->DecrementReferenceCount();
+    for (IMaterial* depth : depthMaterials_)
+        if (depth) depth->DecrementReferenceCount();
 }
 
 OrderedSlot StockFront::reserveOrdered() {
@@ -116,9 +118,19 @@ bool StockFront::hasProxies(void* material) { return static_cast<IMaterial*>(mat
 void StockFront::runProxies(void* material, void* proxyData) { static_cast<IMaterial*>(material)->CallBindProxy(proxyData); }
 bool StockFront::isTranslucent(void* material) { return static_cast<IMaterial*>(material)->IsTranslucent(); }
 
-bool StockFront::leavesNoDepth(void* handle) {
-    auto* material = static_cast<IMaterial*>(handle);
-    return (material->IsTranslucent() && !material->IsAlphaTested()) || material->GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW);
+void* StockFront::depthMaterial(void* handle, bool colour) {
+    auto& mesh = *static_cast<IMaterial*>(handle);
+    if ((mesh.IsTranslucent() && !mesh.IsAlphaTested()) || mesh.GetMaterialVarFlag(MATERIAL_VAR_NO_DRAW)) return nullptr;
+    const DepthMaterialKind kind = depthMaterialKind(mesh, colour);
+    IMaterial*& depth = depthMaterials_[static_cast<size_t>(kind.index())];
+    if (!depth) {
+        auto* tree = new ::KeyValues(DepthMaterialKind::kShader);
+        for (const auto& [key, value] : kind.keys()) tree->SetInt(key, value);
+        depth = system_.CreateMaterial(kind.name().c_str(), reinterpret_cast<g64ms::KeyValues*>(tree));
+        if (!depth) return nullptr;
+    }
+    lendDepthVars(mesh, *depth, kind);
+    return depth;
 }
 
 void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }

@@ -2,12 +2,15 @@
 // studio renderer, each ours or the game's, load models of the game's packs while they draw, with and without flexes, decals and
 // shadows, and unload them, as the engine does.
 // Usage: moduletest <mode> [studio=game|ours] [system=ours|game] [files=test|game|ours] [renderer=ours|game] [models=400]
+//             or: moduletest <mode> studio=ours shadows=1 [quality=soft,reversed] [map=1024|2048] [shots=<path>] [cost=1]
 //   mode      0 no render queue, 1 queued inline, 2 queued threaded
 //   renderer  the shader API below the game's material system; ours has its own
 //   dump      writes what every chosen material shows Lua to this file and ends; against compares with such a file and ends.
+//             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
 //   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
 //   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours); picturesagainst compares with it.
-//             With files=game hdr=1 (or 0): first system=game renderer=game dump=x, then system=ours against=x
+//   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
+//             shots writes its pictures, cost prints what the draws take
 #include <windows.h>
 
 #include <algorithm>
@@ -30,6 +33,7 @@
 #include "material_values_test.h"
 #include "model_colour_test.h"
 #include "decal_bones_test.h"
+#include "flashlight_shadow_test.h"
 #include "model_proxy_test.h"
 #include "test_console.h"
 #include "test_crash.h"
@@ -236,9 +240,21 @@ int main(int argc, char** argv) {
     const std::string calls = option(argc, argv, "calls", ""), callsAgainst = option(argc, argv, "callsagainst", ""), pictures = option(argc, argv, "pictures", ""),
                       picturesAgainst = option(argc, argv, "picturesagainst", "");
     // The renderer leaves a draw out while its pipeline is being made: a picture would lack that pass.
-    const bool decalBones = option(argc, argv, "decals", "0") == "1";
-    if (!pictures.empty() || !picturesAgainst.empty() || decalBones) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
+    const bool decalBones = option(argc, argv, "decals", "0") == "1", flashlightShadows = option(argc, argv, "shadows", "0") == "1";
+    if (flashlightShadows && rendererName == "ours") {
+        const HMODULE renderer = LoadLibraryExA(fullPath("obj\\g64render.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        const auto setQuality = renderer ? reinterpret_cast<void (*)(bool, bool, bool, bool, bool, bool, bool)>(GetProcAddress(renderer, "Sa12SetImageQuality")) : nullptr;
+        if (!setQuality) return std::printf("g64render.dll has no Sa12SetImageQuality\n"), 1;
+        const std::string quality = option(argc, argv, "quality", "");
+        const auto on = [&](const char* name) { return quality.find(name) != std::string::npos; };
+        setQuality(false, false, false, false, on("soft"), false, on("reversed"));
+        if (const auto setLog = reinterpret_cast<void (*)(void (*)(const char*), g64ms::CreateInterfaceFn)>(GetProcAddress(renderer, "Sa12SetLog")))
+            setLog([](const char* line) { std::printf("  renderer: %s\n", line); }, nullptr);
+    }
+    if (!pictures.empty() || !picturesAgainst.empty() || decalBones || flashlightShadows) SetEnvironmentVariableA("SA12_SYNC_SHADERS", "1");
+    config.m_bShadowDepthTexture = config.m_bSupportFlashlight = true;   // as in the game's console; the shaders bind no shadow map otherwise
     if (!system->SetMode(window, config)) return std::printf("SetMode failed\n"), 1;
+    if (flashlightShadows) system->UpdateConfig(false);   // as the engine after SetMode: the configuration has what is in the console now
     system->ModInit();
     parity::RecordedProxies proxies;
     if (!calls.empty() || !callsAgainst.empty()) system->SetMaterialProxyFactory(&proxies);
@@ -320,7 +336,7 @@ int main(int argc, char** argv) {
 
     sr::PackLibrary library;
     library.mount(sr::defaultPacks(root));
-    if (decalBones) {
+    if (decalBones || flashlightShadows) {
         parity::DecalBonesTest::Screen screen;
         screen.width = kWidth;
         screen.height = kHeight;
@@ -368,8 +384,43 @@ int main(int argc, char** argv) {
             endFrame();
             beginFrame();
         };
+        if (flashlightShadows) {
+            using Shadows = parity::FlashlightShadowTest;
+            const std::string shots = option(argc, argv, "shots", "");
+            constexpr double kCleanGrain = 0.1;    // of 255
+            Shadows shadows(*system, *studio, screen, std::atoi(option(argc, argv, "map", "1024").c_str()));
+            for (const char* name : {"models/props_c17/furniturefridge001a.mdl", "models/props_c17/oildrum001.mdl", "models/props_c17/fence01a.mdl"}) {
+                auto model = std::make_unique<Model>();
+                model->name = g_model = name;
+                if (!library.loadModel(name, model->files)) { check(false, "the model is there", name); continue; }
+                model->files.vvd = withoutFixups(model->files.vvd);
+                g_models.push_back(std::move(model));
+                Model& placed = *g_models.back();
+                check(studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware), "the model loads", name);
+                beginFrame();
+                shadows.measure = option(argc, argv, "cost", "0") == "1";
+                double alone = 0;
+                for (const Shadows::Case& shadow : {Shadows::Case{"unbiased", 0.0f, 0.0f, 60.0f, false}, {"near", 2.0f, 0.0001f, 60.0f, false}, {"far", 2.0f, 0.0001f, 200.0f, false},
+                                                    {"alone", 2.0f, 0.0001f, 100.0f, false}, {"caster", 2.0f, 0.0001f, 100.0f, true}}) {
+                    const std::string stem = std::filesystem::path(name).stem().string() + "-" + shadow.name;
+                    const Shadows::Seen seen = shadows.run(shadow, placed.files, placed.hardware, shots.empty() ? shots : shots + "-" + stem + ".ppm");
+                    shadows.measure = false;
+                    char detail[160];
+                    std::snprintf(detail, sizeof detail, "%s: body %zu, dark %.3f, grain %.3f", stem.c_str(), seen.body, seen.dark, seen.grain);
+                    std::printf("  %s\n", detail);
+                    if (shadow.slopeBias == 0) check(seen.grain > kCleanGrain, "without a bias the prop's shadow map shows as grain on it", detail);
+                    else if (!shadow.caster) check(seen.body > 1000 && seen.grain < kCleanGrain, "with the game's bias the prop's own shadow map leaves its lit side clean", detail);
+                    else check(seen.dark > alone + 1, "another prop casts its shadow on it", detail);
+                    if (!shadow.caster) alone = seen.dark;
+                }
+                endFrame();
+                studio->UnloadModel(&placed.hardware);
+                g_models.pop_back();
+            }
+        }
         parity::DecalBonesTest test(*system, *studio, screen, [](bool ok, const std::string& what, const std::string& detail) { check(ok, what.c_str(), detail); });
         for (const char* name : {"models/humans/group01/male_01.mdl", "models/humans/group01/female_01.mdl", "models/zombie/classic.mdl", "models/kleiner.mdl"}) {
+            if (!decalBones) break;
             auto model = std::make_unique<Model>();
             model->name = g_model = name;
             if (!library.loadModel(name, model->files)) { check(false, "the model is there", name); continue; }

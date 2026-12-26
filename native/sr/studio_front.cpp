@@ -518,7 +518,7 @@ bool StudioRenderFront::pictureOf(const DrawModelInfo& info, const Matrix3x4& mo
     constexpr int kPlainFlags = kDrawOpaqueOnly | kDrawNoFlexes | kDrawStaticLighting | kDrawNoShadows;
     const ContextBlock& block = context_.current();
     const OverrideState& overrides = block.overrides;
-    if ((flags & ~kPlainFlags) || block.alpha != 1.0f || overrides.global || overrides.forced) return false;
+    if ((flags & ~kPlainFlags) || block.alpha != 1.0f || overrides.global || overrides.forced || overrides.forcedType != OverrideType::Normal) return false;
     if (std::any_of(std::begin(overrides.byIndex), std::end(overrides.byIndex), [](const void* material) { return material != nullptr; })) return false;
 
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);

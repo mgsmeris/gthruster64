@@ -2014,7 +2014,7 @@ public:
         if (depthEquals) { e.zFunc = SHADER_DEPTHFUNC_EQUAL; e.zWrite = 0; }
         if (ovAlpha) e.alphaWrite = ovAlphaOn;
         if (alphaToCoverage && e.alphaTest) e.alphaToCoverage = 1;
-        if (e.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { e.shadowSlopeBias = shadowSlopeBias; e.shadowDepthBias = shadowDepthBias; }
+        if (e.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { e.shadowSlopeBias = MapSlopeBias(shadowSlopeBias, viewport.m_nWidth); e.shadowDepthBias = shadowDepthBias; }
         if (ovColor) e.colorWrite = ovColorOn;
         if (ovBlend)
         {
@@ -2039,6 +2039,13 @@ public:
     // the shadow map bias as the client sets it for each flashlight; until then GMod's defaults of
     // mat_slopescaledepthbias_shadowmap and mat_depthbias_shadowmap (2 and 0.0001, not the SDK's 16 and 0.0005)
     static constexpr float DefaultShadowSlopeBias = 2.0f, DefaultShadowDepthBias = 0.0001f;
+    static constexpr int DefaultShadowMapSize = 1024;       // r_flashlightdepthres
+    // The slope bias covers the texels a compare reads around its own. The filter of gfx_soft_shadows reads farther than stock's by its
+    // radius, so the bias grows by as many texels; without the option it is the client's.
+    float MapSlopeBias(float slope, int mapWidth) const
+    {
+        return device->render.quality.softShadows ? slope + sm3::SoftShadowTexels * float(mapWidth) / sm3::SoftShadowMapSize : slope;
+    }
     float shadowSlopeBias = DefaultShadowSlopeBias, shadowDepthBias = DefaultShadowDepthBias;
     int shadowBiasLogs = 0;
     void OverrideDepthEnable(bool on, bool depth) override { ovDepth = on; ovDepthOn = depth; ovDepthPass = pass; }
@@ -3533,9 +3540,9 @@ public:
         if (id >= 0 && device->render.source)
         {
             // warmed as drawn (ApplyDynamicState); the client's current factors belong to the render
-            // thread, so a shadow depth pass is guessed with the defaults
+            // thread, so a shadow depth pass is guessed with the defaults and the client's own map
             Snapshot drawn = t;
-            if (drawn.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { drawn.shadowSlopeBias = DefaultShadowSlopeBias; drawn.shadowDepthBias = DefaultShadowDepthBias; }
+            if (drawn.polyOffset == SHADER_POLYOFFSET_SHADOW_BIAS) { drawn.shadowSlopeBias = MapSlopeBias(DefaultShadowSlopeBias, device->render.quality.shadowRes ? ShadowMapSize : DefaultShadowMapSize); drawn.shadowDepthBias = DefaultShadowDepthBias; }
             s_warm.Snapshotted(drawn);
         }
         return StateSnapshot_t(id < 0 ? 0 : id);

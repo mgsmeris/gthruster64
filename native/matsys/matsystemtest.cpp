@@ -411,12 +411,20 @@ int main(int argc, char** argv) {
     wc.lpszClassName = L"matsystemtest";
     RegisterClassW(&wc);
     HWND window = CreateWindowExW(0, L"matsystemtest", L"matsystemtest", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
-    MaterialSystem_Config_t config;
+    // The engine reads the console into the configuration before there is a device, and gives SetMode a copy of the result, which goes
+    // back into the console: the shadow map bias in effect is the console's from the start.
+    auto* consoleConfig = static_cast<const MaterialSystem_Config_t*>(createInterface("VMaterialSystemConfig002", nullptr));
+    const auto shadowBias = [&] { return consoleConfig->m_SlopeScaleDepthBias_ShadowMap == 2.0f && consoleConfig->m_DepthBias_ShadowMap == 0.0001f; };
+    system->UpdateConfig(false);
+    check(shadowBias(), "UpdateConfig before SetMode reads the console");
+    MaterialSystem_Config_t config = *consoleConfig;
     config.m_VideoMode.m_Width = 640;
     config.m_VideoMode.m_Height = 480;
     config.SetFlag(MATSYS_VIDCFG_FLAGS_WINDOWED, true);
     config.m_bShadowDepthTexture = true;   // as the engine's copy holds it after the first UpdateConfig read r_flashlightdepthtexture
     check(system->SetMode(window, config), "SetMode creates the device and the render backend");
+    system->UpdateConfig(false);
+    check(shadowBias(), "SetMode leaves the console's shadow map bias as it was");
     system->ModInit();
     check(system->ShaderCount() > 0, "ModInit loaded the stock shader DLL", std::to_string(system->ShaderCount()) + " shaders");
     int width = 0, height = 0;
