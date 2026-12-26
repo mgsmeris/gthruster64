@@ -36,6 +36,7 @@ struct SnapshotGroup {
 struct ShaderRenderState {
     uint32_t flags = 0;
     VertexFormat_t vertexFormat = 0;
+    bool skins = false;   // the shader skins although the material does not say so (kSkinsWhenFlexed)
     std::array<SnapshotGroup, kModulationGroupCount> groups;
 };
 

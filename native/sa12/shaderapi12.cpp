@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "shaderapi/ishaderapi.h"
@@ -502,6 +503,7 @@ static int HdrLevel()
 // ---------------------------------------------------------------- hardware config
 
 static std::atomic<bool> g_gpuFlex{false};   // gfx_gpu_flex (Sa12SetGpuFlex)
+static thread_local bool t_stockVertexTextures = false;   // Sa12StockVertexTextures
 
 // What the D3D12 device can do, on Source's scale. Shader model 3.0 paths, 4096 vertex
 // constants' worth of headroom reported as the reference's maximum for SM3, floating-point HDR.
@@ -595,7 +597,7 @@ public:
     // Stock answers false on every card (CHardwareConfig slot 65 is a shared `return false`), so stock shaders take their
     // vs20/ps20b paths and flex on the CPU. gfx_gpu_flex (and our studiorender, which has no CPU flex) turns on the
     // vs30/ps30 paths with their hardware morph.
-    bool HasFastVertexTextures() const override { return g_gpuFlex.load(std::memory_order_relaxed); }
+    bool HasFastVertexTextures() const override { return g_gpuFlex.load(std::memory_order_relaxed) && !t_stockVertexTextures; }
     // 0: the stock studiorender then marks every flexed group as not for hardware morphing (0x60be0) and never makes a morph; it flexes
     // through the flex mesh. Our studiorender does not ask: it has one morph per draw.
     int MaxHWMorphBatchCount() const override { return 0; }
@@ -4178,6 +4180,9 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
     for (int i = keep; i < count; i++) { recorders[i]->render.ClearCounts(); recorders[i]->render.runMarks.Drop(); }
     g_apiLock.unlock();
 }
+// While on, this thread gets stock's answer to HasFastVertexTextures: for what a shader leaves in a material, which the game reads. Returns
+// what was set before.
+extern "C" bool Sa12StockVertexTextures(bool on) { return std::exchange(sa12::t_stockVertexTextures, on); }
 // gfx_gpu_flex: whether the hardware config reports fast vertex textures (see HasFastVertexTextures). Set before the
 // material system first asks, which it does when it loads its shaders.
 extern "C" void Sa12SetGpuFlex(bool on) { sa12::g_gpuFlex.store(on, std::memory_order_relaxed); }

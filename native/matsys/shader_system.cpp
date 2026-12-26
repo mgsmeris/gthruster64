@@ -13,6 +13,8 @@
 #include "material_var.h"
 #include "shader_util.h"
 
+extern "C" bool Sa12StockVertexTextures(bool on);
+
 namespace g64ms {
 
 namespace {
@@ -93,6 +95,27 @@ struct BoundTextureCapture {
     BoundTextureCapture(const BoundTextureCapture&) = delete;
     BoundTextureCapture& operator=(const BoundTextureCapture&) = delete;
 };
+
+// The shaders flex on the graphics card (HasFastVertexTextures), which stock's never do as its renderer answers no on every card
+// (shaderapidx9.dll 0x41B0). What they write into a material's variables and its vertex format under that answer is seen by the game, so both
+// are made with stock's.
+class StockCaps {
+public:
+    StockCaps() : before_(Sa12StockVertexTextures(true)) {}
+    ~StockCaps() { Sa12StockVertexTextures(before_); }
+    StockCaps(const StockCaps&) = delete;
+    StockCaps& operator=(const StockCaps&) = delete;
+
+private:
+    const bool before_;
+};
+
+// The third texture coordinate, of three components: only the shaders of decals ask for it, and only with fast vertex textures.
+const VertexFormat_t kFlexedDecalCoord = VERTEX_TEXCOORD_SIZE(2, 3), kThirdCoord = VERTEX_TEXCOORD_SIZE(2, 7);
+
+// The one shader that asks for the bones ($flags2) only with fast vertex textures (stdshader_dx9.dll 0x20060). Its flexed passes need them,
+// though the material says it does not skin.
+constexpr char kSkinsWhenFlexed[] = "DecalModulate";
 
 bool rebuildsContext(const CBasePerMaterialContextData* context) { return !context || context->m_bMaterialVarsChanged; }
 
@@ -424,6 +447,8 @@ void ShaderSystem::recomputeState(Material& material) {
     IShader* shader = def->shader;
     IMaterialVar** params = material.GetShaderParams();
     EntryLock lock(entryLock_);
+    const auto* hardware = static_cast<const IMaterialSystemHardwareConfig*>(hardwareConfig_);
+    state->skins = hardware && hardware->HasFastVertexTextures() && !_stricmp(shader->GetName(), kSkinsWhenFlexed);
     buildGroup(*shader, *state, 0, params);
     const SnapshotGroup& base = state->groups[0];
     // As stock (0x492F1): the first pass tells what the material is, one of the two at most.
@@ -437,11 +462,21 @@ void ShaderSystem::recomputeState(Material& material) {
     // and tangents. With the plain one alone a bumped world material had neither, so the world's meshes came in more formats
     // than stock's and the flashlight pass read vertices without them.
     buildGroup(*shader, *state, kModulationFlashlight, params);
-    StateSnapshot_t ids[2 * kMaxPassesPerGroup];
-    int count = 0;
-    for (const SnapshotGroup* group : {&base, static_cast<const SnapshotGroup*>(&state->groups[kModulationFlashlight])})
-        for (int pass = 0; pass < group->passCount; ++pass) ids[count++] = group->snapshots[pass];
-    if (count > 0) state->vertexFormat = api_.ComputeVertexFormat(count, ids);
+    const auto formatOf = [&](const ShaderRenderState& of) -> VertexFormat_t {
+        StateSnapshot_t ids[2 * kMaxPassesPerGroup];
+        int count = 0;
+        for (const int modulation : {0, kModulationFlashlight})
+            for (int pass = 0; pass < of.groups[modulation].passCount; ++pass) ids[count++] = of.groups[modulation].snapshots[pass];
+        return count > 0 ? api_.ComputeVertexFormat(count, ids) : 0;
+    };
+    state->vertexFormat = formatOf(*state);
+    if ((state->vertexFormat & kThirdCoord) == kFlexedDecalCoord) {
+        const StockCaps stock;
+        ShaderRenderState asStock;
+        for (const int modulation : {0, kModulationFlashlight}) buildGroup(*shader, asStock, modulation, params);
+        state->vertexFormat = formatOf(asStock);
+        for (const SnapshotGroup& group : asStock.groups) delete group.contextData;
+    }
     material.setRenderState(std::move(state));
 }
 
@@ -455,6 +490,7 @@ const ShaderDef* ShaderSystem::initialiseParams(Material& material) {
     if (material.shaderParamsInitialised()) return def;   // a refresh that kept the vars: the chain ended here before
     for (int depth = 0; def; ++depth) {
         IMaterialVar** params = material.GetShaderParams();
+        const StockCaps stock;
         def->shader->InitShaderParams(params, material.GetName());
         if (usedShaders_.insert(def->shader).second) slotsNeedPreparing_.store(true, std::memory_order_release);
         applyParamDefaults(*def, params);
@@ -615,7 +651,7 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     // Stock CShaderSystem::DrawElements (0x180048660): the bone matrices go to the vertex shader here and nowhere else, for a model
     // material, or for one that skins in hardware while bones are set.
     if ((params[kFlagsParam]->GetIntValueInternal() & MATERIAL_VAR_MODEL) ||
-        ((params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING) && api_.GetCurrentNumBones() > 0)) {
+        ((state->skins || (params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING)) && api_.GetCurrentNumBones() > 0)) {
         api_.SetSkinningMatrices();
     }
 
@@ -663,7 +699,7 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
     }
     if (group.passCount == 0) return;
     if ((params[kFlagsParam]->GetIntValueInternal() & MATERIAL_VAR_MODEL) ||
-        ((params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING) && api.GetCurrentNumBones() > 0)) {
+        ((state->skins || (params[kFlags2Param]->GetIntValueInternal() & MATERIAL_VAR2_SUPPORTS_HW_SKINNING)) && api.GetCurrentNumBones() > 0)) {
         api.SetSkinningMatrices();
     }
 
