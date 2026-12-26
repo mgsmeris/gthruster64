@@ -42,7 +42,7 @@ static class SelfTest
               Marshal.OffsetOf<TmHeader>("CompilingNow") == 184 &&
               Marshal.OffsetOf<TmFrame>("FrameMs") == 16 && Marshal.OffsetOf<TmFrame>("Draws") == 52 && Marshal.OffsetOf<TmFrame>("ConstantKB") == 76 &&
               Marshal.OffsetOf<TmEvent>("Kind") == 16 && Marshal.OffsetOf<TmEvent>("Ms") == 20 && Marshal.OffsetOf<TmEvent>("A") == 24 &&
-              Marshal.OffsetOf<TmEvent>("Name") == 32 && Tm.EventsOffset == 721176,
+              Marshal.OffsetOf<TmEvent>("Name") == 32 && Tm.EventsOffset == 786712,
             "field offsets match telemetry.h");
 
         // ---- no block, and a block that is not ready
