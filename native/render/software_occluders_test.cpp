@@ -1,7 +1,8 @@
 // Offline test of the software occluders (render/software_occluders.h) against rays: random scenes of closed boxes, split walls
 // with holes and with points on their neighbours' edges, grounds and rooms, some triangles left out, seen by an eye that moves
 // through them. Of every box the grid calls hidden, points are followed back to the eye: each must meet a triangle that faces the
-// eye first. Also: both row kernels give the same grid, and a whole wall hides what is behind it. Exits 1 on a failure.
+// eye first. Also: both row kernels give the same grid, a whole wall hides what is behind it, triangles learnt in parts end in the
+// same grid, a map change is forgotten, and grids that hide little are made rarely. Exits 1 on a failure.
 #include "software_occluders.h"
 
 #include <chrono>
@@ -298,6 +299,113 @@ void wallCase() {
     check(!hides(200, 0, 0), "the wall's back hides nothing");
 }
 
+bool sameGrid(const OccluderGrid& a, const OccluderGrid& b) {
+    for (int y = 0; y < a.height(); ++y)
+        for (int x = 0; x < a.width(); ++x)
+            if (a.at(x, y) != b.at(x, y)) return false;
+    return true;
+}
+
+Scene manyBoxes(unsigned seed) {
+    Random random(seed);
+    Scene scene;
+    for (int i = 0; i < 12; ++i) {
+        Mesh mesh;
+        const Vec low{uniform(random, -3000, 3000), uniform(random, -3000, 3000), 0};
+        mesh.box(random, low, low + Vec{400, 500, 600}, 0.0, false, 5, 0.0);
+        scene.meshes.push_back(std::move(mesh));
+    }
+    scene.finish();
+    return scene;
+}
+
+// A few triangles learnt after each view end where all learnt at once do, and the views in between hide nothing wrongly: a neighbour
+// that is not known leaves its edge open.
+void learnsInParts() {
+    const Scene scene = manyBoxes(11);
+    const Camera camera{{0, 0, 80}, 0.4, 0.0, 1.0, 1920, 1080};
+    const OccluderView view = viewOf(scene, camera);
+    SerialRunner runner;
+    OccluderRasteriser whole, parts;
+    OccluderGrid wholeGrid, partsGrid;
+    whole.rasterise(view, runner, wholeGrid);
+    check(whole.hasUnknown() && whole.learn() && !whole.hasUnknown(), "all triangles are learnt at once without a limit");
+    whole.rasterise(view, runner, wholeGrid);
+    check(!whole.hasUnknown() && whole.learn(), "a view of known triangles has nothing to learn");
+
+    constexpr size_t kMost = 100;
+    size_t known = 0, views = 0;
+    bool within = true, conservative = true, all = false;
+    for (; !all && views < 1000; ++views) {
+        parts.rasterise(view, runner, partsGrid);
+        for (int y = 0; y < partsGrid.height(); ++y)
+            for (int x = 0; x < partsGrid.width(); ++x) conservative &= partsGrid.at(x, y) <= wholeGrid.at(x, y) * 1.0001f;
+        all = parts.learn(kMost);
+        within &= parts.knownTriangles() <= known + kMost;
+        known = parts.knownTriangles();
+    }
+    parts.rasterise(view, runner, partsGrid);
+    check(all && views > 2 && within && known == whole.knownTriangles(), "a limit spreads the learning over views until all are known");
+    check(conservative, "a partly known world covers nothing the whole one does not");
+    check(sameGrid(wholeGrid, partsGrid), "learnt in parts or at once, the grid is the same");
+}
+
+// The meshes of a map that is gone leave no triangle behind, and the next map's hide as in a new game.
+void mapChange() {
+    const Camera camera{{0, 0, 80}, 0.4, 0.0, 1.0, 1920, 1080};
+    SerialRunner runner;
+    OccluderRasteriser rasteriser, fresh;
+    OccluderGrid grid, freshGrid;
+    {
+        const Scene old = manyBoxes(21);
+        rasteriser.rasterise(viewOf(old, camera), runner, grid);
+        rasteriser.learn();
+        rasteriser.rasterise(viewOf(old, camera), runner, grid);
+    }
+    const Scene next = manyBoxes(22);
+    const OccluderView view = viewOf(next, camera);
+    for (int pass = 0; pass < 2; ++pass) {
+        rasteriser.rasterise(view, runner, grid);
+        rasteriser.learn();
+        fresh.rasterise(view, runner, freshGrid);
+        fresh.learn();
+    }
+    check(rasteriser.knownTriangles() == fresh.knownTriangles(), "the old map's triangles are forgotten");
+    check(sameGrid(grid, freshGrid), "the new map's grid is that of a new game");
+}
+
+void schedule() {
+    using namespace std::chrono_literals;
+    GridSchedule::Time now{};
+    // Views of 10 ms: how many of them get a grid.
+    const auto run = [&](GridSchedule& grids, int views, uint32_t hidden, double waited, bool complete = true) {
+        int made = 0;
+        for (int i = 0; i < views; ++i, now += 10ms) {
+            if (!grids.beginView(now)) continue;
+            ++made;
+            grids.endView(hidden, waited, complete, now);
+        }
+        return made;
+    };
+    GridSchedule grids;
+    check(run(grids, 500, 100, 50.0) == 500 && grids.pays(), "grids that hide much are made in every view");
+    check(run(grids, 1000, 0, 0.0) < 150 && !grids.pays(), "grids that hide nothing are made rarely");
+    now += GridSchedule::kLongestRest;
+    check(run(grids, 100, 100, 50.0) == 100 && grids.pays(), "after a rest one good trial brings them back for every view");
+    check(run(grids, 1000, 100, 500.0) < 150 && !grids.pays(), "what is hidden must outweigh the wait");
+
+    GridSchedule loading;
+    check(run(loading, 200, 0, 0.0, false) == 200, "a trial goes on while the world is not known yet");
+    check(run(loading, GridSchedule::kTrialViews + 1, 0, 0.0) == GridSchedule::kTrialViews, "and ends once it is");
+
+    GridSchedule busy;
+    check(busy.beginView(now) && busy.mayWait(), "a view may wait for its grid");
+    busy.waitRanOut();
+    int without = 0;
+    for (; !busy.mayWait() && without < 1000; ++without) busy.beginView(now);
+    check(without == GridSchedule::kViewsWithoutWait, "after a wait in vain the next views do not wait");
+}
+
 // The cost of a city's worth of triangles on one thread.
 void cost() {
     Random random(3);
@@ -350,6 +458,9 @@ void cost() {
 
 int main(int argc, char** argv) {
     wallCase();
+    learnsInParts();
+    mapChange();
+    schedule();
     randomScenes(argc > 1 ? std::atoi(argv[1]) : 150);
     cost();
     std::printf(failures ? "software occluders: %d FAILED\n" : "software occluders: all passed\n", failures);

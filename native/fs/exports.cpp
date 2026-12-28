@@ -11,8 +11,10 @@
 #include "build_search_paths.h"
 #include "console.h"
 #include "file_system.h"
+#include "files_ahead.h"
 #include "game_interface.h"
 #include "../gamesdk/game_memory.h"
+#include "held_files.h"
 #include "key_values.h"
 #include "memory_files.h"
 #include "name_table.h"
@@ -175,11 +177,16 @@ bool mainConnect(void*, void* factory) {
 }
 void mainDisconnect(void*) { Console::instance().disconnect(); }
 
+void beginFilesAhead(const FileWant* wants, uint32_t count) { HeldFiles::instance().begin(fileSystem(), wants, count); }
+bool endFilesAhead(FilesAheadStats* stats) { return HeldFiles::instance().end(*stats); }
+FilesAhead g_filesAhead = {sizeof(FilesAhead), &beginFilesAhead, &endFilesAhead};
+
 void* mainQueryInterface(void*, const char* name) {
     if (!name) return nullptr;
     if (equalsNoCase(name, kMainInterfaceName)) return &g_object;
     if (equalsNoCase(name, kBaseInterfaceName)) return &g_object.baseVtable;
     if (equalsNoCase(name, kStreamResolverName)) return const_cast<G64StreamResolver*>(state().async.resolver());
+    if (equalsNoCase(name, kFilesAheadName)) return &g_filesAhead;
     if (equalsNoCase(name, kQueuedLoaderName)) return queuedLoaderInterface(state().fileSystem);
     return nullptr;
 }
@@ -918,8 +925,8 @@ void reportUnknownInterface(const char* name) {
     static std::unordered_set<std::string> reported;
     std::lock_guard<std::mutex> lock(mutex);
     if (reported.insert(name ? name : "").second)
-        report("filesystem: CreateInterface(%s): this build serves only %s, %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName,
-               kQueuedLoaderName, kStreamResolverName);
+        report("filesystem: CreateInterface(%s): this build serves only %s, %s, %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName,
+               kQueuedLoaderName, kStreamResolverName, kFilesAheadName);
 }
 
 }   // namespace

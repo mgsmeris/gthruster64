@@ -48,7 +48,12 @@ public:
     virtual void initialiseMaterial(Material& material) = 0;
     // The snapshots alone, from the variables as they are now. Draws recorded before keep the state they replace.
     virtual void recomputeState(Material&) {}
-    virtual void releaseMaterial(Material& material) = 0;
+    // Game thread. Has every recorded draw executed, and what the frames held for them given back.
+    virtual void finishDraws() {}
+    // Game thread. A material gives up a shader state that recorded draws still hold.
+    virtual void stateReplaced() {}
+    // From the destructor of a material: nothing may draw with it any more, although it was bound last.
+    virtual void materialGone(const Material&) {}
     // IMaterialInternal::DrawMesh: runs the passes of the bound material against the mesh the shader API is drawing.
     virtual void drawMesh(Material& material, int vertexCompression) = 0;
 };

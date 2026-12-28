@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -504,15 +505,24 @@ public:
         grid_ = nullptr;
     }
 
-    // Takes in the triangles the last view showed for the first time; the next view uses them.
-    void learn() {
+    // Whether the last view showed triangles for the first time.
+    bool hasUnknown() const {
+        return std::any_of(threads_.begin(), threads_.end(), [](const Thread& thread) { return !thread.unknown.empty(); });
+    }
+
+    // Takes in up to `most` of the triangles the last view showed for the first time; the next view uses them. False when some were
+    // left out: the next view that draws them finds them unknown again.
+    bool learn(size_t most = SIZE_MAX) {
         std::vector<OccluderTopology::UnknownTriangle> unknown;
         for (Thread& thread : threads_) {
             unknown.insert(unknown.end(), thread.unknown.begin(), thread.unknown.end());
             thread.unknown.clear();
         }
-        if (unknown.empty()) return;
+        if (unknown.empty()) return true;
+        const bool all = unknown.size() <= most;
+        if (!all) unknown.resize(most);
         topology_.learn(unknown);   // when it forgets everything first, the old marks are of earlier passes and mean nothing
+        return all;
     }
 
     size_t knownTriangles() const { return topology_.size(); }
@@ -814,6 +824,76 @@ private:
     std::vector<const Projected*> projected_, members_;
     std::vector<Group> groups_;
     std::vector<int32_t> groupAt_;
+};
+
+// ---- which views get a grid
+
+// A grid takes the workers' time and may make the game thread wait, and in open country or in a closed room it hides next to nothing.
+// So the views' grids are judged by what they saved: while they do not pay, there is a rest without any, then a trial of a few views.
+class GridSchedule {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+    static constexpr double kPropMicroseconds = 4.0;    // what a prop that is not drawn saves the game thread and the render thread
+    static constexpr double kGridMicroseconds = 32.0;   // what a grid must save beyond the wait for it, for the workers' time
+    static constexpr int kTrialViews = 4, kJudgedViews = 32;
+    static constexpr int kViewsWithoutWait = 16;        // from the one whose wait ran out
+    static constexpr std::chrono::milliseconds kShortestRest{250}, kLongestRest{1000};
+
+    // A view begins: whether it gets a grid.
+    bool beginView(Time now) {
+        if (viewsWithoutWait_ > 0) --viewsWithoutWait_;
+        if (state_ != State::Resting) return true;
+        if (now < restEnds_) return false;
+        startTrial();
+        return true;
+    }
+    // Such a view is over. `complete`: its grid had all the world it could have; an incomplete one is no proof that grids do not pay.
+    void endView(uint32_t hiddenProps, double waitedMicroseconds, bool complete, Time now) {
+        const double saved = hiddenProps * kPropMicroseconds - waitedMicroseconds - kGridMicroseconds;
+        if (state_ == State::Trial) {
+            if (saved > 0.0) {
+                state_ = State::Working;
+                rest_ = kShortestRest;
+                startJudging();
+            } else if (complete && --viewsLeft_ == 0) {
+                startRest(now);
+            }
+            return;
+        }
+        saved_ += saved;
+        if (--viewsLeft_ > 0) return;
+        if (saved_ > 0.0) startJudging();
+        else startRest(now);
+    }
+    bool pays() const { return state_ == State::Working; }
+
+    // Whether the game thread may wait for a grid that is not ready. A machine too busy for it in one view is so in the next ones too.
+    bool mayWait() const { return viewsWithoutWait_ == 0; }
+    void waitRanOut() { viewsWithoutWait_ = kViewsWithoutWait; }
+
+private:
+    enum class State { Trial, Working, Resting };
+
+    void startTrial() {
+        state_ = State::Trial;
+        viewsLeft_ = kTrialViews;
+    }
+    void startJudging() {
+        viewsLeft_ = kJudgedViews;
+        saved_ = 0.0;
+    }
+    void startRest(Time now) {
+        state_ = State::Resting;
+        restEnds_ = now + rest_;
+        rest_ = (std::min)(rest_ * 2, kLongestRest);
+    }
+
+    State state_ = State::Trial;
+    int viewsLeft_ = kTrialViews;       // of the trial, or until the working grids are judged again
+    int viewsWithoutWait_ = 0;
+    double saved_ = 0.0;                // microseconds, since the last judgement
+    std::chrono::milliseconds rest_ = kShortestRest;    // the next one
+    Time restEnds_{};
 };
 
 }   // namespace occlusion::software

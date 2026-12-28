@@ -700,6 +700,44 @@ int main(int argc, char** argv) {
         check(strips[0] == strips[2] && strips[1] == strips[3], "a state remade between two draws leaves the draw before it alone", seen);
         check(strips[1][0] > strips[0][0] + 5 && strips[1][2] > strips[0][2] + 10, "the draws after a remade state blend with it", seen);
 
+        // Refresh and RefreshPreservingMaterialVars between draws of one frame: the first gives the material new variables, the second a new
+        // state. Each draw looks as the material did when it was drawn, the last one too, whatever the material becomes after it.
+        {
+            std::array<Pixel, kStrips> refreshed = {};
+            for (int frame = 0; frame < 20; ++frame) {
+                system->BeginFrame(0.015f);
+                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                ctx->BeginRender();
+                ctx->SetRenderTarget(target);
+                ctx->Viewport(0, 0, 256, 256);
+                ctx->ClearColor4ub(40, 60, 80, 255);
+                ctx->ClearBuffers(true, true, false);
+                for (int strip = 0; strip < kStrips; ++strip) {
+                    if (strip % 2 == 0) {
+                        blending->Refresh();
+                        blending->FindVar("$color", &found, false)->SetVecValue3(0.2f, 0.2f, 0.2f);
+                    } else {
+                        blending->SetMaterialVarFlag(MATERIAL_VAR_ADDITIVE, true);
+                        blending->RefreshPreservingMaterialVars();
+                    }
+                    ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
+                    ctx->DrawScreenSpaceQuad(blending);
+                }
+                blending->Refresh();
+                for (int strip = 0; strip < kStrips; ++strip)
+                    ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, refreshed[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
+                ctx->SetRenderTarget(nullptr);
+                ctx->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                Sleep(5);
+            }
+            system->Flush(true);
+            check(refreshed == strips, "a material refreshed between two draws leaves the draw before it alone",
+                  shown(refreshed[0]) + " | " + shown(refreshed[1]) + " | " + shown(refreshed[2]) + " | " + shown(refreshed[3]));
+            blending->FindVar("$color", &found, false)->SetVecValue3(0.2f, 0.2f, 0.2f);
+        }
+
         // As a script does: the material is bound, changed and made again, then drawn without another bind. The change gives it another
         // vertex layout.
         {
@@ -721,46 +759,49 @@ int main(int argc, char** argv) {
                 mesh.UnlockMesh(4, 6, desc);
                 mesh.Draw();
             };
-            std::array<Pixel, kStrips> layouts = {};
-            for (int frame = 0; frame < 20; ++frame) {
-                system->BeginFrame(0.015f);
-                g64ms::IMatRenderContext* ctx = system->GetRenderContext();
-                ctx->BeginRender();
-                ctx->SetRenderTarget(target);
-                ctx->Viewport(0, 0, 256, 256);
-                ctx->ClearColor4ub(0, 0, 0, 255);
-                ctx->ClearBuffers(true, true, false);
-                for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
-                    ctx->MatrixMode(mode);
-                    ctx->PushMatrix();
-                    ctx->LoadIdentity();
+            for (const bool refreshed : {false, true}) {
+                std::array<Pixel, kStrips> layouts = {};
+                for (int frame = 0; frame < 20; ++frame) {
+                    system->BeginFrame(0.015f);
+                    g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+                    ctx->BeginRender();
+                    ctx->SetRenderTarget(target);
+                    ctx->Viewport(0, 0, 256, 256);
+                    ctx->ClearColor4ub(0, 0, 0, 255);
+                    ctx->ClearBuffers(true, true, false);
+                    for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                        ctx->MatrixMode(mode);
+                        ctx->PushMatrix();
+                        ctx->LoadIdentity();
+                    }
+                    ctx->Bind(blending, nullptr);
+                    for (int strip = 0; strip < kStrips; ++strip) {
+                        ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
+                        // the third strip's mesh is fetched before the change
+                        IMesh* early = strip == 2 ? ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr) : nullptr;
+                        blending->SetMaterialVarFlag(MATERIAL_VAR_VERTEXCOLOR, strip % 2 != 0);
+                        if (refreshed) blending->RefreshPreservingMaterialVars();
+                        else blending->RecomputeStateSnapshots();
+                        drawBound(early ? *early : *ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr));
+                        if (strip == 1) ctx->ReadPixels(0, 0, 1, 1, layouts[0].data(), IMAGE_FORMAT_RGBA8888);    // the recorded bind has run and is gone
+                    }
+                    for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
+                        ctx->MatrixMode(mode);
+                        ctx->PopMatrix();
+                    }
+                    for (int strip = 0; strip < kStrips; ++strip)
+                        ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, layouts[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
+                    ctx->SetRenderTarget(nullptr);
+                    ctx->EndRender();
+                    system->EndFrame();
+                    system->SwapBuffers();
+                    Sleep(5);
                 }
-                ctx->Bind(blending, nullptr);
-                for (int strip = 0; strip < kStrips; ++strip) {
-                    ctx->Viewport(strip * kStripWidth, 0, kStripWidth, 256);
-                    // the third strip's mesh is fetched before the change
-                    IMesh* early = strip == 2 ? ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr) : nullptr;
-                    blending->SetMaterialVarFlag(MATERIAL_VAR_VERTEXCOLOR, strip % 2 != 0);
-                    blending->RecomputeStateSnapshots();
-                    drawBound(early ? *early : *ctx->GetDynamicMesh(true, nullptr, nullptr, nullptr));
-                    if (strip == 1) ctx->ReadPixels(0, 0, 1, 1, layouts[0].data(), IMAGE_FORMAT_RGBA8888);    // the recorded bind has run and is gone
-                }
-                for (MaterialMatrixMode_t mode : {MATERIAL_PROJECTION, MATERIAL_VIEW, MATERIAL_MODEL}) {
-                    ctx->MatrixMode(mode);
-                    ctx->PopMatrix();
-                }
-                for (int strip = 0; strip < kStrips; ++strip)
-                    ctx->ReadPixels(strip * kStripWidth + kStripWidth / 2, 128, 1, 1, layouts[static_cast<size_t>(strip)].data(), IMAGE_FORMAT_RGBA8888);
-                ctx->SetRenderTarget(nullptr);
-                ctx->EndRender();
-                system->EndFrame();
-                system->SwapBuffers();
-                Sleep(5);
+                system->Flush(true);
+                const std::string drawn = shown(layouts[0]) + " | " + shown(layouts[1]) + " | " + shown(layouts[2]) + " | " + shown(layouts[3]);
+                check(layouts[0] == layouts[2] && layouts[1] == layouts[3] && layouts[0][0] > layouts[1][0] + 10,
+                      refreshed ? "and so does one refreshed while it is bound" : "a material remade while it is bound draws with its new state and layout", drawn);
             }
-            system->Flush(true);
-            const std::string drawn = shown(layouts[0]) + " | " + shown(layouts[1]) + " | " + shown(layouts[2]) + " | " + shown(layouts[3]);
-            check(layouts[0] == layouts[2] && layouts[1] == layouts[3] && layouts[0][0] > layouts[1][0] + 10,
-                  "a material remade while it is bound draws with its new state and layout", drawn);
         }
 
         // The engine writes a surface's light while the frame before it may still be drawn: each draw has the light recorded before it.

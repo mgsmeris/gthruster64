@@ -74,6 +74,8 @@ async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
 loading_responsive=1
 loading_readahead=1
+# lua_files_ahead: with mod_filesystem=1 and loading_responsive=1 (or loading_bar=1), the server's Lua files in garrysmod/cache/lua are read on other threads while the map loads, so the game finds them in memory after it. Not tested in game
+lua_files_ahead=1
 # the loading bar moves with the time each step took on the last load of the map, never backwards
 loading_bar=1
 # the compressed files inside a map are unpacked once, ahead of time on other threads, instead of on every read
@@ -83,6 +85,9 @@ image_resize=1
 # the spawn menu: model icons load over several frames instead of all in the first, their files read ahead on other threads; adding and
 # removing icons in long lists no longer searches the whole list each time
 spawn_menu=1
+# workshop_progress: while a server's Workshop addons download, the progress shown is asked for on a thread of its own, so frames do not
+# wait for Steam's answer. Not tested in game
+workshop_progress=1
 # a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing (docs/bone-setup-design.md)
 ik_lock_check=1
 # an addon mount (game.MountGMA) drops the cached model data only of the entities that use a model it reloads, instead of
@@ -108,8 +113,9 @@ shaderapi_instanced_props=0
 # (docs/hiz-occlusion.md). Not tested in game
 shaderapi_occluded_props=0
 # with shaderapi_d3d12 and mod_studiorender: the same for static props and animated models, tested against the world of the frame
-# itself on worker threads, so also while the player moves (docs/software-occlusion.md). Not tested in game
-shaderapi_software_occlusion=0
+# itself on worker threads, so also while the player moves (docs/software-occlusion.md). Where hardly anything is hidden it rests by itself.
+# Not tested in game
+shaderapi_software_occlusion=1
 # with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame (docs/skybox-coverage.md).
 # In game (RTX 3060, 2560x1440, rp_paralake_city_v6): 0.4 ms of GPU time less a frame of 3.4 in a street, 0.2 to 0.3 with much open sky.
 # A frame that waits for the processor gets no shorter. The picture stayed the same there and on gm_construct, with SMAA and without; another

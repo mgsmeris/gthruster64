@@ -96,7 +96,8 @@ void OccludedProps::markCapture(FrameBuffer& buffer, const QueuedRenderContext& 
     // once per clear of the back buffer's depth; the later of two in a frame (the 3D skybox, then the main view) is handed back.
     if (context.sceneDepthClears() == markedClears_ || !context.worldDrawnInView() || !Sa12OccludedProps() || !context.recordsSceneView()) return;
     markedClears_ = context.sceneDepthClears();
-    if (!captureHelps(context, frame)) {
+    // Asked in every view: it notes where the eye is.
+    if (!captureHelps(context, frame) || software_.pays()) {
         ++counts_.unhelpful;
         return;
     }
@@ -109,7 +110,7 @@ void OccludedProps::markCapture(FrameBuffer& buffer, const QueuedRenderContext& 
     mark->sceneView = context.sceneViewInFrame();
 }
 
-bool OccludedProps::enabled() { return SoftwareOcclusion::enabled() || Sa12OccludedProps(); }
+bool OccludedProps::culls() const { return software_.answers() || Sa12OccludedProps(); }
 
 bool OccludedProps::hidden(const QueuedRenderContext& context, uint64_t frame, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4],
                            bool modelPass) {

@@ -526,7 +526,6 @@ struct FallbackRuntime final : MaterialShaderRuntime {
         state->groups[0].passCount = 1;     // a material without passes is never translucent
         material.setRenderState(std::move(state));
     }
-    void releaseMaterial(Material&) override {}
     void drawMesh(Material& material, int) override {
         drawnAlpha = material.GetShaderParams()[5]->GetFloatValueInternal();
         material.GetShaderParams()[4]->GetVecValueInternalCopy(&drawnRed, 1);

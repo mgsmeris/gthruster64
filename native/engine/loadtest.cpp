@@ -22,6 +22,7 @@
 #include "loadcommands.h"
 #include "loadframes.h"
 #include "loadsites.h"
+#include "luafiles.h"
 #include "../loadscreen.h"
 #include "LzmaLib.h"
 
@@ -1896,6 +1897,19 @@ void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
     }
     Check(refused, "a changed byte anywhere in one of those functions refuses its site");
 
+    // the client's functions that name the cached Lua files
+    {
+        bool refusedAll = luafiles::KnownClient(client.data());
+        Check(refusedAll, "the client's reading of the cached Lua files matches client.dll on disk");
+        for (const auto& site : luafiles::ClientCode)
+        {
+            client[site.rva + site.size / 2] ^= 4;
+            refusedAll &= !luafiles::KnownClient(client.data());
+            client[site.rva + site.size / 2] ^= 4;
+        }
+        Check(refusedAll, "a changed byte in one of those functions is noticed");
+    }
+
     // the window procedure's appends to the command buffer
     {
         auto patched = engine;
@@ -1981,6 +1995,41 @@ void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
 }
 }   // namespace
 
+// ---- the names of the server's Lua files (luafiles.h) ------------------------------------------
+
+struct FakeStringTable
+{
+    void** vtable;
+    struct Row { std::string name; std::vector<unsigned char> data; };
+    std::vector<Row> rows;
+};
+
+int FakeTableCount(FakeStringTable* t) { return static_cast<int>(t->rows.size()); }
+const char* FakeTableName(FakeStringTable* t, int i) { return t->rows[i].name.c_str(); }
+const unsigned char* FakeTableData(FakeStringTable* t, int i, int* length)
+{
+    *length = static_cast<int>(t->rows[i].data.size());
+    return t->rows[i].data.empty() ? nullptr : t->rows[i].data.data();
+}
+
+void TestLuaFileNames()
+{
+    void* vtable[12]{};
+    vtable[3] = reinterpret_cast<void*>(&FakeTableCount);
+    vtable[9] = reinterpret_cast<void*>(&FakeTableName);
+    vtable[11] = reinterpret_cast<void*>(&FakeTableData);
+    std::vector<unsigned char> hash(32);
+    for (size_t i = 0; i < hash.size(); i++) hash[i] = static_cast<unsigned char>(i * 17 + 9);
+    FakeStringTable table{ vtable, { { "paths", hash }, { "lua/a.lua", hash }, { "lua/none.lua", {} }, { "lua/short.lua", { 1, 2, 3 } }, { "lua/../b.lua", hash } } };
+    const auto entries = luafiles::Entries({ &table });
+    Check(entries.size() == 2, "Lua files: the first entry and those without a whole hash name no file");
+    Check(entries.size() == 2 && entries[0].cached == "cache/lua/091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c.lua" && entries[0].own == "lua/a.lua",
+          "Lua files: the first 20 bytes of the hash in small hex digits, and the entry's own name");
+    Check(entries.size() == 2 && entries[1].own.empty(), "Lua files: a name with .. is not opened by itself");
+    FakeStringTable empty{ vtable, {} };
+    Check(luafiles::Entries({ &empty }).empty(), "Lua files: an empty table names no file");
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 5 && !strcmp(argv[1], "fatal-error")) return FatalErrorChild(argv[2], argv[3], argv[4][0] == '1');
@@ -1994,6 +2043,7 @@ int main(int argc, char** argv)
     TestSearchSignature();
     TestJourney();
     TestSignalNodes();
+    TestLuaFileNames();
     TestLightPrepSynthetic();
     TestVmtParse();
     TestPrefetcher();

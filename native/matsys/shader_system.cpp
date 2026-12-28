@@ -196,7 +196,7 @@ struct ShaderSystem::DrawSlot {
     ActiveGroup active;
     std::atomic<uint64_t> passes{0};
     // The slot's own shader caches (CBasePerMaterialContextData) by group: a shader writes into its cache when it draws (it builds it
-    // again while m_bMaterialVarsChanged is set), so a worker never shares one. The lock is for releaseMaterial, on another thread.
+    // again while m_bMaterialVarsChanged is set), so a worker never shares one. The lock is for releaseContexts, on another thread.
     struct Context {
         CBasePerMaterialContextData* data = nullptr;
         uint32_t changeId = 0;   // the material's change id the cache was last drawn with
@@ -454,6 +454,7 @@ void ShaderSystem::recomputeState(Material& material) {
 
 void ShaderSystem::takeState(IShader& shader, ShaderRenderState& taken, IMaterialVar** params) {
     EntryLock lock(entryLock_);
+    taken.shader = &shader;
     const auto* hardware = static_cast<const IMaterialSystemHardwareConfig*>(hardwareConfig_);
     taken.skins = hardware && hardware->HasFastVertexTextures() && !_stricmp(shader.GetName(), kSkinsWhenFlexed);
     buildGroup(shader, taken, 0, params);
@@ -536,10 +537,6 @@ std::vector<ITexture*> ShaderSystem::readTextureHeaders(const ShaderDef& def, Ma
     return textures;
 }
 
-void ShaderSystem::releaseMaterial(Material& material) {
-    if (ShaderRenderState* state = material.renderState()) releaseContexts(*state);
-}
-
 void ShaderSystem::releaseContexts(ShaderRenderState& state) {
     EntryLock lock(entryLock_);
     for (SnapshotGroup& group : state.groups) {
@@ -571,8 +568,7 @@ void ShaderSystem::buildGroup(IShader& shader, ShaderRenderState& state, int mod
     // what the shader itself sets there stays. On the normal path nobody sees the values in between: at initialisation `params`
     // are the material's own variables, inside its load job, and every game-thread access to the material (FindVar,
     // GetShaderParams, the flag reads, a bind and its proxies) waits for that job first; a group built late in drawMesh uses the
-    // render thread's copy. Not covered: Material::DrawMesh initialising a material that lost its state while frames were in
-    // flight (a Refresh), which runs on the render thread outside a load job.
+    // render thread's copy.
     IMaterialVar* color = params[kColorParam];
     IMaterialVar* alpha = params[kAlphaParam];
     IMaterialVar* flags2 = params[kFlags2Param];
@@ -648,8 +644,8 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
     }
     EntryLock lock(entryLock_);
     ShaderRenderState* state = material.drawState();
-    IShader* shader = material.shader();
-    if (!state || !shader) return;
+    IShader* shader = state ? state->shader : nullptr;
+    if (!shader) return;
     IMaterialVar** params = material.drawParams();
     const int modulation = shader->ComputeModulationFlags(params, &api_) & (kModulationGroupCount - 1);
     if (!state->groups[modulation].built) buildGroup(*shader, *state, modulation, params);
@@ -685,8 +681,8 @@ void ShaderSystem::drawMesh(Material& material, int vertexCompression) {
 void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexCompression) {
     if (drawRunStopped()) return;
     ShaderRenderState* state = material.drawState();
-    const IShader* original = material.shader();
-    if (!state || !original) return;
+    const IShader* original = state ? state->shader : nullptr;
+    if (!original) return;
     const auto mapped = slot.shaders.find(original);
     if (mapped == slot.shaders.end()) {
         drawRunHazard("a shader without a copy");
@@ -713,8 +709,8 @@ void ShaderSystem::drawMeshInRun(DrawSlot& slot, Material& material, int vertexC
 
     const uint32_t changeId = material.drawChangeId();
     CBasePerMaterialContextData* context = nullptr;
-    // Only this worker adds to its slot's map, and a material is not released while a run draws it (its cache, used below, would
-    // go with it): the entry stays where it is.
+    // Only this worker adds to its slot's map, and the draw's buffer holds the state (its cache, used below, would go with it): the
+    // entry stays where it is.
     DrawSlot::Context* own = nullptr;
     {
         std::lock_guard<std::mutex> contextsLock(slot.contextsLock);

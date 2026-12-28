@@ -101,6 +101,7 @@ public:
     void unbindValues(IMaterial* material);
     void bindRecorded(Material& material, const DrawValues& values, Material* bound = nullptr);
     // Binds the material whose draws are skipped: the game bound one that was still loading.
+    Material* hiddenMaterial() const { return hidden_; }
     void bindHidden() { if (hidden_) immediate_.bind(*hidden_); }
     void drawDynamic(const DynamicDraw& draw);
     // Draws a mesh made by createStaticMeshRecorded, or the part of it given.

@@ -146,7 +146,7 @@ The Settings screen has 35 checkboxes, grouped by the part of the game they chan
 | | New map loading | `engine_load`, `load_frames` | Off | Not yet |
 | | New frame loop | `engine_frame`, `pass_jobs` | Off | Not yet |
 | | Faster prop lighting on load | `prop_lighting_threads` | Off | Installs in game; the gain is not measured on its own |
-| Files | File caching | `lookup_cache`, `loading_readahead`, `pack_cache` | On | Partly: `lookup_cache` yes |
+| Files | File caching | `lookup_cache`, `loading_readahead`, `pack_cache`, `lua_files_ahead` | On | Partly: `lookup_cache` yes |
 | | Use our filesystem_stdio.dll | `mod_filesystem` | Off | Yes, with the other DLLs |
 | | Use our datacache.dll | `mod_datacache` | Off | Yes, with the other DLLs |
 | Materials | Render thread | `render_thread` | On | Yes |

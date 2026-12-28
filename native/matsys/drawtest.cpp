@@ -1845,6 +1845,14 @@ int main(int argc, char** argv) {
                         break;
                     }
                 check(wallMaterial != nullptr, "a solid world material in the scene");
+                g64ms::RenderTargetRequest sharedDepth;
+                sharedDepth.width = backWidth;
+                sharedDepth.height = backHeight;
+                sharedDepth.sizeMode = RT_SIZE_LITERAL;
+                sharedDepth.format = IMAGE_FORMAT_BGRA8888;
+                sharedDepth.depthMode = MATERIAL_RT_DEPTH_SHARED;
+                g64ms::ITexture* sharingTarget = stack->createRenderTarget("_rt_drawtest_shared_depth", "RenderTargets", sharedDepth);
+                check(sharingTarget != nullptr, "a render target that shares the back buffer's depth");
                 constexpr float kWallZ = -100.0f, kWallWidth = 120.0f, kWallHeight = 80.0f, kPropZ = -300.0f, kPropSize = 16.0f;
                 constexpr float kPaneX = 80.0f, kPaneWidth = 40.0f, kDoorX = -100.0f, kDoorSize = 30.0f;
                 constexpr int kFrames = 12, kKnownFrame = 1;    // the wall's triangles are learnt from frame 0
@@ -1954,6 +1962,13 @@ int main(int argc, char** argv) {
                             out.elsewhereCulled += askHidden();
                             queued.PopMatrix();
                             queued.MatrixMode(MATERIAL_MODEL);
+                            // a script's target that shares the depth buffer: its clear takes the world's depth away
+                            if (frame == kFrames - 1 && sharingTarget) {
+                                queued.PushRenderTargetAndViewport(sharingTarget);
+                                queued.ClearBuffers(true, true, false);
+                                queued.PopRenderTargetAndViewport();
+                                out.elsewhereCulled += askHidden();
+                            }
                         }
                         queued.endFrame();
                         queued.finish();
@@ -1993,6 +2008,7 @@ int main(int argc, char** argv) {
                                 {"with the captures", renderRun(true, true, nullptr)}};
                 Sa12SetSoftwareOcclusion(false);
                 Sa12SetOccludedProps(false);
+                if (sharingTarget) stack->services().release(sharingTarget);
                 for (const Case& c : cases) {
                     const std::string label = std::string(" (") + c.name + ")";
                     size_t culled = 0, wrong = 0, missed = 0, expected = 0, bytes = 0;
@@ -2012,7 +2028,7 @@ int main(int argc, char** argv) {
                     check(expected > 100 && missed == 0, ("every prop well behind the wall is culled while the camera moves" + label).c_str(),
                           std::to_string(missed) + " of " + std::to_string(expected) + " missed");
                     check(wrong == 0, ("no prop beside the wall, behind the pane or the door is culled" + label).c_str(), std::to_string(wrong));
-                    check(c.run.elsewhereCulled == 0, ("nothing is culled in another view, in the view model's depth range or under a stencil" + label).c_str(),
+                    check(c.run.elsewhereCulled == 0, ("nothing is culled in another view, in the view model's depth range, under a stencil or once the depth is cleared" + label).c_str(),
                           std::to_string(c.run.elsewhereCulled));
                     check(bytes == 0, ("the pixels with culling equal those without" + label).c_str(), std::to_string(bytes) + " bytes differ");
                 }

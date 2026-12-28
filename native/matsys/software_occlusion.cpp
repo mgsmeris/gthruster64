@@ -4,6 +4,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "../sa12/gpu_passes.h"
 #include "diag.h"
 #include "material.h"
 #include "queued_mesh.h"
@@ -47,53 +48,81 @@ bool SoftwareOcclusion::solid(Material& material) {
     return !isSet(material, "$basetexturenoenvmap", noEnvmap) && !isSet(material, "$basetexture2noenvmap", noEnvmap2);
 }
 
-SoftwareOcclusion::~SoftwareOcclusion() {
-    if (const G64Core* core = G64CoreGet()) core->Wait(&job_, G64_FRAME);
+void SoftwareOcclusion::attach(QueuedRenderContext& context) {
+    context.setWorldTriangleSink(this);
+    schedule_ = {};
 }
-
-void SoftwareOcclusion::attach(QueuedRenderContext& context) { context.setWorldTriangleSink(this); }
 
 void SoftwareOcclusion::detach(QueuedRenderContext& context) {
     context.setWorldTriangleSink(nullptr);
     if (const G64Core* core = G64CoreGet()) core->Wait(&job_, G64_FRAME);
     stage_ = Stage::None;
+    scheduled_ = false;
 }
 
 bool SoftwareOcclusion::sameView(const QueuedRenderContext& context) const {
     const sa12::Transforms& transforms = context.transforms();
-    return stage_ != Stage::None && key_.depthClears == context.sceneDepthClears() &&
+    return stage_ != Stage::None && key_.depthClears == context.depthClears() &&
            std::memcmp(key_.view.F(), transforms.Top(sa12::Transforms::View).F(), sizeof(float) * 16) == 0 &&
            std::memcmp(key_.projection.F(), transforms.Top(sa12::Transforms::Projection).F(), sizeof(float) * 16) == 0;
 }
 
-void SoftwareOcclusion::worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) {
-    if (!enabled() || !solid(triangles.material)) return;
-    if (!sameView(context)) {
-        const sa12::Transforms& transforms = context.transforms();
-        key_ = {context.sceneDepthClears(), transforms.Top(sa12::Transforms::View), transforms.Top(sa12::Transforms::Projection)};
-        collecting_.draws.clear();
-        collecting_.indices.clear();
-        context.backBufferSize(collecting_.width, collecting_.height);
-        stage_ = collecting_.setMatrices(key_.view.F(), key_.projection.F()) ? Stage::Collecting : Stage::None;
-        waited_ = false;
+void SoftwareOcclusion::beginView(const QueuedRenderContext& context) {
+    endView();
+    const sa12::Transforms& transforms = context.transforms();
+    key_ = {context.depthClears(), transforms.Top(sa12::Transforms::View), transforms.Top(sa12::Transforms::Projection)};
+    stage_ = Stage::Skipped;
+    // The 3D skybox has few models, and its job could still run when the main view needs the workers.
+    const sa12::M4& projection = key_.projection;
+    if (sa12::IsSkyboxProjection(projection.m[2][2], projection.m[3][2], projection.m[2][3])) return;
+    const Clock::time_point now = Clock::now();
+    if (now >= nextReport_) report();
+    scheduled_ = schedule_.beginView(now);
+    if (!scheduled_) {
+        counts_.rested++;
+        return;
     }
-    if (stage_ != Stage::Collecting) return;    // the grid is being made: what is drawn since is not in it
+    waited_ = meshesLeftOut_ = false;
+    verticesCopied_ = 0;
+    hidden_ = 0;
+    waitedMicroseconds_ = 0.0;
+    collecting_.draws.clear();
+    collecting_.indices.clear();
+    context.backBufferSize(collecting_.width, collecting_.height);
+    if (collecting_.setMatrices(key_.view.F(), key_.projection.F())) stage_ = Stage::Collecting;
+}
+
+void SoftwareOcclusion::endView() {
+    if (!scheduled_) return;
+    scheduled_ = false;
+    schedule_.endView(hidden_, waitedMicroseconds_, !meshesLeftOut_ && allLearnt_.load(std::memory_order_relaxed), Clock::now());
+}
+
+void SoftwareOcclusion::worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) {
+    if (!sameView(context)) beginView(context);
+    if (stage_ != Stage::Collecting || !solid(triangles.material)) return;     // once the grid is being made, what is drawn is not in it
     const auto count = static_cast<size_t>(triangles.indexCount);
     if (collecting_.indices.size() + count > kMostIndices) return;
+    const bool copies = !triangles.vertices.hasPositions();
+    if (copies && verticesCopied_ >= kMostVerticesCopied) {
+        meshesLeftOut_ = true;
+        return;
+    }
     std::shared_ptr<const occlusion::software::MeshPositions> positions = triangles.vertices.positions();
     if (!positions) return;
+    if (copies) verticesCopied_ += positions->points.size();
     const auto first = static_cast<uint32_t>(collecting_.indices.size());
     collecting_.indices.insert(collecting_.indices.end(), triangles.indices, triangles.indices + count);
     collecting_.draws.push_back({std::move(positions), first, static_cast<uint32_t>(count)});
 }
 
 void SoftwareOcclusion::worldEnds(const QueuedRenderContext& context) {
-    if (stage_ != Stage::Collecting || !context.recordsSceneView() || !sameView(context)) return;
+    if (stage_ != Stage::Collecting || collecting_.draws.empty() || !context.recordsSceneView() || !sameView(context)) return;
     const G64Core* core = G64CoreGet();
     if (!core || !idle_.load(std::memory_order_acquire)) {
         // The last view's job has not ended: this view has no grid.
         counts_.late++;
-        stage_ = Stage::None;
+        stage_ = Stage::Skipped;
         return;
     }
     stage_ = Stage::Submitted;
@@ -113,15 +142,25 @@ void SoftwareOcclusion::makeGrid(void* self) {
     occlusion.gridNanoseconds_.store(nanosecondsSince(start), std::memory_order_relaxed);
     occlusion.ready_.store(true, std::memory_order_release);
     occlusion.view_.draws.clear();      // the meshes may go
-    occlusion.rasteriser_.learn();
+    if (!occlusion.rasteriser_.hasUnknown()) {
+        occlusion.allLearnt_.store(true, std::memory_order_relaxed);
+        occlusion.idle_.store(true, std::memory_order_release);
+        return;
+    }
+    // A job of its own, and not a frame's: the game thread runs those itself while it waits for one.
+    occlusion.allLearnt_.store(false, std::memory_order_relaxed);
+    G64CoreGet()->Submit(&learnTriangles, self, G64_LOAD, &occlusion.job_);
+}
+
+void SoftwareOcclusion::learnTriangles(void* self) {
+    auto& occlusion = *static_cast<SoftwareOcclusion*>(self);
+    occlusion.allLearnt_.store(occlusion.rasteriser_.learn(kMostTrianglesLearnt), std::memory_order_relaxed);
     occlusion.idle_.store(true, std::memory_order_release);
 }
 
 SoftwareOcclusion::Answer SoftwareOcclusion::test(const QueuedRenderContext& context, const float boxMin[3], const float boxMax[3],
                                                   const float modelToWorld[3][4], bool counted) {
     worldEnds(context);     // a view without brush entities ends its world at its first model
-    const Clock::time_point now = Clock::now();
-    if (now >= nextReport_) report();
     if (stage_ != Stage::Submitted || !sameView(context) || !waitForGrid()) {
         counts_.notReady += counted;
         return Answer::NotReady;
@@ -130,13 +169,14 @@ SoftwareOcclusion::Answer SoftwareOcclusion::test(const QueuedRenderContext& con
     if (counted) {
         counts_.tested++;
         counts_.culled += hidden;
+        hidden_ += hidden;
     }
     return hidden ? Answer::Hidden : Answer::Visible;
 }
 
 bool SoftwareOcclusion::waitForGrid() {
     if (ready_.load(std::memory_order_acquire)) return true;
-    if (waited_) return false;
+    if (waited_ || !schedule_.mayWait()) return false;
     waited_ = true;
     counts_.waited++;
     const Clock::time_point start = Clock::now();
@@ -145,7 +185,13 @@ bool SoftwareOcclusion::waitForGrid() {
         _mm_pause();
         ready = ready_.load(std::memory_order_acquire);
     }
-    counts_.waitNanoseconds += nanosecondsSince(start);
+    const uint64_t nanoseconds = nanosecondsSince(start);
+    counts_.waitNanoseconds += nanoseconds;
+    waitedMicroseconds_ = static_cast<double>(nanoseconds) / 1e3;
+    if (!ready) {
+        counts_.ranOut++;
+        schedule_.waitRanOut();
+    }
     return ready;
 }
 
@@ -155,14 +201,16 @@ void SoftwareOcclusion::finishGrid() {
 
 void SoftwareOcclusion::report() {
     const Counts& c = counts_;
-    if (nextReport_ != Clock::time_point{} && c.tested + c.notReady != 0) {
+    if (nextReport_ != Clock::time_point{} && c.views + c.rested + c.late != 0) {
         const auto perView = [&](uint64_t sum) { return c.views ? static_cast<double>(sum) / static_cast<double>(c.views) : 0.0; };
         Note("software occlusion in the last 10 s: %llu tested, %llu hidden (%.1f %%), %llu without a grid; %llu views with %.0f world triangles, "
-             "grid %.3f ms, game thread waited %.3f ms a view (%llu waits); %llu views late",
+             "grid %.3f ms, game thread waited %.3f ms a view (%llu waits, %llu ran out); "
+             "%llu views late, %llu left without one as grids hid too little",
              static_cast<unsigned long long>(c.tested), static_cast<unsigned long long>(c.culled),
              c.tested ? 100.0 * static_cast<double>(c.culled) / static_cast<double>(c.tested) : 0.0, static_cast<unsigned long long>(c.notReady),
              static_cast<unsigned long long>(c.views), perView(c.triangles), perView(c.gridNanoseconds) / 1e6, perView(c.waitNanoseconds) / 1e6,
-             static_cast<unsigned long long>(c.waited), static_cast<unsigned long long>(c.late));
+             static_cast<unsigned long long>(c.waited), static_cast<unsigned long long>(c.ranOut), static_cast<unsigned long long>(c.late),
+             static_cast<unsigned long long>(c.rested));
     }
     counts_ = Counts{};
     nextReport_ = Clock::now() + kReportInterval;

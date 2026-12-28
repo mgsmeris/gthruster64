@@ -64,6 +64,8 @@ public:
     // A copy of a static mesh's vertex positions, made when first asked for and again after the mesh was written (the occluders of
     // software_occlusion.h, whose workers read it while the game goes on). Null for a mesh without positions.
     std::shared_ptr<const occlusion::software::MeshPositions> positions();
+    // Whether positions() has that copy already.
+    bool hasPositions() const { return positions_ && positionsVersion_ == dataVersion_; }
     // The data was sent: a dynamic mesh may start a new batch.
     void drawn() { drawn_ = true; }
     bool isDrawn() const { return drawn_; }

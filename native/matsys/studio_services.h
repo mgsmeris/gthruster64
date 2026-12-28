@@ -70,7 +70,7 @@ public:
     void endPropPicture() override;
     void beginPropPass() override;
     void endPropPass() override;
-    bool culls() override { return OccludedProps::enabled(); }
+    bool culls() override { return occluded_.culls(); }
     bool drawsPictures() override { return FarImpostors::ready(); }
     bool materialLoading(void* material, bool start) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;

@@ -14,6 +14,15 @@ std::unique_ptr<FileReader> FileReader::openLoose(const std::string& osPath, std
     return reader;
 }
 
+std::unique_ptr<FileReader> FileReader::openHeld(std::shared_ptr<const FileContent> content, std::string name, bool text) {
+    std::unique_ptr<FileReader> reader(new FileReader(std::move(name), text));
+    reader->preload_ = content->data();
+    reader->preloadLength_ = static_cast<uint32_t>(content->size());
+    reader->size_ = content->size();
+    reader->entryMemory_ = std::move(content);
+    return reader;
+}
+
 std::unique_ptr<FileReader> FileReader::openPackEntry(std::shared_ptr<const Pack> pack, PackEntryId entry, std::string name, bool text) {
     // The stock DLL reads the entries of a map pack as they are, also in text mode; only ReadLine folds line ends there.
     std::unique_ptr<FileReader> reader(new FileReader(std::move(name), text && pack->kind() != PackKind::MapPack));
@@ -142,9 +151,10 @@ void FileReader::seek(int position, SeekOrigin origin) {
 
 std::unique_ptr<FileWriter> FileWriter::open(const std::string& osPath, std::string name, WriteMode mode, bool text) {
     const DWORD disposition = mode == WriteMode::Truncate ? CREATE_ALWAYS : OPEN_ALWAYS;
+    auto change = std::make_unique<HeldFiles::Change>(osPath);   // opening to truncate changes the file already
     const HANDLE handle = CreateFileA(osPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return nullptr;
-    std::unique_ptr<FileWriter> writer(new FileWriter(std::move(name), handle, text));
+    std::unique_ptr<FileWriter> writer(new FileWriter(std::move(name), std::move(change), handle, text));
     if (mode == WriteMode::Append) writer->seek(0, SeekOrigin::Tail);
     return writer;
 }

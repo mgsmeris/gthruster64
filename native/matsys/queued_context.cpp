@@ -88,7 +88,7 @@ void releaseTexture(void* object) {
     auto* ref = static_cast<TextureRef*>(object);
     ref->services->release(ref->texture);
 }
-void releaseMaterial(void* object) { static_cast<Material*>(object)->DecrementReferenceCount(); }
+void releaseMaterial(void* object) { static_cast<Material*>(object)->dropFromFrame(); }
 void releaseBlock(void* object) { static_cast<VarBlock*>(object)->release(); }
 void deleteMesh(void* object) { delete static_cast<QueuedMesh*>(object); }
 
@@ -321,6 +321,7 @@ QueuedRenderContext::QueuedRenderContext(const QueuedContextParts& parts)
 
 QueuedRenderContext::~QueuedRenderContext() {
     queue_.drain();
+    if (boundBlock_) boundBlock_->release();
     for (QueuedMesh* mesh : staticMeshes_) delete mesh;
 }
 
@@ -452,9 +453,42 @@ bool QueuedRenderContext::prepareBind(Material& asked, void* proxyData, Prepared
 void QueuedRenderContext::keepMaterial(Material& material) {
     const uint64_t serial = queue_.bufferSerial();
     if (material.lastQueuedFrame() == serial) return;
-    material.IncrementReferenceCount();
+    material.keepForFrame();
     queue_.recording().retain(&material, &releaseMaterial);
     material.setLastQueuedFrame(serial);
+}
+
+// The render thread draws with the bound material and reports the one the game named from GetCurrentMaterial: both live until it has.
+void QueuedRenderContext::keepBound() {
+    keepMaterial(*boundDrawn_);
+    keepMaterial(*currentMaterial_);
+    boundBuffer_ = queue_.bufferSerial();
+    if (boundBlock_->lastBuffer == boundBuffer_) return;
+    boundBlock_->addRef();
+    queue_.recording().retain(boundBlock_, &releaseBlock);
+    boundBlock_->lastBuffer = boundBuffer_;
+}
+
+void QueuedRenderContext::settleBind() {
+    if (bindOwed_) {
+        bindMaterial(*currentMaterial_, nullptr, false);
+    } else if (!currentHidden_ && boundDrawn_) {
+        if (boundDrawn_->renderStateSerial() != boundState_) bindMaterial(*currentMaterial_, lastProxyData_, false);
+        else if (boundBuffer_ != queue_.bufferSerial()) keepBound();
+    }
+}
+
+void QueuedRenderContext::forgetMaterial(const Material& material) {
+    if (currentMaterial_ != &material && boundDrawn_ != &material) return;
+    boundDrawn_ = nullptr;
+    bindOwed_ = false;
+    lastProxyData_ = nullptr;
+    if (Material* hidden = executor_.hiddenMaterial(); hidden && hidden != &material) {
+        bindStandIn(*hidden);
+    } else {
+        currentMaterial_ = nullptr;
+        currentHidden_ = true;
+    }
 }
 
 void QueuedRenderContext::boundByModel(Material& material) {
@@ -476,23 +510,17 @@ void QueuedRenderContext::bindMaterial(Material& material, void* proxyData, bool
     VarBlock* block = prepared.block;
 
     Material& drawn = *prepared.material;
-    FrameBuffer& buffer = queue_.recording();
-    const uint64_t serial = queue_.bufferSerial();
-    // Both are kept alive until the render thread has run the frame: it reports the bound one from GetCurrentMaterial.
-    keepMaterial(drawn);
-    keepMaterial(material);
-    if (block->lastBuffer != serial) {
-        block->addRef();
-        buffer.retain(block, &releaseBlock);
-        block->lastBuffer = serial;
-    }
-    auto* command = buffer.append<BindCommand>(&runBind, CommandKind::State);
-    command->material = &drawn;
-    command->bound = &material;
-    command->block = block;
+    block->addRef();
+    if (boundBlock_) boundBlock_->release();
+    boundBlock_ = block;
     currentMaterial_ = &material;
     boundDrawn_ = &drawn;
     boundState_ = drawn.renderStateSerial();
+    keepBound();
+    auto* command = queue_.recording().append<BindCommand>(&runBind, CommandKind::State);
+    command->material = &drawn;
+    command->bound = &material;
+    command->block = block;
 }
 
 // The material is still loading: draws are skipped until a bind finds it ready (docs/materialsystem-rewrite.md section 16.3).
@@ -556,7 +584,15 @@ void QueuedRenderContext::Viewport(int x, int y, int width, int height) {
     record(&RenderContext::Viewport, x, y, width, height);
 }
 void QueuedRenderContext::countDepthClear(bool depth) {
-    if (depth && !targets_.top().colour[0] && !targets_.top().depth) sceneDepthClears_++;
+    const RenderTargetStack::Level& level = targets_.top();
+    if (!depth || level.depth) return;
+    if (!level.colour[0]) {
+        sceneDepthClears_++;
+        return;
+    }
+    int width, height;
+    targets_.sizeOf(level.colour[0], width, height);
+    if (width == backWidth_ && height == backHeight_) targetDepthClears_++;
 }
 bool QueuedRenderContext::recordsSceneView() const {
     const RenderTargetStack::Level& level = targets_.top();

@@ -119,8 +119,12 @@ public:
     // depth range (the view model draws into the front tenth, and a script's cam.IgnoreZ into the front hundredth), no clip plane
     // (reflections and refractions) and no stencil (a hidden pixel can still change it: outlines of players behind walls).
     bool recordsSceneView() const;
+    // A destroyed material is no longer the bound one, here and on the render thread: draws are left out until the next bind.
+    void forgetMaterial(const Material& material);
     // Clears of the back buffer's depth so far: a scene view starts with one.
     uint64_t sceneDepthClears() const { return sceneDepthClears_; }
+    // The same with the clears through a render target of the back buffer's size, which may share its depth buffer.
+    uint64_t depthClears() const { return sceneDepthClears_ + targetDepthClears_; }
     // Which of the frame's scene views is being recorded: its clears of the back buffer's depth so far in this frame (the 3D
     // skybox's view is 1 and the main view's 2 on a map with a skybox).
     uint32_t sceneViewInFrame() const { return static_cast<uint32_t>(sceneDepthClears_ - frameStartDepthClears_); }
@@ -371,15 +375,11 @@ private:
     void bindMaterial(Material& material, void* proxyData, bool runsProxies = true);
     // Keeps the material alive until the buffer being recorded was executed.
     void keepMaterial(Material& material);
-    // Before a draw without a bind of its own: the render thread must know the bound material, with the state it has now. The state of
-    // the recorded bind may be gone after a recompute.
-    void settleBind() {
-        if (bindOwed_) {
-            bindMaterial(*currentMaterial_, nullptr, false);
-        } else if (!currentHidden_ && boundDrawn_ && boundDrawn_->renderStateSerial() != boundState_) {
-            bindMaterial(*currentMaterial_, lastProxyData_, false);
-        }
-    }
+    // Keeps what the last recorded bind draws with until the buffer being recorded was executed.
+    void keepBound();
+    // Before a draw without a bind of its own: the render thread must know the bound material, with the state it has now, which is
+    // another one after a recompute or a refresh. A bind of an earlier buffer still holds, but what it draws with goes with that buffer.
+    void settleBind();
     void bindStandIn(Material& material);
     void drawMesh(QueuedMesh& mesh, int firstIndex, int indexCount);
     void drawDynamic(QueuedMesh& mesh, int firstIndex, int indexCount);
@@ -398,6 +398,7 @@ private:
     RenderTargetStack targets_;
     int backWidth_, backHeight_;
     uint64_t sceneDepthClears_ = 0;
+    uint64_t targetDepthClears_ = 0;
     uint64_t frameStartDepthClears_ = 0;
     uint64_t worldDepthClears_ = 0;    // sceneDepthClears_ when a world surface was drawn last
     bool fullDepthRange_ = true;       // DepthRange(0, 1)
@@ -423,8 +424,10 @@ private:
     Material* currentMaterial_ = nullptr;
     bool currentHidden_ = false;   // the bound material is still loading: its draws are not recorded
     bool bindOwed_ = false;        // boundByModel: the render thread has not been told
-    const Material* boundDrawn_ = nullptr;   // the material the last recorded bind draws with, and its state's serial then
+    Material* boundDrawn_ = nullptr;         // the material the last recorded bind draws with, and its state's serial then
     uint64_t boundState_ = 0;
+    VarBlock* boundBlock_ = nullptr;         // that bind's values; holds one reference
+    uint64_t boundBuffer_ = 0;               // the last buffer they are kept for
     void* lastProxyData_ = nullptr;
     // What dynamic draws sent the render thread, noted every 10 s: draws, those that sent a mesh's data again, indices, vertex bytes.
     struct DynamicTally { uint64_t draws = 0, again = 0, indices = 0, vertexBytes = 0; int64_t since = 0; } dynamicTally_;

@@ -2,8 +2,6 @@
 
 #include <windows.h>
 
-#include <thread>
-
 #include "diag.h"
 #include "studio_services.h"
 #include "key_values_bridge.h"
@@ -27,14 +25,6 @@ std::wstring moduleFolder() {
     std::wstring folder(path, length);
     return folder.substr(0, folder.find_last_of(L"\\/"));
 }
-}
-
-void SynchronisedRuntime::releaseMaterial(Material& material) {
-    // A queued frame holds raw pointers to the materials it draws: they are drawn before the shader state goes away. Whoever runs the
-    // queue never waits for it; without a render thread only the recorder can have the frame drawn.
-    const bool drains = queue_.threaded() ? std::this_thread::get_id() != queue_.executorThread() : queue_.onRecorder() && !queue_.onExecutor();
-    if (drains) queue_.drain();
-    inner_.releaseMaterial(material);
 }
 
 RenderBackend::RenderBackend(const RenderBackendParts& parts) : parts_(parts), mode_(parts.mode) {}
@@ -124,6 +114,8 @@ bool RenderBackend::attachDevice() {
     queued_ = std::make_unique<QueuedRenderContext>(QueuedContextParts{*queue_, *render_, stack_->services(), *queries_, *toneMapping_, width, height});
 
     runtime_ = std::make_unique<SynchronisedRuntime>(*shaders_, *queue_);
+    runtime_->onMaterialGone([](void* self, const Material& material) { static_cast<QueuedRenderContext*>(self)->forgetMaterial(material); },
+                             queued_.get());
     dict_->setShaderRuntime(runtime_.get());
 
     morphRenderer_ = std::make_unique<MorphRenderer>(*render_, *stack_, *dict_);

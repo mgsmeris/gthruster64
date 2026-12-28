@@ -143,7 +143,7 @@ void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, Re
 
 void StudioServices::detach() {
     for (BindRecord* record : pendingBinds_) {
-        record->material->DecrementReferenceCount();
+        record->material->dropFromFrame();
         record->block->release();
         delete record;
     }
@@ -206,7 +206,7 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
     }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
-    target.IncrementReferenceCount();
+    target.keepForFrame();
     prepared.block->addRef();
     BindRecord* record = takeRecord(&target, prepared.block, ownTint);
     pendingBinds_.push_back(record);
@@ -410,7 +410,7 @@ void StudioServices::runSlot(void* executor, const void* payload) {
 void StudioServices::releaseSlot(void* object) {
     auto* slot = static_cast<Slot*>(object);
     for (BindRecord* record : slot->binds) {
-        record->material->DecrementReferenceCount();
+        record->material->dropFromFrame();
         record->block->release();
     }
     slot->owner.giveBack(*slot);

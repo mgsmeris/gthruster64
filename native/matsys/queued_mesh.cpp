@@ -118,7 +118,7 @@ void QueuedMesh::beginDynamic(VertexFormat_t requested, int boneWeights, VertexF
 }
 
 std::shared_ptr<const occlusion::software::MeshPositions> QueuedMesh::positions() {
-    if (positions_ && positionsVersion_ == dataVersion_) return positions_;
+    if (hasPositions()) return positions_;
     positions_.reset();
     const size_t bytes = static_cast<size_t>(vertexCount_) * stride_;
     if (bytes == 0 || bytes > vertices_.size() || lockedVertices_) return nullptr;

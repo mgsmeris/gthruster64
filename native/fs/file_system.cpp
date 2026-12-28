@@ -297,6 +297,9 @@ std::unique_ptr<FileObject> FileSystem::open(const char* name, const char* mode,
     }
     Location location;
     if (!locateFile(bare, pathId, kFilterNone, location)) return nullptr;
+    if (!location.isPackFile())
+        if (std::shared_ptr<const FileContent> content = HeldFiles::instance().take(bare, pathId, location))
+            return FileReader::openHeld(std::move(content), std::string(bare), parsed.text);
     return openAt(location, std::string(bare), parsed.text);
 }
 

@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\packetstest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\memstattest.exe, obj\spawnmenutest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\packetstest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\memstattest.exe, obj\spawnmenutest.exe, obj\steamprogresstest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
@@ -35,6 +35,7 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\packetstest.cp
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ memstattest.cpp /Feobj\memstattest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propambienttest.cpp /Feobj\propambienttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ spawnmenutest.cpp /Feobj\spawnmenutest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ steamprogresstest.cpp /Feobj\steamprogresstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\proprelighttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessiontest.cpp session\recorder.cpp /Feobj\sessiontest.exe advapi32.lib user32.lib || exit /b 1
 rem luaccalltest runs on GMod's Lua VM and, with "newvm", on ours

@@ -34,11 +34,13 @@
 #include "engine/errorlog.h"
 #include "engine/loadcommands.h"
 #include "engine/loadsites.h"
+#include "engine/luafiles.h"
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
 #include "panelorder.h"
 #include "spawnicons.h"
+#include "steamprogress.h"
 #include "lookupcache.h"
 #include "texstream.h"
 #include "meshstage.h"
@@ -2477,6 +2479,47 @@ static void LogSpawnMenu()
     }
 }
 
+// Option workshop_progress=1. The progress of a Workshop download (steamprogress.h): the game thread no longer waits for Steam's answer.
+static unsigned char* g_steamProgressAt;   // client base while installed
+static unsigned char* g_steamProgressStub;
+
+static void InstallSteamProgressOnce()   // game thread: Steam's pipes are made here only
+{
+    static bool tried;
+    if (tried || !OptionOn("workshop_progress")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (!cl || !en) return;   // client.dll comes with the first map: try again then
+    steamprogress::SteamApi api{};
+    const char* why = steamprogress::BindSteamApi(api);
+    if (!why && !api.gamePipe()) return;   // the game has not started Steam yet
+    tried = true;
+    if (!why) why = steamprogress::CheckSite(cl, en, api.shutdown);
+    unsigned char* stub = why ? nullptr : AllocNear(cl, steamprogress::StubSize);
+    if (!why && !stub) why = "no memory near the module";
+    if (!why) why = steamprogress::Hook(cl, en, stub, api);
+    if (why) { Log("workshop progress: asked for on the game thread, as in the game (%s)", why); return; }
+    g_steamProgressAt = cl;
+    g_steamProgressStub = stub;
+    Log("workshop progress: a download's progress is asked for on a thread of its own, every %lu ms", steamprogress::PollMs);
+}
+
+static void RemoveSteamProgress()
+{
+    if (!g_steamProgressAt) return;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = steamprogress::Unhook(g_steamProgressAt, en, g_steamProgressStub)) Log("workshop progress: not all restored (%s)", why);
+    g_steamProgressAt = nullptr;
+}
+
+static void LogSteamProgress()   // any thread: reads counters only
+{
+    if (!g_steamProgressAt) return;
+    steamprogress::Report& r = steamprogress::g_report;
+    const uint64_t asked = r.asked.exchange(0), polls = r.polls.exchange(0), longestMs = r.longestPollMs.exchange(0);
+    if (asked) Log("workshop progress (30 s): shown in %llu frames, Steam asked %llu times, longest answer %llu ms", asked, polls, longestMs);
+}
+
 // The spatial partition (voxelbits.h): boxes and rays pass over empty cells without searching for each.
 static bool g_voxelBitsOn;
 
@@ -3167,6 +3210,7 @@ static void RunTasks(lua_State* main)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallSteamProgressOnce();
         InstallVoxelBitsOnce();
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
@@ -3199,7 +3243,7 @@ static void RunTasks(lua_State* main)
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3239,6 +3283,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallGlyphLookupOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
+        InstallSteamProgressOnce();
         InstallVoxelBitsOnce();
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
@@ -3668,6 +3713,34 @@ static void InstallEngineLoad(unsigned char* en, bool (*mainThread)())
         "materials are kept when the search paths did not change; the loading bar follows the load graph");
 }
 
+// lua_files_ahead (engine/luafiles.h): the server's Lua files in the client's cache read ahead while the map loads. It follows the steps
+// and the end of a load, after what engine_load does at them.
+static luafiles::Reader g_luaFiles;
+static void (*g_stepDoneBeforeLuaFiles)(const char*, double);
+static void (*g_endBeforeLuaFiles)(bool);
+static bool g_luaFilesOn;
+
+static void InstallLuaFiles(unsigned char* en)
+{
+    if (!OptionOn("lua_files_ahead")) return;
+    const auto* const signon = reinterpret_cast<const int*>(en + loadscreen::RvaSignon);
+    if (const char* why = g_luaFiles.Install(reinterpret_cast<HMODULE>(en), signon, Log)) { Log("Lua files ahead: not installed: %s", why); return; }
+    g_luaFilesOn = true;
+    g_stepDoneBeforeLuaFiles = loadscreen::g_onStepDone;
+    g_endBeforeLuaFiles = loadscreen::g_onEnd;
+    loadscreen::g_onStepDone = [](const char* name, double ms)
+    {
+        if (g_stepDoneBeforeLuaFiles) g_stepDoneBeforeLuaFiles(name, ms);
+        g_luaFiles.Step();
+    };
+    loadscreen::g_onEnd = [](bool complete)
+    {
+        if (g_endBeforeLuaFiles) g_endBeforeLuaFiles(complete);
+        g_luaFiles.End();
+    };
+    Log("Lua files ahead: on, the server's Lua files in the cache are read on other threads while the map loads");
+}
+
 // Our materialsystem.dll, for the loading screen's hooks: its IMaterialSystem, the vtable of its material class (taken from its first
 // material) and its load point. False until it has a material.
 struct OwnMaterialSystem
@@ -3780,6 +3853,7 @@ static void InstallLoadingOnce()
     }
     if (loadscreen::g_frames) InstallLoadFrames(en);
     InstallEngineLoad(en, mainThread);
+    InstallLuaFiles(en);
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
     Log("loading: window kept alive %s%s, read-ahead %s%s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "",
         g_readAheadOn ? "on" : "off", ms ? "" : " (our material system)");
@@ -3787,6 +3861,13 @@ static void InstallLoadingOnce()
 
 static void RemoveLoading()   // at hand-over to a newer instance
 {
+    if (g_luaFilesOn)
+    {
+        loadscreen::g_onStepDone = g_stepDoneBeforeLuaFiles;
+        loadscreen::g_onEnd = g_endBeforeLuaFiles;
+        g_luaFiles.Remove();
+        g_luaFilesOn = false;
+    }
     if (g_engineLoadOn)
     {
         loadscreen::g_skipUncache = nullptr;
@@ -4140,6 +4221,7 @@ static DWORD WINAPI Main(LPVOID)
             LogMatCache();
             LogImageResize();
             LogSpawnMenu();
+            LogSteamProgress();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),

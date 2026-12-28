@@ -16,6 +16,7 @@
 #include "image_packer.h"
 #include "lightmap_layout.h"
 #include "render_queue.h"
+#include "synchronised_runtime.h"
 
 using namespace g64ms;
 using namespace std::chrono_literals;
@@ -309,6 +310,53 @@ void testSync() {
     check(executor.commands == 1001, "drain executes everything recorded");
     queue.runSync(&runSyncRead, &argument);
     check(queue.stats().gameWaits >= 1, "synchronous calls are counted as waits");
+}
+
+struct IdleRuntime final : MaterialShaderRuntime {
+    void initialiseMaterial(Material&) override {}
+    void drawMesh(Material&, int) override {}
+};
+
+// Replacing shader states does not wait for the frames that draw with them, up to a number per frame that bounds what they hold.
+void testReplacedStates() {
+    constexpr int kMost = SynchronisedRuntime::kMaxReplacedPerFrame;
+    Executor executor;
+    RenderQueue queue({&executor, 2, true});
+    IdleRuntime idle;
+    SynchronisedRuntime runtime(idle, queue);
+    Tracked first, second;
+    executor.hold = true;   // whoever waits now waits for good
+    record(queue, 1);
+    use(queue.recording(), first);
+    for (int i = 0; i < kMost - 1; ++i) runtime.stateReplaced();
+    queue.endFrame();
+    record(queue, 2);
+    use(queue.recording(), second);
+    for (int i = 0; i < kMost - 1; ++i) runtime.stateReplaced();
+    check(queue.stats().gameWaits == 0 && executor.commands == 0, "replacing states does not wait, and each frame counts its own");
+    check(first.releases == 0 && second.releases == 0, "what the frames hold stays until they have run");
+    executor.hold = false;
+    runtime.stateReplaced();
+    check(executor.commands == 2 && first.releases == 1 && second.releases == 1, "the last one a frame may replace has the queue drawn");
+    record(queue, 3);
+    runtime.stateReplaced();
+    runtime.finishDraws();
+    check(executor.commands == 3, "finishDraws has everything recorded drawn");
+    // On the render thread, where waiting for the queue would never end.
+    queue.runSync([](void*, void* argument) {
+        auto* self = static_cast<SynchronisedRuntime*>(argument);
+        self->finishDraws();
+        for (int i = 0; i < kMost + 1; ++i) self->stateReplaced();
+    }, &runtime);
+
+    Executor inlineExecutor;
+    RenderQueue inlineQueue({&inlineExecutor, 2, false});
+    SynchronisedRuntime inlineRuntime(idle, inlineQueue);
+    record(inlineQueue, 1);
+    inlineRuntime.stateReplaced();
+    check(inlineExecutor.commands == 0, "without a render thread a replaced state leaves the frame open too");
+    inlineRuntime.finishDraws();
+    check(inlineExecutor.commands == 1, "and finishDraws runs what it has so far");
 }
 
 void testShutdownWithFramesInFlight() {
@@ -633,6 +681,7 @@ int main() {
     testLifetimes();
     testHeldForFrame();
     testSync();
+    testReplacedStates();
     testShutdownWithFramesInFlight();
     testStress();
     testDynamicBuffers();

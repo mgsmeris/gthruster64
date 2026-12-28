@@ -46,6 +46,8 @@
 #include "material_dict.h"
 #include "shader_system.h"
 #include "shader_util.h"
+#include "synchronised_runtime.h"
+#include "var_block.h"
 #include "texture_stack.h"
 #include "vpk.h"
 #include "../core/g64core.h"
@@ -157,7 +159,6 @@ public:
         inner_.initialiseMaterial(material);
     }
     void recomputeState(Material& material) override { inner_.recomputeState(material); }
-    void releaseMaterial(Material& material) override { inner_.releaseMaterial(material); }
     void drawMesh(Material& material, int vertexCompression) override { inner_.drawMesh(material, vertexCompression); }
     bool initialisedOn(std::thread::id thread) {
         std::lock_guard lock(mutex_);
@@ -691,6 +692,138 @@ int main(int argc, char** argv) {
         for (std::thread& thread : threads) thread.join();
         check(readyCount == names.size() * kThreads, "every thread found every material ready after waiting for it", std::to_string(readyCount.load()));
         check(tracer.initialised() <= names.size() + 8, "each material was initialised once however many threads asked", std::to_string(tracer.initialised()));
+        const int errors = Sa12DebugErrors(first, sizeof first);
+        check(errors == 0, "D3D12 validation layer: no errors", errors ? first : "");
+    }
+
+    // A material is refreshed while the render thread stands still: nothing waits for it, and what the recorded draws use lives as long
+    // as they need it and no longer.
+    std::printf("refreshes between draws\n");
+    {
+        MaterialDict dict(files, shaders.catalog());
+        dict.setShaderRuntime(&shaders);
+        OcclusionQueries queries(*api);
+        ToneMapping toneMapping(*hardware, nullptr);
+        RenderContext executor({*api, *device, context, lightmaps, util, stack->services(), queries, &dict.hiddenMaterial()});
+        int backWidth = 0, backHeight = 0;
+        device->GetBackBufferDimensions(backWidth, backHeight);
+        context.setViewport({0, 0, kSize, kSize});
+        context.setPixelSpaceMatrices(kSize, kSize);
+        g64ms::RenderQueue queue({&executor, 2, true});
+        g64ms::SynchronisedRuntime runtime(shaders, queue);
+        dict.setShaderRuntime(&runtime);
+        {
+            g64ms::QueuedRenderContext queued({queue, executor, stack->services(), queries, toneMapping, backWidth, backHeight});
+            runtime.onMaterialGone([](void* self, const Material& gone) { static_cast<g64ms::QueuedRenderContext*>(self)->forgetMaterial(gone); }, &queued);
+            const auto draw = [&](Material& material) {
+                queued.Bind(static_cast<g64ms::IMaterial*>(&material), nullptr);
+                drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, 1, 1, 8, 8);
+            };
+            const auto sa12Draws = [] {
+                uint64_t draws = 0, psos = 0, skipped = 0;
+                const char* lastError = "";
+                Sa12DrawStats(&draws, &psos, &skipped, &lastError);
+                return draws;
+            };
+            std::vector<Material*> usable;
+            for (size_t i = 0; i < names.size() && usable.size() < 3; ++i) {
+                Material* material = dict.find(names[i], "Other textures", false);
+                if (!material) continue;
+                material->Precache();
+                const ShaderRenderState* state = material->renderState();
+                if (state && state->groups[0].passCount > 0 && state->vertexFormat != 0 && !material->HasProxy() && material->GetReferenceCount() == 0 && !material->subRectPage()) usable.push_back(material);
+            }
+            check(usable.size() == 3, "three plain materials of the scene to refresh");
+            if (usable.size() == 3) {
+                Material& material = *usable[0];
+                draw(material);     // its textures are there for the draws that are counted
+                queued.finish();
+                uint64_t before = sa12Draws();
+                draw(material);
+                queued.finish();
+                const uint64_t drawsOfOne = sa12Draws() - before;
+
+                // Stands still until told, or for as long as a wait that should not be there takes to show.
+                std::atomic<bool> go{false};
+                const auto stop = [&] {
+                    go = false;
+                    queue.post([](void*, void* flag) {
+                        const auto end = Clock::now() + std::chrono::seconds(5);
+                        while (!*static_cast<std::atomic<bool>*>(flag) && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }, &go);
+                };
+                before = sa12Draws();
+                stop();
+                const uint64_t waitsBefore = queue.stats().gameWaits;
+                std::vector<std::weak_ptr<ShaderRenderState>> states;
+                for (int i = 0; i < 6; ++i) {
+                    draw(material);
+                    states.push_back(material.sharedRenderState());
+                    if (i % 3 == 0) material.Refresh();
+                    else if (i % 3 == 1) material.RefreshPreservingMaterialVars();
+                    else material.RecomputeStateSnapshots();
+                }
+                const auto alive = [&] { return std::count_if(states.begin(), states.end(), [](const auto& state) { return !state.expired(); }); };
+                check(queue.stats().gameWaits == waitsBefore, "refreshes between draws do not wait for the render thread",
+                      std::to_string(queue.stats().gameWaits - waitsBefore) + " waits");
+                check(alive() == 6, "each recorded draw keeps the state it was recorded with", std::to_string(alive()));
+                check(material.GetReferenceCount() == 1, "the frame holds the material once", std::to_string(material.GetReferenceCount()));
+                draw(material);
+                go = true;
+                queued.endFrame();
+                queued.finish();
+                check(sa12Draws() - before == 7 * drawsOfOne && drawsOfOne > 0, "and draws with it", std::to_string(sa12Draws() - before) + " draws, " + std::to_string(drawsOfOne) + " each");
+                check(alive() == 0 && material.GetReferenceCount() == 0, "the states go with the frame", std::to_string(alive()) + " left");
+
+                // A script that refreshes without end within a frame.
+                constexpr int kMost = g64ms::SynchronisedRuntime::kMaxReplacedPerFrame;
+                states.clear();
+                std::ptrdiff_t most = 0;
+                for (int i = 0; i < 2 * kMost + 100; ++i) {
+                    draw(material);
+                    states.push_back(material.sharedRenderState());
+                    material.RefreshPreservingMaterialVars();
+                    if (i % 64 == 63) most = (std::max)(most, alive());
+                }
+                check(most > 0 && most <= kMost + 1, "a frame holds a bounded number of replaced states", std::to_string(most) + " at most");
+                draw(material);
+                queued.endFrame();
+                queued.finish();
+                check(alive() == 0, "which all go with it", std::to_string(alive()) + " left");
+
+                // The frame's reference is none of the game's: it keeps neither the variables of a refreshed material nor a deleted one.
+                Material& kept = *usable[1];
+                bool found = false;
+                kept.KeepVarsWhileReferenced();
+                g64ms::IMaterialVar* own = kept.FindVar("$alpha", &found, false);
+                kept.IncrementReferenceCount();
+                draw(kept);
+                kept.Refresh();
+                check(kept.FindVar("$alpha", &found, false) == own, "a material that keeps its variables has the same ones after a refresh while it is held");
+                kept.DecrementReferenceCount();
+                own->SetFloatValue(0.25f);
+                draw(kept);
+                kept.Refresh();
+                check(kept.FindVar("$alpha", &found, false)->GetFloatValueInternal() != 0.25f, "and new ones once only a frame holds it");
+
+                Material* gone = usable[2];
+                draw(*gone);
+                size_t count = dict.count();
+                gone->DeleteIfUnreferenced();
+                check(dict.count() == count, "a material that is still drawn is not deleted");
+                gone->Uncache(false);
+                gone->DeleteIfUnreferenced();
+                check(dict.count() == count - 1, "an uncached one is, after its draws");
+                check(queued.GetCurrentMaterial() == static_cast<g64ms::IMaterial*>(&dict.hiddenMaterial()), "and is not the bound one any more");
+                before = sa12Draws();
+                drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), material.GetVertexFormat() & ~VERTEX_FORMAT_COMPRESSED, 1, 1, 8, 8);
+                queued.finish();
+                check(sa12Draws() == before, "so a draw without a bind of its own draws nothing");
+                draw(material);
+                queued.finish();
+            }
+        }
+        dict.setShaderRuntime(&shaders);
         const int errors = Sa12DebugErrors(first, sizeof first);
         check(errors == 0, "D3D12 validation layer: no errors", errors ? first : "");
     }

@@ -51,6 +51,7 @@ bool FileSystem::removeFile(std::string_view name, const char* pathId) const {
     const std::string target = writeTargetFor(choice.name, choice.pathId());
     DWORD attributes;
     if (target.empty() || !attributesOf(target, attributes)) return false;
+    const HeldFiles::Change change(target);
     return ((attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(target.c_str()) : DeleteFileA(target.c_str())) != FALSE;
 }
 
@@ -65,7 +66,9 @@ bool FileSystem::renameFile(std::string_view from, std::string_view to, const ch
     if (target.empty()) return false;
     const size_t lastSeparator = target.find_last_of('\\');
     if (lastSeparator != std::string::npos) makeDirectories(target.substr(0, lastSeparator));
-    return MoveFileA(sourcePath.c_str(), target.c_str()) != FALSE;
+    const bool moved = MoveFileA(sourcePath.c_str(), target.c_str()) != FALSE;
+    HeldFiles::instance().dropAll();   // a folder may have moved, with all that is in it
+    return moved;
 }
 
 void FileSystem::createDirHierarchy(std::string_view path, const char* pathId) const {

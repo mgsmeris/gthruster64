@@ -1,5 +1,7 @@
 #include "stdio_layer.h"
 
+#include "held_files.h"
+
 #include <io.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -18,6 +20,7 @@ FILE* asFile(void* handle) { return static_cast<FILE*>(handle); }
 
 void* open(const char* path, const char* mode, unsigned /*flags*/, int64_t* size) {
     if (!path || !mode) return nullptr;
+    if (std::strpbrk(mode, "wa+")) HeldFiles::instance().dropAll();
     FILE* const file = std::fopen(path, mode);
     if (file && size) {
         const int64_t start = _ftelli64(file);

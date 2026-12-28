@@ -208,11 +208,12 @@ int main()
     // ---- an update adds its new options with their values and leaves the user's own alone
     {
         const std::wstring package = Join(tmp, L"package-options.txt"), user = Join(tmp, L"user-options.txt");
-        WriteAll(package, "lua_vm=0\ngfx_view_distance=0\ngfx_render_scale=100\nshaderapi_d3d12=1\n");
-        WriteAll(user, "lua_vm=1\ngfx_view_distance=6\ngfx_aa_method=taa\n");
+        WriteAll(package, "lua_vm=0\ngfx_view_distance=0\ngfx_render_scale=100\nshaderapi_d3d12=1\nshaderapi_software_occlusion=1\n");
+        WriteAll(user, "lua_vm=1\ngfx_view_distance=6\ngfx_aa_method=taa\nshaderapi_software_occlusion=0\n");
         MergeOptions(package, user);
         Check(ReadOptionValue(user, "gfx_view_distance") == "6" && ReadOptionValue(user, "gfx_aa_method") == "taa" && ReadOptionValue(user, "lua_vm") == "1",
               "update: the user's values stay", ReadOptionValue(user, "gfx_view_distance"));
+        Check(ReadOptionValue(user, "shaderapi_software_occlusion") == "0", "update: a switch that is off stays off when the release turns it on");
         Check(ReadOptionValue(user, "gfx_render_scale") == "100" && ReadOptionValue(user, "shaderapi_d3d12") == "1",
               "update: a new option keeps the shipped value", ReadOptionValue(user, "gfx_render_scale"));
         // the file of an older release still names a switch that was removed since

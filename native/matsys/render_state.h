@@ -15,6 +15,8 @@ class CBasePerMaterialContextData;
 
 namespace g64ms {
 
+class IShader;
+
 constexpr int kMaxPassesPerGroup = 4;
 constexpr int kModulationGroupCount = 32;
 using SnapshotId = int16_t;
@@ -36,6 +38,7 @@ struct SnapshotGroup {
 };
 
 struct ShaderRenderState {
+    IShader* shader = nullptr;   // the one that took the snapshots and draws with them: the material may have another by then
     uint32_t flags = 0;
     VertexFormat_t vertexFormat = 0;
     bool skins = false;   // the shader skins although the material does not say so (kSkinsWhenFlexed)

@@ -21,14 +21,14 @@ public:
     void detach(QueuedRenderContext& context);
     // Where the world of the scene view being recorded ends (the first brush entity, else the first model): the first such call
     // after its first world surface marks the capture of the depth drawn so far into `buffer`. Not where a capture cannot help: the eye is
-    // not where the view had it in the last frame, or that frame asked about hardly any prop.
+    // not where the view had it in the last frame, that frame asked about hardly any prop, or the grids of software() hide enough.
     void markCapture(FrameBuffer& buffer, const QueuedRenderContext& context, uint64_t frame);
     // The capture the answers of the current frame come from (the tests' view).
     const occlusion::Pyramid& pyramid() const { return pyramid_; }
     // The grid of the frame's own world (shaderapi_software_occlusion), asked before the captures (the tests' view).
     SoftwareOcclusion& software() { return software_; }
-    // Whether an occlusion option is on: hidden() answers false without one.
-    static bool enabled();
+    // Whether hidden() can answer true now.
+    bool culls() const;
     // Whether the static prop is hidden in the view `context` records now; `modelPass` counts it.
     bool hidden(const QueuedRenderContext& context, uint64_t frame, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass);
 

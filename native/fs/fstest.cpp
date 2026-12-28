@@ -12,6 +12,7 @@
 //
 // Exit code 0: everything passed.
 #include "abi.h"
+#include "files_ahead.h"
 #include "fixtures.h"
 #include "../gamesdk/game_memory.h"
 #include "fsreplay.h"
@@ -2460,6 +2461,8 @@ void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree)
     });
 }
 
+#include "fstest_files_ahead.inc"
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -2504,6 +2507,7 @@ int main(int argc, char** argv) {
         testFileManagement(api, tree);
         testMemoryFiles(api, tree);
         testAsyncWrites(api, tree);
+        testFilesAhead(api, tree);
         testAddonMountAndStdio(api, tree);
         testPriorityAndKeyValues(api, tree);
         testSubsystemObjects(api);

@@ -652,7 +652,8 @@ inline const std::vector<Feature>& Features()
         { "prop_lighting_threads", {}, L"Faster prop lighting on load", L"static prop lighting on all cores; untested", Group::Engine, false },
         { "prop_lighting_once", {}, L"Shorter freeze after loading", L"static props are not lit a second time; untested", Group::Engine, true },
 
-        { "lookup_cache", { "loading_readahead", "pack_cache" }, L"File caching", L"maps you played load from memory", Group::Files, true },
+        { "lookup_cache", { "loading_readahead", "pack_cache", "lua_files_ahead" }, L"File caching", L"maps you played load from memory", Group::Files, true },
+        { "workshop_progress", {}, L"Smoother addon downloads", L"no waiting for Steam during a download; untested", Group::Files, true },
         { "mod_filesystem", {}, L"Use our filesystem_stdio.dll", L"our file system with background reads; untested", Group::Files, false },
         { "mod_datacache", {}, L"Use our datacache.dll", L"needs the file system above; untested", Group::Files, false },
 

@@ -6,9 +6,10 @@
 //    sa12's BeginPass / RenderPass.
 //
 // Every call into an IShader virtual is made with the entry lock held (the shaders keep their working state in
-// statics). The lock is not recursive: the entry points are initialiseMaterial, releaseMaterial and drawMesh, and
-// nothing below them takes it again. initialiseMaterial runs on any thread (the material load jobs) while the render
-// thread draws: it holds the lock for one step at a time and reads the material's texture headers without it.
+// statics). The lock is not recursive: the entry points are initialiseMaterial, recomputeState, drawMesh and the end of
+// a render state (releaseContexts), and nothing below them takes it again. initialiseMaterial runs on any thread (the
+// material load jobs) while the render thread draws: it holds the lock for one step at a time and reads the material's
+// texture headers without it.
 #pragma once
 #include <windows.h>
 
@@ -72,7 +73,6 @@ public:
     // MaterialShaderRuntime
     void initialiseMaterial(Material& material) override;
     void recomputeState(Material& material) override;
-    void releaseMaterial(Material& material) override;
     void drawMesh(Material& material, int vertexCompression) override;
 
     uint64_t snapshotsTaken() const { return snapshotsTaken_; }

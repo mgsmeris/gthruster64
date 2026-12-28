@@ -25,6 +25,7 @@
 #include "render_queue.h"
 #include "shader_system.h"
 #include "shader_util.h"
+#include "synchronised_runtime.h"
 #include "texture_stack.h"
 #include "tone_mapping.h"
 
@@ -48,20 +49,6 @@ struct RenderBackendParts {
     RenderMode mode;
     std::vector<std::wstring> shaderDlls;   // loaded before the first material is made: the error material needs its shader
     const ToneMapSettingsSource* toneMapSettings = nullptr;   // null: the console variables' defaults
-};
-
-// Drops the shader caches of a material only when no queued frame can still draw with them.
-class SynchronisedRuntime final : public MaterialShaderRuntime {
-public:
-    SynchronisedRuntime(MaterialShaderRuntime& inner, RenderQueue& queue) : inner_(inner), queue_(queue) {}
-    void initialiseMaterial(Material& material) override { inner_.initialiseMaterial(material); }
-    void recomputeState(Material& material) override { inner_.recomputeState(material); }
-    void releaseMaterial(Material& material) override;
-    void drawMesh(Material& material, int vertexCompression) override { inner_.drawMesh(material, vertexCompression); }
-
-private:
-    MaterialShaderRuntime& inner_;
-    RenderQueue& queue_;
 };
 
 class RenderBackend {

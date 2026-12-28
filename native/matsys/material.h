@@ -151,10 +151,10 @@ public:
         IMaterialVar** params = drawValues_[drawSlot()].params;
         return params ? params : paramPointers_.data();
     }
-    // The shader state those vars were copied with. The game thread may have made the material another one since.
+    // The shader state those vars were copied with. The game thread may have made the material another one since, or uncached it.
     ShaderRenderState* drawState() const {
         const DrawValues& values = drawValues_[drawSlot()];
-        return values.params && values.state ? values.state : renderState_.get();
+        return values.params ? values.state : renderState_.get();
     }
     // The change id those vars had. The live one may be ahead: the game thread changes the material again while its draws are recorded.
     uint32_t drawChangeId() const { return drawValues_[drawSlot()].params ? drawValues_[drawSlot()].changeId : GetChangeID(); }
@@ -166,6 +166,15 @@ public:
     // Precache would do nothing: the material is loaded and its shader state made (or it has none to make).
     bool drawReady() const {
         return !loadPending() && !unread_ && !(source_ && !precachedVars_) && (renderState_ || page_ || !precachedVars_);
+    }
+    // The reference a recorded draw holds until its buffer has been executed. Game thread.
+    void keepForFrame() {
+        IncrementReferenceCount();
+        ++frameReferences_;
+    }
+    void dropFromFrame() {
+        --frameReferences_;
+        DecrementReferenceCount();
     }
     // Game thread only: the frame this material was last kept alive for, and the vars snapshot made for its last bind.
     uint64_t lastQueuedFrame() const { return lastQueuedFrame_; }
@@ -393,6 +402,16 @@ private:
     MaterialVar* commonVar(size_t index) const;
     void rebuildParamPointers();
     void closeBlockPool();
+    // What the recorded draw this thread is executing reads instead of the material's own; null outside one. The game thread may be
+    // changing, uncaching or loading the material meanwhile, so nothing else of it is read then.
+    const DrawValues* recordedValues() const {
+        const DrawValues& values = drawValues();
+        return (t_executesBuffer || inDrawRun()) && values.params ? &values : nullptr;
+    }
+    // Before the shader state is replaced or dropped, and the variables with it: the recorded draws keep the ones they have.
+    void leaveStateToFrames();
+    // Whether anything but recorded draws holds a reference.
+    bool heldByGame() const { return GetReferenceCount() > frameReferences_; }
 
     // What every mesh of a model draw asks (holdsDraw), on one cache line.
     alignas(64) std::atomic<uint32_t> changeId_{0};
@@ -436,6 +455,7 @@ private:
     RenderStateHolder renderState_;
     DrawValues drawValues_[kDrawSlots];   // by draw slot (draw_run.h)
     uint64_t lastQueuedFrame_ = ~0ull;
+    int frameReferences_ = 0;     // keepForFrame's, of the reference count
     Material* varOwner_ = this;   // the owner the vars report to: a replacement's vars belong to the material they are built for
     std::unique_ptr<Material> replacement_;
     uint32_t replacementGeneration_ = 0;   // the change replacement_ was built for; 0 for none

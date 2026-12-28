@@ -3,6 +3,7 @@
 // stream, one file object belongs to one thread at a time.
 #pragma once
 #include "abi.h"
+#include "held_files.h"
 #include "io.h"
 #include "pack.h"
 
@@ -39,6 +40,8 @@ private:
 class FileReader final : public FileObject {
 public:
     static std::unique_ptr<FileReader> openLoose(const std::string& osPath, std::string name, bool text);
+    // A loose file whose content was read ahead.
+    static std::unique_ptr<FileReader> openHeld(std::shared_ptr<const FileContent> content, std::string name, bool text);
     static std::unique_ptr<FileReader> openPackEntry(std::shared_ptr<const Pack> pack, PackEntryId entry, std::string name, bool text);
 
     int read(void* destination, int size) override;
@@ -66,7 +69,7 @@ private:
     bool dropCarriageReturns_ = false;       // ReadLine in text mode skips every CR of a map pack file, though Read keeps them
     IoFile ownedFile_;                       // loose files
     std::shared_ptr<const Pack> pack_;   // keeps the pack alive for pack entries
-    std::shared_ptr<const void> entryMemory_;   // owns the preload bytes of an entry that is not in the pack itself
+    std::shared_ptr<const void> entryMemory_;   // owns the preload bytes when they are not in the pack itself
     const IoFile* file_ = nullptr;           // where the bytes after the preload come from
     uint64_t fileBase_ = 0;                  // position of the first of those bytes in file_
     const uint8_t* preload_ = nullptr;
@@ -98,8 +101,10 @@ public:
     void flush() override {}
 
 private:
-    FileWriter(std::string name, HANDLE handle, bool text) : FileObject(std::move(name)), handle_(handle), text_(text) {}
+    FileWriter(std::string name, std::unique_ptr<HeldFiles::Change> change, HANDLE handle, bool text)
+        : FileObject(std::move(name)), change_(std::move(change)), handle_(handle), text_(text) {}
 
+    std::unique_ptr<HeldFiles::Change> change_;   // ends after the file was closed
     HANDLE handle_;
     bool text_;
 };
