@@ -268,11 +268,19 @@ typedef struct GCtrace {
 #if LJ_ABI_PAUTH
   ASMFunction mcauth;	/* Start of machine code, with ptr auth applied. */
 #endif
+#if LJ_GC64
+  /* gthruster64: what cont_stitch (vm_x64.dasc) needs to go on, side by side:
+  ** it does not touch the linked trace, which is rarely in the cache. */
+  MCode *gmod_next;	/* mcode of the stitched trace, NULL: look at link. */
+#endif
+  TraceNo1 traceno;	/* Trace number. */
+  TraceNo1 link;	/* Linked trace (or self for loops). */
+#if LJ_GC64
+  uint32_t gmod_nextmres;	/* gmod_mres of the stitched trace. */
+#endif
   MSize mcloop;		/* Offset of loop start in machine code. */
   uint16_t nchild;	/* Number of child traces (root trace only). */
   uint16_t spadjust;	/* Stack pointer adjustment (offset in bytes). */
-  TraceNo1 traceno;	/* Trace number. */
-  TraceNo1 link;	/* Linked trace (or self for loops). */
   TraceNo1 root;	/* Root trace of side trace (or 0 for root traces). */
   TraceNo1 nextroot;	/* Next root trace for same prototype. */
   TraceNo1 nextside;	/* Next side trace of same root trace. */

@@ -3,6 +3,7 @@
 // section 3.5). The inline fields of IMaterialVar are kept in step with every setter because the stock
 // shaders read them without a call.
 #pragma once
+#include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -61,6 +62,14 @@ public:
     // The name and symbol of `source`; the text is shared with it.
     void takeName(const MaterialVar& source);
     void setOwner(IMaterialInternal* owner) { owner_ = owner; }
+    // The var's place in its owner's list, by which the owner knows what changed (Material::ReportVarChanged).
+    void setIndex(size_t index) { index_ = static_cast<uint16_t>(index); }
+    size_t index() const { return index_; }
+    // For a copy without an owner: every change by a setter sets `written`, which outlives the copy.
+    void reportWritesTo(std::atomic<bool>& written) {
+        written_ = &written;
+        isCopy_ = true;
+    }
     // Takes the whole value of `source` (type, numbers, string, texture, material, matrix, FourCC) and reports no change: for a
     // copy without an owner. The string and matrix storage this var already has is reused.
     void assignValue(const MaterialVar& source);
@@ -109,7 +118,7 @@ public:
     bool MatrixIsIdentity() const override;
     void CopyFrom(IMaterialVar* source) override;
     void SetValueAutodetectType(const char* value) override;
-    IMaterial* GetOwningMaterial() override { return owner_; }
+    IMaterial* GetOwningMaterial() override { return owner(); }
     void SetVecComponentValue(float value, int component) override;
     int GetIntValueInternal() const override { return m_intVal; }
     float GetFloatValueInternal() const override { return m_VecVal[0]; }
@@ -125,15 +134,22 @@ private:
     void storeString(const char* text);
     void changed();
     void dropKept();
+    IMaterialInternal* owner() const { return isCopy_ ? nullptr : owner_; }
 
     std::shared_ptr<const std::string> name_;   // never changes: copies of the var on other threads read it too
-    IMaterialInternal* owner_ = nullptr;
+    union {
+        IMaterialInternal* owner_ = nullptr;
+        std::atomic<bool>* written_;   // of a copy (isCopy_)
+    };
     ITexture* texture_ = nullptr;
     IMaterial* material_ = nullptr;
     std::unique_ptr<VMatrix> matrix_;
     uint32_t fourccType_ = 0;
     // Whether the var holds a reference on texture_ or material_ (stock 0x25BF0 gives it back). A copy made by assignValue holds none.
-    bool keepsTexture_ = false, keepsMaterial_ = false;
+    bool keepsTexture_ : 1 = false;
+    bool keepsMaterial_ : 1 = false;
+    bool isCopy_ : 1 = false;
+    uint16_t index_ = 0;
     void* fourccData_ = nullptr;
 };
 static_assert(sizeof(MaterialVar) <= 104, "a draw reads a hundred of them, each from memory of its own");

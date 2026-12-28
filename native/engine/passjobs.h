@@ -31,15 +31,22 @@ struct Processor
     void (*end)();              // may be null
 };
 
+// The threads of a pass, the calling one among them: as many as the game's datacache.dll has frame locks (passjobs.cpp), or, for the
+// bone passes alone, more with our datacache.dll and with box corners that no longer come from a shared ring (boxcorners.h).
+constexpr int FrameLockThreads = 4, BonePassThreads = 8;
+
 // The replacement's contract, for any thread count: runs every item once and returns how many helper jobs it submitted.
-// workers: threads the scheduler has besides the caller. stride: bytes from one item to the next.
-int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads);
+// workers: threads the scheduler has besides the caller. stride: bytes from one item to the next. maxThreads: the caller's limit for
+// the helpers.
+int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads,
+            int threads = FrameLockThreads);
 
 enum PassKind { Bones, Particles, Queries, PassKinds };
 
 struct Stats
 {
     uint64_t passes, items, jobs;
+    uint64_t ticks;             // of QueryPerformanceCounter, from the call to the return
 };
 
 // nullptr when the function is the known build, else why not.
@@ -48,7 +55,7 @@ const char* CheckParticleSites(const unsigned char* client);
 const char* CheckQuerySites(const unsigned char* server);
 
 // Game thread, between frames. core must outlive the hook.
-const char* Install(unsigned char* client, const G64Core* core);
+const char* Install(unsigned char* client, const G64Core* core, int threads = FrameLockThreads);
 const char* InstallParticles(unsigned char* client, const G64Core* core);
 const char* InstallQueries(unsigned char* server, const G64Core* core);
 

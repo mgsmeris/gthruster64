@@ -14,7 +14,6 @@
 namespace luac::push
 {
 constexpr size_t RvaEntity = 0x129DD0, RvaEntityLen = 0xA7;
-constexpr int FreeList = 0;   // luaL_ref's free list head in the registry
 
 using EntityFn = void (*)(void* entity);
 inline EntityFn g_origEntity;
@@ -25,10 +24,7 @@ inline bool Null(char* g)
     const void* globals = At<void*>(g, IfaceGlobals);
     if (!ReferencedTable(globals)) return false;
     lua_State* L = State(g);
-    api.rawgeti(L, RegistryIndex, FreeList);
-    const bool freeEntry = api.type(L, -1) == LuaNumber && api.tonumber(L, -1) > 0;
-    api.settop(L, -2);
-    if (!freeEntry) return false;
+    if (!HasFreeReferences(L, 1)) return false;
     api.rawgeti(L, RegistryIndex, At<int>(globals, ObjRef));
     api.pushstring(L, "NULL");
     api.rawget(L, -2);

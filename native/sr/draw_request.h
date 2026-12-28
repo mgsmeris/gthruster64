@@ -2,8 +2,9 @@
 //
 // StudioDrawer::drawModel() runs on the game thread: it picks the LOD, selects the models of the body and the material
 // of every mesh, runs the bind preparation (proxies), copies what the draw reads into the frame arena, reserves the
-// draw's slot and queues the request into a batch. A batch job (or, in inline mode, the same call) records the draw into
-// its sub-stream with recordDraw(), which reads only the request: no argument of the caller, no front object.
+// draw's slot and queues the request into a batch. A batch job (or, in inline mode, the same call) makes the matrices and
+// the eyelids of the draw and records it into its sub-stream with recordDraw(), which reads only the request: no argument
+// of the caller but blocks lent to the draw (DrawArgs::bonesLentAt), no front object.
 #pragma once
 #include "context_block.h"
 #include "decals.h"
@@ -41,6 +42,9 @@ struct DrawArgs {
     const float* flexWeights = nullptr;
     const float* flexDelayedWeights = nullptr;
     int numFlexWeights = 0;
+    // For a block of frame data nobody writes after the call: RenderFront::frameDataSerial() when it was allocated. While that is still
+    // the number, the recording reads the block itself. 0: the block is the caller's, and is copied.
+    uint64_t bonesLentAt = 0, flexesLentAt = 0;
     void* proxyData = nullptr;        // the client entity; only the game thread uses it
     int flags = 0;                    // DrawFlag bits: the opaque-only and translucent-only filters
     uint32_t passes = kPassModel;
@@ -67,12 +71,15 @@ struct DrawRequest {
     HardwareModel* model = nullptr;
     const ContextBlock* context = nullptr;
     OrderedSlot slot = 0;
-    int lod = 0;
+    int lod = 0, body = 0;
     int numBones = 0, numBinds = 0, numFlexWeights = 0;
-    const BoneMatrix* bones = nullptr;          // bone to world; copies in the frame arena
-    const BoneMatrix* poseToWorld = nullptr;    // what moves the vertices (bone_pose.h); `bones` itself for a static prop
-    float* flexWeights = nullptr;               // copy in the frame arena; prepared by drawModel, eyelids included
-    const float* flexDelayedWeights = nullptr;  // `flexWeights` itself when the caller has no delayed ones, as in stock
+    const BoneMatrix* bones = nullptr;          // bone to world, in the frame arena
+    BoneMatrix* poseRoom = nullptr;             // for `poseToWorld`; null when the bones themselves move the vertices, as a static prop's
+    const BoneMatrix* poseToWorld = nullptr;    // what moves the vertices (bone_pose.h): made by recordDraw
+    const float* flexWeights = nullptr;         // in the frame arena; from recordDraw on with the eyelids, which it puts into eyelidRoom
+    float* eyelidRoom = nullptr;                // as many weights as there are; null when no eye drawn sets any
+    const float* flexDelayedWeights = nullptr;  // null when the caller has no delayed ones: `flexWeights` stand for them, as in stock
+    uint32_t floatState = 0;                    // the game thread's MXCSR, for what recordDraw makes in its stead
     const BindToken* binds = nullptr;           // of the model's own pass, one per mesh drawn, in draw order: the opaque ones first
     const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
     uint32_t passes = kPassModel;
@@ -87,10 +94,11 @@ struct DrawRequest {
     int numFlashlights = 0;
     const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
     const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye drawn takes one
+    DrawRequest* next = nullptr;                // of the batch
 };
 
-// Records one draw. Reads only `request`; safe on any thread.
-void recordDraw(const DrawRequest& request, SubStream& stream);
+// Finishes `request` (matrices, eyelids) and records the draw. Reads only `request`; safe on any thread.
+void recordDraw(DrawRequest& request, SubStream& stream);
 
 // Models that were unloaded while frames that draw them may still be recording or executing.
 class RetireList {
@@ -147,14 +155,13 @@ private:
     // Returns the material stock leaves bound after it, null when it binds none.
     void* prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);
     void makeRoomForPlacedDecals(DrawRequest* request);
-    void applyEyelids(const DrawArgs& args, DrawRequest* request);
-    void submit(std::vector<DrawRequest*> batch);
 
     RenderFront& front_;
     JobSystem& jobs_;
     Mode mode_;
     const size_t batchSize_;
-    std::vector<DrawRequest*> open_;
+    DrawRequest *openFirst_ = nullptr, *openLast_ = nullptr;   // the batch being filled, a list through DrawRequest::next
+    size_t openCount_ = 0;
     struct Pinned {
         HardwareModel* model;
         uint64_t frame;

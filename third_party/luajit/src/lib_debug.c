@@ -178,6 +178,13 @@ LJLIB_CF(debug_getlocal)
   if (!lua_getstack(L1, lj_lib_checkint(L, arg+1), &ar))
     lj_err_arg(L, arg+1, LJ_ERR_LVLRNG);
   name = lua_getlocal(L1, &ar, slot);
+#if LUAJIT_GMOD
+  /* GMod's library has no name for the slots the VM uses itself: "(for index)", "(*temporary)" and the like. */
+  if (name && name[0] == '(') {
+    L1->top--;
+    name = NULL;
+  }
+#endif
   if (name) {
     lua_xmove(L1, L, 1);
     lua_pushstring(L, name);

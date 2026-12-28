@@ -640,7 +640,7 @@ inline const std::vector<Feature>& Features()
     static const std::vector<Feature> list = {
         { "lua_vm", {}, L"LuaJIT 2.1", L"runs Lua scripts on a newer LuaJIT", Group::Lua, true },
         { "ents_getall", { "trace_results" }, L"Faster ents.GetAll and traces", L"builds their result tables directly", Group::Lua, true },
-        { "lua_c_calls", {}, L"Lighter script calls", L"same results in fewer steps; untested", Group::Lua, false },
+        { "lua_c_calls", {}, L"Lighter script calls", L"polygons, traces and entity fields read in fewer steps", Group::Lua, true },
         { "gc_worker", {}, L"Lua garbage collection thread", L"second thread, needs LuaJIT 2.1; untested", Group::Lua, false },
 
         { "worker_pool", {}, L"More worker threads", L"engine jobs use all CPU cores", Group::Engine, true },
@@ -661,6 +661,7 @@ inline const std::vector<Feature>& Features()
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
         { "vgui_glyph_lookup", {}, L"Faster text drawing", L"font cache searches inline; untested", Group::Materials, false },
+        { "vgui_font_cache", {}, L"Shorter freezes on new fonts", L"drawn text is kept when an addon makes a font; untested", Group::Materials, true },
         { "spawn_menu", {}, L"Smoother spawn menu", L"model icons load over several frames; untested", Group::Materials, true },
 
         { "shaderapi_d3d12", { "mod_shaderapi" }, L"DirectX 12", L"instead of DirectX 9; unfinished, may not start", Group::Renderer, false },
@@ -678,14 +679,17 @@ inline const std::vector<Feature>& Features()
         { "gfx_gpu_flex", {}, L"Face animation on the GPU", L"flex on the graphics card; needs DirectX 12", Group::Models, false },
         { "mod_studiorender", {}, L"Use our studiorender.dll", L"needs our materialsystem.dll; untested", Group::Models, false },
 
-        { "threaded_bones", {}, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
+        { "threaded_bones", { "pose_buffers" }, L"Threaded animation", L"bone setup on worker threads", Group::Game, true },
         { "particle_jobs", {}, L"Lighter particle threading", L"less waiting around the particle simulation", Group::Game, true },
         { "translucency_proxies", {}, L"Faster animated materials", L"no draw state changes to see if a model is see-through", Group::Game, true },
         { "voxel_bitmap", {}, L"Faster traces and triggers", L"searches for nearby entities skip empty space", Group::Game, true },
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
+        { "light_marks", {}, L"Faster dynamic lights", L"their reach is searched in a compact copy of the map; untested", Group::Game, true },
         { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
         { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
-        { "packet_baseline_blocks", { "packet_ammo_limits" }, L"Lighter server updates", L"less repeated work per packet; untested", Group::Game, false },
+        { "packet_delta_merge", { "packet_weapon_fields", "packet_interp_time", "packet_ammo_limits" }, L"Lighter server updates", L"less work when many entities come into view", Group::Game, true },
+        { "packet_baseline_blocks", {}, L"Reuse entity baselines", L"fewer allocations per server update; untested", Group::Game, false },
+        { "client_value_history", { "client_nearest_player" }, L"Faster entity updates", L"less waiting for memory with many players and props; untested", Group::Game, true },
         { "full_batches", {}, L"Complete world and decals", L"nothing left out in views with many surfaces", Group::Game, true },
         { "prop_pass", {}, L"Faster static props", L"no work for props hidden behind buildings", Group::Game, true },
         { "model_refresh", {}, L"Lighter addon mounts", L"only models that changed are reloaded; untested", Group::Game, false },
@@ -719,6 +723,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "gfx_render_scale", "shaderapi_d3d12" },   // a percentage, set there too
         { "gfx_view_distance", "shaderapi_d3d12" },   // a step of the render distance, set there too
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },
+        { "bone_pass_threads", "pass_jobs" },
     };
     return list;
 }

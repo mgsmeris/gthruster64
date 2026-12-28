@@ -27,7 +27,10 @@ public:
 
     static bool enabled();
     // Whether what the material draws covers what is behind it: a plain world shader with nothing seen through it.
+    // Asked for every draw of the world, so the material keeps the answer. Game thread.
     static bool solid(Material& material);
+    // The same, found out anew.
+    static bool findSolid(Material& material);
 
     void attach(QueuedRenderContext& context);
     void detach(QueuedRenderContext& context);
@@ -38,7 +41,7 @@ public:
     // The world of the view `context` records is drawn: the workers start on its grid. Later calls for the view do nothing.
     void worldEnds(const QueuedRenderContext& context);
     // Whether the box is hidden in the view `context` records now, which is a scene view. The first question of a view waits for its
-    // grid, at most kLongestWait, unless the last waits were in vain. NotReady: no grid (yet), or the view is not the one the grid was made for.
+    // grid, at most kLongestWait, unless the last waits were in vain (GridSchedule::mayWait). NotReady: no grid (yet), or the view is not the one the grid was made for.
     Answer test(const QueuedRenderContext& context, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool counted);
     // The tests' view: waits until the grid of the view in progress is finished and its new triangles are known.
     void finishGrid();
@@ -85,6 +88,8 @@ private:
     // of the current view
     bool scheduled_ = false;            // it was to get a grid
     bool waited_ = false;
+    bool asked_ = false;                // for its grid, which was not there: at askedAt_
+    std::chrono::steady_clock::time_point askedAt_{};
     bool meshesLeftOut_ = false;        // their positions are not copied yet
     size_t verticesCopied_ = 0;
     uint32_t hidden_ = 0;
@@ -99,6 +104,7 @@ private:
     occlusion::software::OccluderGrid grid_;
     CoreRunner runner_;
     std::atomic<bool> ready_{false}, idle_{true};
+    std::chrono::steady_clock::time_point readyAt_{};   // the job's until ready_
     std::atomic<bool> allLearnt_{true};     // after the last view
     std::atomic<uint64_t> gridNanoseconds_{0};
     G64Counter job_{};

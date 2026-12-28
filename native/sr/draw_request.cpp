@@ -1,5 +1,6 @@
 #include "draw_request.h"
 
+#include "bone_pose.h"
 #include "eyes.h"
 #include "vec_math.h"
 
@@ -12,6 +13,7 @@
 #include <new>
 #include <span>
 #include <utility>
+#include <xmmintrin.h>
 
 namespace sr {
 
@@ -29,15 +31,28 @@ T* copyToArena(RenderFront& front, const T* source, size_t count) {
     return copy;
 }
 
+// Arithmetic under another thread's rounding and denormal modes. The engine has the game thread flush denormals; a worker does not.
+class FloatStateScope {
+public:
+    explicit FloatStateScope(uint32_t state) : saved_(_mm_getcsr()) { _mm_setcsr(state); }
+    ~FloatStateScope() { _mm_setcsr(saved_); }
+    FloatStateScope(const FloatStateScope&) = delete;
+    FloatStateScope& operator=(const FloatStateScope&) = delete;
+
+private:
+    const uint32_t saved_;
+};
+
 // The matrices the draw's vertices are moved by. Stock DrawModel converts the bones the LOD's vertices use and leaves the others as an
 // earlier draw set them; here those keep the engine's matrix.
-const BoneMatrix* posedBones(RenderFront& front, const HardwareModel& model, const BoneMatrix* boneToWorld, int numBones, int lod) {
-    if (model.bonePoses.empty() || numBones <= 0) return boneToWorld;
-    BoneMatrix* posed = arenaArray<BoneMatrix>(front, static_cast<size_t>(numBones));
-    std::memcpy(posed, boneToWorld, sizeof(BoneMatrix) * static_cast<size_t>(numBones));
-    const size_t count = (std::min)(model.bonePoses.size(), static_cast<size_t>(numBones));
-    computePoseToWorld({model.bonePoses.data(), count}, kBoneUsedByVertexLod0 << lod, boneToWorld, posed);
-    return posed;
+void poseBones(DrawRequest* request) {
+    request->poseToWorld = request->bones;
+    if (!request->poseRoom) return;
+    const std::vector<BonePose>& poses = request->model->bonePoses;
+    const size_t numBones = static_cast<size_t>(request->numBones);
+    std::memcpy(request->poseRoom, request->bones, sizeof(BoneMatrix) * numBones);
+    computePoseToWorld({poses.data(), (std::min)(poses.size(), numBones)}, kBoneUsedByVertexLod0 << request->lod, request->bones, request->poseRoom);
+    request->poseToWorld = request->poseRoom;
 }
 
 // Which bone map the sub-stream currently holds: none set yet means every bone in the slot of its number.
@@ -61,7 +76,8 @@ bool joins(const HwRange& range, const HwRange& next) {
 }
 
 FlexWeights flexWeightsOf(const DrawRequest& request) {
-    return {{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {request.flexDelayedWeights, static_cast<size_t>(request.numFlexWeights)}};
+    const float* delayed = request.flexDelayedWeights ? request.flexDelayedWeights : request.flexWeights;
+    return {{request.flexWeights, static_cast<size_t>(request.numFlexWeights)}, {delayed, static_cast<size_t>(request.numFlexWeights)}};
 }
 
 void recordGroupMorph(const DrawRequest& request, const LodGeometry& geometry, const HwGroup& group, uint32_t groupIndex, GeometryHandle handle, SubStream& stream) {
@@ -87,6 +103,25 @@ void setIdentityMap(SubStream& stream, MeshCursor* cursor) {
 // The bone matrix an eyeball follows: its own bone, or the first when the file names none the draw has.
 const BoneMatrix& eyeBone(const DrawRequest& request, const MdlEyeball& eyeball) {
     return request.bones[eyeball.bone >= 0 && eyeball.bone < request.numBones ? eyeball.bone : 0];
+}
+
+// Whether the eye is drawn with the body and its eyelids are set by flexes.
+bool setsEyelids(const HardwareModel& model, const EyeData& eye, int body) {
+    return !eye.record.nonFacs && model.body.selectedIndex(static_cast<size_t>(eye.bodyPart), body) == eye.model;
+}
+
+// Stock sets the eyelid flexes of every eyeball of a model before it draws the model's meshes (0x180013E40), from the weights of the other flexes.
+void applyEyelids(DrawRequest* request) {
+    if (!request->eyelidRoom) return;
+    const std::span<float> weights(std::exchange(request->eyelidRoom, nullptr), static_cast<size_t>(request->numFlexWeights));
+    std::memcpy(weights.data(), request->flexWeights, weights.size_bytes());
+    request->flexWeights = weights.data();
+    const HardwareModel& model = *request->model;
+    for (const EyeData& eye : model.eyes) {
+        if (!setsEyelids(model, eye, request->body)) continue;
+        const BoneMatrix& bone = eyeBone(*request, eye.record);
+        applyEyelidWeights(eye.record, bone, computeEyeFrame(eye.record, bone, request->context->view.eyeTarget, request->context->config), weights);
+    }
 }
 
 // The eye's iris projection and glint, before the group that draws the eye (docs 3.5).
@@ -270,8 +305,13 @@ void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, i
 
 }   // namespace
 
-void recordDraw(const DrawRequest& request, SubStream& stream) {
+void recordDraw(DrawRequest& request, SubStream& stream) {
     const HardwareModel& model = *request.model;
+    {
+        const FloatStateScope asGameThread(request.floatState);
+        poseBones(&request);
+        applyEyelids(&request);
+    }
 
     setDrawColour(request, stream);
     const bool skinned = model.numBones > 1;
@@ -578,24 +618,35 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->model = model;
     request->context = block;
     request->lod = lod;
+    request->body = args.body;
+    request->floatState = _mm_getcsr();
     request->passes = args.passes;
     request->groupable = args.groupable;
     request->lighting = &block->lighting;
     request->decalLighting = args.decalLighting ? copyToArena(front_, &*args.decalLighting, 1) : nullptr;
+    // Asked here, as a proxy may have had the buffer closed.
+    const uint64_t dataSerial = front_.frameDataSerial();
+    const auto inPlace = [&](uint64_t lentAt) { return lentAt != 0 && lentAt == dataSerial; };
     if (args.rigid) {
         request->numBones = std::max(model->numBones, 1);
         BoneMatrix* bones = arenaArray<BoneMatrix>(front_, static_cast<size_t>(request->numBones));
         std::fill_n(bones, request->numBones, args.bones[0]);
-        request->bones = request->poseToWorld = bones;
+        request->bones = bones;
     } else {
+        const size_t numBones = static_cast<size_t>(args.numBones);
         request->numBones = args.numBones;
-        request->bones = copyToArena(front_, args.bones, static_cast<size_t>(args.numBones));
-        request->poseToWorld = posedBones(front_, *model, request->bones, args.numBones, lod);
+        request->bones = inPlace(args.bonesLentAt) ? args.bones : copyToArena(front_, args.bones, numBones);
+        if (!model->bonePoses.empty()) request->poseRoom = arenaArray<BoneMatrix>(front_, numBones);
     }
-    request->numFlexWeights = args.flexWeights ? args.numFlexWeights : 0;
-    request->flexWeights = args.flexWeights ? copyToArena(front_, args.flexWeights, static_cast<size_t>(args.numFlexWeights)) : nullptr;
-    request->flexDelayedWeights = args.flexWeights && args.flexDelayedWeights ? copyToArena(front_, args.flexDelayedWeights, static_cast<size_t>(args.numFlexWeights)) : request->flexWeights;
-    applyEyelids(args, request);
+    if (args.flexWeights) {
+        const size_t numWeights = static_cast<size_t>(args.numFlexWeights);
+        const auto weights = [&](const float* callers) { return !callers || inPlace(args.flexesLentAt) ? callers : copyToArena(front_, callers, numWeights); };
+        request->numFlexWeights = args.numFlexWeights;
+        request->flexWeights = weights(args.flexWeights);
+        request->flexDelayedWeights = weights(args.flexDelayedWeights);
+        const auto isSet = [&](const EyeData& eye) { return setsEyelids(*model, eye, args.body); };
+        if (request->numBones != 0 && std::any_of(model->eyes.begin(), model->eyes.end(), isSet)) request->eyelidRoom = arenaArray<float>(front_, numWeights);
+    }
     const auto keep = [&](const auto& list) { return copyToArena(front_, list.data(), list.size()); };
     request->numBinds = static_cast<int>(prepared.binds.size());
     request->binds = keep(prepared.binds);
@@ -627,8 +678,9 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         recordDraw(*request, *stream);
         front_.closeSubStream(stream);
     } else {
-        open_.push_back(request);
-        if (open_.size() >= batchSize_) flush();
+        (openLast_ ? openLast_->next : openFirst_) = request;
+        openLast_ = request;
+        if (++openCount_ >= batchSize_) flush();
     }
     if (bound && args.leavesBound) front_.leaveBound(bound);
     return true;
@@ -645,18 +697,6 @@ void StudioDrawer::makeRoomForPlacedDecals(DrawRequest* request) {
     request->placedDecals = arenaArray<DynamicVertex>(front_, vertices);
 }
 
-// Stock sets the eyelid flexes of every eyeball of a model before it draws the model's meshes (0x180013E40), from the weights of the other flexes.
-void StudioDrawer::applyEyelids(const DrawArgs& args, DrawRequest* request) {
-    if (!request->flexWeights || request->numBones == 0) return;
-    const HardwareModel& model = *request->model;
-    const std::span<float> weights(request->flexWeights, static_cast<size_t>(request->numFlexWeights));
-    for (const EyeData& eye : model.eyes) {
-        if (eye.record.nonFacs || model.body.selectedIndex(static_cast<size_t>(eye.bodyPart), args.body) != eye.model) continue;
-        const BoneMatrix& bone = eyeBone(*request, eye.record);
-        applyEyelidWeights(eye.record, bone, computeEyeFrame(eye.record, bone, request->context->view.eyeTarget, request->context->config), weights);
-    }
-}
-
 void StudioDrawer::setMode(Mode mode) {
     if (mode == mode_) return;
     flush();
@@ -664,20 +704,19 @@ void StudioDrawer::setMode(Mode mode) {
 }
 
 void StudioDrawer::flush() {
-    if (open_.empty()) return;
-    std::vector<DrawRequest*> batch;
-    batch.swap(open_);
-    submit(std::move(batch));
-}
-
-void StudioDrawer::submit(std::vector<DrawRequest*> batch) {
-    jobs_.submit([&front = front_, batch = std::move(batch)] {
-        for (const DrawRequest* request : batch) {
+    if (!openFirst_) return;
+    jobs_.submit([&front = front_, first = std::exchange(openFirst_, nullptr)] {
+        for (DrawRequest* request = first; request;) {
+            // Once its stream is closed the draw may be executed and the request's memory used again.
+            DrawRequest* const next = request->next;
             SubStream* stream = front.openSubStream(request->slot);
             recordDraw(*request, *stream);
             front.closeSubStream(stream);
+            request = next;
         }
     });
+    openLast_ = nullptr;
+    openCount_ = 0;
 }
 
 void StudioDrawer::releaseFinishedFrames(RetireList* retired) {

@@ -20,6 +20,7 @@
 #include "names.h"
 #include "render_state.h"
 #include "shader_services.h"
+#include "var_block_test.h"
 #include "vmt.h"
 #include "vpk.h"
 
@@ -810,6 +811,7 @@ int main() {
     testVars();
     testMaterials();
     testFirstFade();
+    varblocktest::run(&check);
     testLoaderPause();
     testCorpus();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

@@ -909,6 +909,10 @@ static volatile LONG64 returned_waiting;	/* Bytes in both. */
 ** and the next ones after another MAX_RELEASE_CHECK_RATE frees. */
 #define RELEASE_SEGMENTS	4
 
+/* A complete pass reads two cache lines of every segment, neither of them in
+** the cache. The next one is due after this many frees per segment. */
+#define RELEASE_CHECKS_PER_SEGMENT	8
+
 static int return_later(void *ptr, size_t size)
 {
   returned_block *b = (returned_block *)ptr, *head;
@@ -1183,6 +1187,9 @@ static size_t release_unused_segments(mstate m)
     sp = next;
   }
   /* Reset check counter */
+#if LUAJIT_GMOD
+  nsegs *= RELEASE_CHECKS_PER_SEGMENT;
+#endif
   m->release_checks = nsegs > MAX_RELEASE_CHECK_RATE ?
 		      nsegs : MAX_RELEASE_CHECK_RATE;
   return released;

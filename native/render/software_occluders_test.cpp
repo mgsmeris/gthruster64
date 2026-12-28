@@ -400,10 +400,38 @@ void schedule() {
 
     GridSchedule busy;
     check(busy.beginView(now) && busy.mayWait(), "a view may wait for its grid");
-    busy.waitRanOut();
-    int without = 0;
-    for (; !busy.mayWait() && without < 1000; ++without) busy.beginView(now);
-    check(without == GridSchedule::kViewsWithoutWait, "after a wait in vain the next views do not wait");
+    // Views until the next wait, whose grids come too late.
+    const auto viewsWithoutWait = [&] {
+        int without = 0;
+        for (; !busy.mayWait() && without < 5000; ++without) {
+            busy.viewWithoutWait(false);
+            busy.beginView(now);
+        }
+        return without;
+    };
+    for (int expected = GridSchedule::kViewsWithoutWait; expected <= GridSchedule::kMostViewsWithoutWait; expected *= 2) {
+        busy.waitEnded(false);
+        check(viewsWithoutWait() == expected, "each wait in vain doubles the views that do not wait");
+    }
+    busy.waitEnded(false);
+    check(viewsWithoutWait() == GridSchedule::kMostViewsWithoutWait, "up to a limit");
+    busy.waitEnded(true);
+    check(busy.mayWait(), "after a wait that got its grid the next view may wait");
+    busy.waitEnded(false);
+    check(viewsWithoutWait() == GridSchedule::kViewsWithoutWait, "and the doubling starts again");
+
+    busy.waitEnded(false);
+    busy.waitEnded(false);
+    for (int i = 0; i < 3 * GridSchedule::kViewsInTime; ++i) busy.viewWithoutWait(i % GridSchedule::kViewsInTime != 0);
+    check(!busy.mayWait(), "single grids in time do not bring the waits back");
+    busy.viewWithoutWait(false);
+    for (int i = 0; i < GridSchedule::kViewsInTime; ++i) {
+        check(!busy.mayWait(), "nor do fewer in a row");
+        busy.viewWithoutWait(true);
+    }
+    check(busy.mayWait(), "enough in a row do");
+    busy.waitEnded(false);
+    check(viewsWithoutWait() == GridSchedule::kViewsWithoutWait, "with the shortest rest after the next wait in vain");
 }
 
 // The cost of a city's worth of triangles on one thread.

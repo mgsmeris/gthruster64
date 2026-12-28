@@ -4,6 +4,9 @@
 //   decals     decal operations in the recorded stream: ticket order, limits, the same operations inline and parallel
 //   shadows    shadow passes in the recorded stream
 //   eyes       the eye parameters for a given eyeball
+//   bone box   the box of a posed model against the plain arithmetic, bone by bone
+//   lending    draws that read a locked block in place against draws that copy it
+#include "bone_box.h"
 #include "corpus.h"
 #include "decal_triangles.h"
 #include "eyes.h"
@@ -22,12 +25,15 @@
 #include "vec_math.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <set>
 #include <thread>
@@ -501,11 +507,12 @@ void testDecalsOfManyBones() {
     request.flashlights = &flashlight;
     request.numFlashlights = 1;
     request.numBones = kBones;
-    request.bones = request.poseToWorld = bones.data();
+    request.bones = bones.data();
     request.decals = &view;
     request.decalBinds = binds.data();
     request.placedDecals = room.data();
-    request.flexDelayedWeights = request.flexWeights = &flexWeight;
+    request.flexWeights = &flexWeight;
+    request.floatState = _mm_getcsr();
     request.numFlexWeights = 1;
 
     std::vector<fake::Op> ops;
@@ -1224,6 +1231,96 @@ void testOccluderBoxes(const PackLibrary& library, const std::vector<std::string
     check(culledPastDepth == 0, "a hidden model with a material that ignores depth is drawn", std::to_string(culledPastDepth));
 }
 
+// The arithmetic of bone_box.h, one bone and one weight at a time.
+float plainStretch(const BoneMatrix& bone) {
+    const auto& m = bone.m;
+    const auto product = [&](int a, int b) { return m[0][a] * m[0][b] + m[1][a] * m[1][b] + m[2][a] * m[2][b]; };
+    const float x = product(0, 0), y = product(1, 1), z = product(2, 2);
+    if (std::isnan(x + y + z)) return x + y + z;
+    const float largest = std::max({x, y, z});
+    const bool square = std::max({std::fabs(product(0, 1)), std::fabs(product(0, 2)), std::fabs(product(1, 2))}) <= 1e-3f * largest;
+    return std::sqrt(square ? largest * 1.002f : x + y + z);
+}
+
+float plainMagnitude(const std::vector<float>& weights, float least) {
+    for (const float weight : weights) least = std::max(least, std::fabs(weight));
+    return least;
+}
+
+bool plainBox(const std::vector<BoneMatrix>& bones, const std::vector<float>& reaches, const std::vector<float>& flexReaches, float flex, BoneBox* box) {
+    std::fill_n(box->low, 3, FLT_MAX);
+    std::fill_n(box->high, 3, -FLT_MAX);
+    for (size_t i = 0; i < reaches.size(); ++i) {
+        if (reaches[i] < 0.0f) continue;
+        const float reach = (reaches[i] + flex * flexReaches[i]) * plainStretch(bones[i]);
+        for (int k = 0; k < 3; ++k) {
+            const float at = bones[i].m[k][3];
+            if (!std::isfinite(at) || !std::isfinite(reach)) return false;
+            box->low[k] = std::min(box->low[k], at - reach);
+            box->high[k] = std::max(box->high[k], at + reach);
+        }
+    }
+    return box->low[0] <= box->high[0];
+}
+
+void testBoneBox() {
+    std::mt19937 random(77);
+    const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+    constexpr float kInfinity = std::numeric_limits<float>::infinity(), kNan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kOdd[] = {0.0f, -0.0f, 1e-30f, 1e-42f, 1e19f, FLT_MAX, kInfinity, -kInfinity, kNan};
+    const auto odd = [&] { return kOdd[random() % std::size(kOdd)]; };
+    constexpr int kCases = 200000;
+    int boxes = 0, differ = 0, magnitudesDiffer = 0;
+    for (int trial = 0; trial < kCases; ++trial) {
+        const size_t count = random() % 40;
+        const unsigned oddness = trial % 4 == 0 ? 60 : 0;     // one number in so many
+        const auto maybeOdd = [&](float value) { return oddness && random() % oddness == 0 ? odd() : value; };
+        std::vector<BoneMatrix> bones(count);
+        std::vector<float> reaches(count), flexReaches(count), weights(random() % 100);
+        for (size_t i = 0; i < count; ++i) {
+            const float angle = real(-3.2f, 3.2f), scale = real(0.0f, 3.0f);
+            const bool turned = random() % 3 != 0;
+            const float turn[3][3] = {{std::cos(angle), -std::sin(angle), 0}, {std::sin(angle), std::cos(angle), 0}, {0, 0, 1}};
+            const bool unused = random() % 5 == 0;
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 3; ++column) bones[i].m[row][column] = maybeOdd(turned ? turn[row][column] * scale : real(-2, 2));
+                bones[i].m[row][3] = maybeOdd(real(-20000, 20000));
+            }
+            if (unused) bones[i].m[random() % 3][random() % 4] = odd();
+            reaches[i] = unused ? -1.0f : maybeOdd(real(0, 100));
+            flexReaches[i] = random() % 2 ? 0.0f : real(0, 5);
+        }
+        for (float& weight : weights) weight = maybeOdd(real(-2, 2));
+        const float flex = largestMagnitude(weights, 1.0f), plainFlex = plainMagnitude(weights, 1.0f);
+        magnitudesDiffer += std::memcmp(&flex, &plainFlex, sizeof flex) != 0;
+        BoneBox box, plain;
+        const bool made = boxOfBones(bones.data(), reaches, flexReaches, flex, &box), plainMade = plainBox(bones, reaches, flexReaches, flex, &plain);
+        boxes += made;
+        differ += made != plainMade || (made && std::memcmp(&box, &plain, sizeof box) != 0);
+    }
+    check(boxes > kCases / 2 && differ == 0, "the box of a model's bones has the plain arithmetic's bits", std::to_string(differ) + " differ");
+    check(magnitudesDiffer == 0, "and the largest flex weight", std::to_string(magnitudesDiffer) + " differ");
+
+    constexpr size_t kBones = 70, kWeights = 96;
+    constexpr int kRounds = 20000;
+    std::vector<BoneMatrix> bones(kBones, BoneMatrix{{{1, 0, 0, 5}, {0, 1, 0, 6}, {0, 0, 1, 7}}});
+    const std::vector<float> reaches(kBones, 10.0f), flexReaches(kBones, 0.5f);
+    std::vector<float> weights(kWeights, 0.25f);
+    float sum = 0.0f;
+    const auto nanoseconds = [&](auto&& ask) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRounds; ++i) {
+            bones[static_cast<size_t>(i) % kBones].m[0][3] = weights[static_cast<size_t>(i) % kWeights] = static_cast<float>(i % 7);
+            BoneBox box;
+            if (ask(&box)) sum += box.low[0] + box.high[2];
+        }
+        return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / kRounds;
+    };
+    const double plain = nanoseconds([&](BoneBox* box) { return plainBox(bones, reaches, flexReaches, plainMagnitude(weights, 1.0f), box); });
+    const double four = nanoseconds([&](BoneBox* box) { return boxOfBones(bones.data(), reaches, flexReaches, largestMagnitude(weights, 1.0f), box); });
+    printf("bone box: %d of %d poses have one; %zu bones and %zu weights: %.0f ns one by one, %.0f ns by fours (%g)\n", boxes, kCases, kBones, kWeights, plain, four, sum);
+}
+
 // The bone and hitbox draws: the shapes of stock's two functions (bone prisms of half width 2 around each parent-to-bone segment,
 // hitbox boxes coloured by group), the call rules of the debug modes, and the wireframe flag drawing the model with the wireframe material.
 void testDebugDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
@@ -1578,6 +1675,117 @@ void testEyelidDraws(const PackLibrary& library, const std::vector<std::string>&
     printf("eyelid draws: %s, %zu eyes, %zu flexes drawn, %zu of them set by the eyelids, %zu wrong\n", header.name, model.eyes.size(), morphs, moved, wrong);
     check(morphs > 0 && moved > 0 && wrong == 0, "the flexes of a draw carry the eyelid weights");
     front.UnloadModel(&scene.hardware);
+}
+
+// A draw from the block LockBoneMatrices or LockFlexWeights gave out last reads it in place, and any other draw copies: a second one from
+// the block, one after its buffer was closed, one from memory of the caller's. All give the same operations, also when the recording
+// thread has other denormal modes than the game thread, and no draw writes into a block.
+void testLentBlocks(const PackLibrary& library, const std::vector<std::string>& paths) {
+    enum class Way { Callers, Lent, Twice, BufferClosed };
+    struct Drawn {
+        std::vector<std::pair<uint64_t, uint32_t>> palettes;
+        std::vector<std::array<float, 4>> morphs;
+        bool blocksKept = true;
+        bool operator==(const Drawn& other) const {
+            return palettes == other.palettes && morphs.size() == other.morphs.size() && std::memcmp(morphs.data(), other.morphs.data(), sizeof(morphs[0]) * morphs.size()) == 0;
+        }
+    };
+    bool found = false;
+    const auto drawAll = [&](StudioDrawer::Mode mode, Way way, bool overwritten) {
+        Drawn drawn;
+        FrontRig rig(mode, 3);
+        rig.textures.addExisting("vgui/black");
+        rig.render.dataSerial = 1;
+        Scene scene;
+        if (!loadScene(library, paths, rig, &scene, movesEyelids)) return drawn;
+        found = true;
+        IStudioRenderGMod& front = rig.front;
+        const MdlHeader& header = *reinterpret_cast<const MdlHeader*>(scene.header.data());
+        const auto numBones = static_cast<size_t>(header.numBones), numWeights = static_cast<size_t>(header.numFlexDesc);
+        DrawModelInfo info = {};
+        info.studioHdr = scene.header.data();
+        info.hardwareData = &scene.hardware;
+        std::mt19937 random(13);
+        const auto real = [&](float low, float high) { return low + (high - low) * static_cast<float>(random() % 100001) / 100000.0f; };
+        constexpr int kDraws = 60;
+        std::vector<std::vector<BoneMatrix>> ownBones(kDraws);
+        std::vector<std::vector<float>> ownWeights(kDraws), ownDelayed(kDraws);
+        std::vector<std::array<const void*, 3>> blocks(kDraws);
+        front.BeginFrame();
+        front.SetViewState({150, 0, 70}, {0, -1, 0}, {0, 0, 1}, {1, 0, 0});
+        front.SetEyeViewTarget(nullptr, 0, {150, 20, 90});
+        for (int draw = 0; draw < kDraws; ++draw) {
+            const auto at = static_cast<size_t>(draw);
+            const float scale = draw % 3 == 0 ? 1e-19f : 1.0f;     // so small that products are denormal
+            ownBones[at].resize(numBones);
+            for (BoneMatrix& bone : ownBones[at])
+                for (auto& row : bone.m)
+                    for (float& value : row) value = real(-2, 2) * scale;
+            for (auto* weights : {&ownWeights[at], &ownDelayed[at]}) {
+                weights->resize(numWeights);
+                for (float& weight : *weights) weight = real(0, 1);
+            }
+            auto* bones = reinterpret_cast<Matrix3x4*>(ownBones[at].data());
+            float *weights = ownWeights[at].data(), *delayed = ownDelayed[at].data();
+            if (way != Way::Callers) {
+                bones = front.LockBoneMatrices(header.numBones);
+                front.LockFlexWeights(header.numFlexDesc, &weights, &delayed);
+                std::memcpy(bones, ownBones[at].data(), sizeof(BoneMatrix) * numBones);
+                std::copy(ownWeights[at].begin(), ownWeights[at].end(), weights);
+                std::copy(ownDelayed[at].begin(), ownDelayed[at].end(), delayed);
+                front.UnlockBoneMatrices();
+                front.UnlockFlexWeights();
+            }
+            if (way == Way::BufferClosed) ++rig.render.dataSerial;
+            float* passedDelayed = draw % 4 == 0 ? nullptr : delayed;
+            front.DrawModel(nullptr, info, bones, weights, passedDelayed, {0, 0, 0}, 0);
+            if (way == Way::Twice) front.DrawModel(nullptr, info, bones, weights, passedDelayed, {0, 0, 0}, 0);
+            if (overwritten) {
+                std::memset(bones, 0, sizeof(BoneMatrix) * numBones);
+                std::fill_n(weights, numWeights, 0.0f);
+                std::fill_n(delayed, numWeights, 0.0f);
+            }
+            blocks[at] = {bones, weights, delayed};
+        }
+        front.EndFrame();
+        rig.render.presentFrame();
+        rig.pool.drain();
+        for (size_t at = 0; at < blocks.size() && !overwritten; ++at)
+            drawn.blocksKept = drawn.blocksKept && std::memcmp(blocks[at][0], ownBones[at].data(), sizeof(BoneMatrix) * numBones) == 0 &&
+                               std::memcmp(blocks[at][1], ownWeights[at].data(), sizeof(float) * numWeights) == 0 &&
+                               std::memcmp(blocks[at][2], ownDelayed[at].data(), sizeof(float) * numWeights) == 0;
+        rig.render.executeFrames();
+        for (const auto& frame : rig.render.frames)
+            for (const Op& op : frame) {
+                if (op.code == OpCode::Palette) drawn.palettes.emplace_back(op.a, op.c);
+                if (op.code == OpCode::Morph) drawn.morphs.push_back({op.f[0], op.f[1], op.f[2], op.f[3]});
+            }
+        front.UnloadModel(&scene.hardware);
+        return drawn;
+    };
+    using Mode = StudioDrawer::Mode;
+    const uint32_t floatState = _mm_getcsr();
+    for (const uint32_t gameThread : {floatState, floatState | 0x8040u}) {     // the second as the engine sets it: denormals are zero
+        _mm_setcsr(gameThread);
+        const Drawn copied = drawAll(Mode::Inline, Way::Callers, false);
+        if (!found) {
+            _mm_setcsr(floatState);
+            printf("lent blocks: no model with eyelid flexes, skipped\n");
+            return;
+        }
+        check(!copied.palettes.empty() && !copied.morphs.empty() && copied.blocksKept, "the draws have bones and flexes and leave the caller's as they were");
+        for (const Mode mode : {Mode::Inline, Mode::Parallel}) {
+            const Drawn lent = drawAll(mode, Way::Lent, false), closed = drawAll(mode, Way::BufferClosed, true);
+            check(lent == copied && lent.blocksKept, "a draw from the locked block equals one from a copy, and leaves the block as it was");
+            check(closed == copied, "a block of a closed buffer is copied");
+            check(drawAll(mode, Way::Callers, true) == copied, "memory of the caller's is copied");
+            const Drawn twice = drawAll(mode, Way::Twice, false);
+            check(twice.palettes.size() == 2 * copied.palettes.size() && twice.blocksKept, "a block can be drawn from twice");
+        }
+        check(!(drawAll(Mode::Parallel, Way::Lent, true) == copied), "the locked block itself is read, not a copy");
+        if (gameThread == floatState) printf("lent blocks: %zu palettes and %zu morphs compared\n", copied.palettes.size(), copied.morphs.size());
+    }
+    _mm_setcsr(floatState);
 }
 
 void testEyeGlintDraws(const PackLibrary& library, const std::vector<std::string>& paths) {
@@ -1938,6 +2146,7 @@ int main(int argc, char** argv) {
         testDecalsAgainstStock(stock);
         testDecalStripsAgainstStock(stock);
     }
+    testBoneBox();
     testDecalLists();
     testDecalsOfManyBones();
     testSlots();
@@ -1961,6 +2170,7 @@ int main(int argc, char** argv) {
     testStaticPropBones(library, candidates);
     testEyeGlintDraws(library, library.modelPaths());
     testEyelidDraws(library, library.modelPaths());
+    testLentBlocks(library, library.modelPaths());
     testUnloadDuringDecals(library, candidates);
     testDrawsOutsideFrame(library, candidates);
     testDecalSubstitution(library, candidates);

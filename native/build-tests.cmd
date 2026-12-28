@@ -1,5 +1,5 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\packetstest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\memstattest.exe, obj\spawnmenutest.exe, obj\steamprogresstest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
+rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\posebufferstest.exe, obj\packetstest.exe, obj\lightmarkstest.exe, obj\weaponfieldstest.exe, obj\entitywalktest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\memstattest.exe, obj\spawnmenutest.exe, obj\steamprogresstest.exe, obj\fontcachetest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
@@ -28,19 +28,24 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propdrawtest.cpp /Feobj\propdraw
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ videooptionstest.cpp /Feobj\videooptionstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ voxelbitstest.cpp /Feobj\voxelbitstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ engine\frametest.cpp engine\frame.cpp engine\renderwait.cpp engine\passjobs.cpp /Feobj\engineframetest.exe synchronization.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\posebufferstest.cpp /Feobj\posebufferstest.exe || exit /b 1
 cl /nologo /LD /MT /DFAKE_WHICH=1 /Foobj\redirectfake1.obj redirectfake.cpp /Feobj\redirectfake-stock.dll >nul || exit /b 1
 cl /nologo /LD /MT /DFAKE_WHICH=2 /Foobj\redirectfake2.obj redirectfake.cpp /Feobj\redirectfake-ours.dll >nul || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ redirecttest.cpp /Feobj\redirecttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\packetstest.cpp /Feobj\packetstest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\entitywalktest.cpp /Feobj\entitywalktest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\lightmarkstest.cpp /Feobj\lightmarkstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ memstattest.cpp /Feobj\memstattest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propambienttest.cpp /Feobj\propambienttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ spawnmenutest.cpp /Feobj\spawnmenutest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ steamprogresstest.cpp /Feobj\steamprogresstest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ fontcachetest.cpp /Feobj\fontcachetest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\proprelighttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessiontest.cpp session\recorder.cpp /Feobj\sessiontest.exe advapi32.lib user32.lib || exit /b 1
-rem luaccalltest runs on GMod's Lua VM and, with "newvm", on ours
+rem luaccalltest and weaponfieldstest run on GMod's Lua VM and, with "newvm", on ours
 call "%~dp0build-luajit.cmd" || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ luaccalltest.cpp obj\luajit\src\lua51.lib /Feobj\luaccalltest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\weaponfieldstest.cpp obj\luajit\src\lua51.lib /Feobj\weaponfieldstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\luasessiontest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\luasessiontest.exe advapi32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\costtest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\costtest.exe advapi32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessionexample.cpp session\recorder.cpp /Feobj\sessionexample.exe advapi32.lib || exit /b 1

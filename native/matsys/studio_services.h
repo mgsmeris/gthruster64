@@ -74,6 +74,7 @@ public:
     bool drawsPictures() override { return FarImpostors::ready(); }
     bool materialLoading(void* material, bool start) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
+    uint64_t frameDataSerial() const override { return queue_ ? queue_->bufferSerial() + 1 : 0; }
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
     void closeSubStream(sr::SubStream* stream) override;
     // With no renderer no frame is in flight: everything recorded has completed.

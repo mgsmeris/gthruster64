@@ -54,7 +54,7 @@ struct OpenScope
 inline OpenScope OpenScopeOf(const vprofrec::Node* open)
 {
     if (!open) return { "", UnknownStage };
-    return { open->name, open->parent ? open->stage : uint8_t(Stage::Unnamed) };
+    return { open->text, open->parent ? open->stage : uint8_t(Stage::Unnamed) };
 }
 
 // The frame's scopes of at least a thousandth of it, each after the one around it. Returns how many.
@@ -69,7 +69,7 @@ inline size_t ScopesOf(uint32_t number, uint64_t ticks, const vprofrec::Node* la
     for (size_t i = 0; i < n; i++)
     {
         const auto at = std::find(used, used + i, ScopeAround(used[i], number));
-        out[i] = { used[i]->name, at == used + i ? -1 : int32_t(at - used), Stage(used[i]->stage), used[i]->calls, used[i]->ticks };
+        out[i] = { used[i]->text, at == used + i ? -1 : int32_t(at - used), Stage(used[i]->stage), used[i]->calls, used[i]->ticks };
     }
     return n;
 }

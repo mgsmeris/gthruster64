@@ -2151,6 +2151,15 @@ static void asm_tail_link(ASMState *as)
     }
 #if LJ_GC64
     emit_loadu64(as, RID_LPC, u64ptr(pc));
+#if LJ_TARGET_X64
+    if (as->J->ktrace) {
+      /* gthruster64: cont_stitch reads this trace after the C function. */
+      emit_rmro(as, XO_PREFETCH, XOg_PREFETCHT0, RID_LPC,
+		(int32_t)offsetof(GCtrace, gmod_next));
+      emit_loadu64(as, RID_LPC, u64ptr(as->J->curfinal));
+      checkmclim(as);
+    }
+#endif
 #else
     ra_allockreg(as, i32ptr(J2GG(as->J)->dispatch), RID_DISPATCH);
     ra_allockreg(as, i32ptr(pc), RID_LPC);

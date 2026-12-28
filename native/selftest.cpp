@@ -564,7 +564,7 @@ static void Same(void* a, void* b, double rate)
     for (void* k = g.child(a); k; k = g.sibling(k))
     {
         void* m = vprofrec::Child(b);
-        while (m && vprofrec::Name(m) != g.name(k)) m = vprofrec::Sibling(m);
+        while (m && static_cast<vprofrec::Node*>(m)->name != g.name(k)) m = vprofrec::Sibling(m);
         g_seen++;
         if (!m) { g_diff++; continue; }
         if (vprofrec::TotalCalls(m) != g.calls(k) || vprofrec::PrevCalls(m) != g.prevCalls(k)) g_diff++;
@@ -658,7 +658,7 @@ static bool TestVprofRec()
     {
         Scope(80); g.mark(g.prof); End();
         void* n = vprofrec::Child(vprofrec::g_nodes);
-        while (n && vprofrec::Name(n) != N(80)) n = vprofrec::Sibling(n);
+        while (n && static_cast<vprofrec::Node*>(n)->name != N(80)) n = vprofrec::Sibling(n);
         expect(n && vprofrec::PrevCalls(n) == 1 && vprofrec::PrevMs(n) == 0, "a scope spanning two frames");
         std::thread([] { Scope(81); End(); End(); }).join();
         expect(AtRoot() && vprofrec::g_count == uint32_t(oursNodes + 2), "other threads are ignored");
@@ -692,7 +692,7 @@ static bool TestVprofRec()
     }
     {
         void* n = vprofrec::Child(vprofrec::g_nodes);
-        while (n && vprofrec::Name(n) != N(88)) n = vprofrec::Sibling(n);
+        while (n && static_cast<vprofrec::Node*>(n)->name != N(88)) n = vprofrec::Sibling(n);
         const double slept = double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(fq.QuadPart);
         expect(n && abs(vprofrec::PrevMs(n) / slept - 1) < 0.02 && vprofrec::PrevMs(vprofrec::g_nodes) >= vprofrec::PrevMs(n), "a slow scope is reported with its real time");
     }
@@ -706,7 +706,7 @@ static bool TestVprofRec()
     // The watched scope: its time of the last frame without reading the tree, wherever it ran
     {
         double sum = 0;
-        auto all = [&](auto& self, void* n) -> void { if (vprofrec::Name(n) == N(60)) sum += vprofrec::PrevMs(n); for (void* k = vprofrec::Child(n); k; k = vprofrec::Sibling(k)) self(self, k); };
+        auto all = [&](auto& self, void* n) -> void { if (static_cast<vprofrec::Node*>(n)->name == N(60)) sum += vprofrec::PrevMs(n); for (void* k = vprofrec::Child(n); k; k = vprofrec::Sibling(k)) self(self, k); };
         uint32_t at60 = 1;
         while (vprofrec::g_nodes[at60].name != N(60)) at60++;
         vprofrec::Watch(&vprofrec::g_nodes[at60]);

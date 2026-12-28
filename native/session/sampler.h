@@ -3,6 +3,10 @@
 //
 // About twenty times a second, at moments that have nothing to do with the frames, it also takes one stack of the game thread: over a
 // session these tell what the time is that no scope names.
+//
+// Windows ends the waits of all threads on common clock interrupts. The Lua cost recorder waits on a timer as well (luacost.cpp), so a
+// stack taken straight after a wait would find the game thread busy with that recorder far more often than it is. Every stack is
+// therefore taken a random time after the wait (DelayAtRandom).
 #pragma once
 #include <windows.h>
 #include <tlhelp32.h>
@@ -112,6 +116,7 @@ public:
 private:
     static constexpr double PeriodMs = 2, LongestSampledMs = 500, IdleMs = 50;
     static constexpr double LeastMomentMs = 25, MostMomentMs = 75;      // between two moments
+    static constexpr double MostDelayMs = 1;                            // no less than the time between two clock interrupts
     static constexpr ULONGLONG LookForThreadsMs = 10000;                // draw workers start after the map is up
 
     struct Watched
@@ -149,6 +154,9 @@ private:
                 continue;
             }
             if (ageMs > LongestSampledMs) { waitMs = sampled ? PeriodMs * 4 : IdleMs; continue; }
+            DelayAtRandom();
+            uint32_t numberNow;
+            if (!clock.Read(numberNow, start) || numberNow != number) { waitMs = 0; continue; }     // it ended meanwhile
             if (!sampled) { sampled = number; frameStart_ = start; }
             SampleAll();
             waitMs = PeriodMs;
@@ -166,6 +174,19 @@ private:
         return WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0;
     }
 
+    // 0 to 1, evenly spread.
+    double Random()
+    {
+        random_ ^= random_ << 13; random_ ^= random_ >> 7; random_ ^= random_ << 17;        // xorshift64
+        return double(random_ % 1024) / 1024;
+    }
+    // Without a wait, which would end on a clock interrupt again. Only this thread's processor time.
+    void DelayAtRandom()
+    {
+        const uint64_t until = __rdtsc() + uint64_t(MostDelayMs * Random() * ticksPerMs_);
+        while (__rdtsc() < until) YieldProcessor();
+    }
+
     double UntilMomentMs() const
     {
         const uint64_t now = __rdtsc();
@@ -173,10 +194,10 @@ private:
     }
     void TakeMoment(bool playing)
     {
-        random_ ^= random_ << 13; random_ ^= random_ >> 7; random_ ^= random_ << 17;        // xorshift64
-        momentAt_ = __rdtsc() + uint64_t((LeastMomentMs + (MostMomentMs - LeastMomentMs) * double(random_ % 1024) / 1024) * ticksPerMs_);
+        momentAt_ = __rdtsc() + uint64_t((LeastMomentMs + (MostMomentMs - LeastMomentMs) * Random()) * ticksPerMs_);
         const auto game = std::find_if(watched_.begin(), watched_.end(), [](const Watched& w) { return w.kind == ThreadKind::Game; });
         if (!playing || game == watched_.end()) return;
+        DelayAtRandom();
         SampledMoment m;
         m.time = __rdtsc();
         momentTimes.Push(m.time);       // before the stack is read: the game thread's notes go on, and are not read twice

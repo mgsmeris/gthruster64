@@ -32,21 +32,19 @@
 #define lj_checkapi_slot(idx) \
   lj_checkapi((idx) <= (L->top - L->base), "stack slot %d out of range", (idx))
 
-static TValue *index2adr(lua_State *L, int idx)
+/* gthruster64: index2adr without the two cases nearly all calls are. */
+static LJ_NOINLINE TValue *index2adr_other(lua_State *L, int idx)
 {
   if (idx > 0) {
     TValue *o = L->base + (idx - 1);
     return o < L->top ? o : niltv(L);
   } else if (idx > LUA_REGISTRYINDEX) {
-    lj_checkapi(idx != 0 && -idx <= L->top - L->base,
-		"bad stack slot %d", idx);
+    lj_checkapi(0, "bad stack slot %d", idx);
     return L->top + idx;
   } else if (idx == LUA_GLOBALSINDEX) {
     TValue *o = &G(L)->tmptv;
     settabV(L, o, tabref(L->env));
     return o;
-  } else if (idx == LUA_REGISTRYINDEX) {
-    return registry(L);
   } else {
     GCfunc *fn = curr_func(L);
     lj_checkapi(fn->c.gct == ~LJ_TFUNC && !isluafunc(fn),
@@ -60,6 +58,16 @@ static TValue *index2adr(lua_State *L, int idx)
       return idx <= fn->c.nupvalues ? &fn->c.upvalue[idx-1] : niltv(L);
     }
   }
+}
+
+static LJ_AINLINE TValue *index2adr(lua_State *L, int idx)
+{
+  if (LJ_LIKELY(idx < 0 && idx > LUA_REGISTRYINDEX)) {
+    lj_checkapi(-idx <= L->top - L->base, "bad stack slot %d", idx);
+    return L->top + idx;
+  }
+  if (idx == LUA_REGISTRYINDEX) return registry(L);
+  return index2adr_other(L, idx);
 }
 
 static LJ_AINLINE TValue *index2adr_check(lua_State *L, int idx)
@@ -800,10 +808,26 @@ LUA_API void lua_concat(lua_State *L, int n)
 
 /* -- Object getters ------------------------------------------------------ */
 
+/* gthruster64: lj_meta_tget, but a value under a string key of the table itself
+** is found right here. Everything else (nil, too: __index) is left to it. */
+static LJ_AINLINE cTValue *api_tget(lua_State *L, cTValue *o, cTValue *k)
+{
+  if (LJ_LIKELY(tvistab(o) && tvisstr(k))) {
+    Node *n = hashstr(tabV(o), strV(k));
+    do {
+      if (tvisstr(&n->key) && strV(&n->key) == strV(k)) {
+	if (tvisnil(&n->val)) break;
+	return &n->val;
+      }
+    } while ((n = nextnode(n)));
+  }
+  return lj_meta_tget(L, o, k);
+}
+
 LUA_API void lua_gettable(lua_State *L, int idx)
 {
   cTValue *t = index2adr_check(L, idx);
-  cTValue *v = lj_meta_tget(L, t, L->top-1);
+  cTValue *v = api_tget(L, t, L->top-1);
   if (v == NULL) {
     L->top += 2;
     GMOD_COST_LUA(L, 1);
@@ -820,7 +844,7 @@ LUA_API void lua_getfield(lua_State *L, int idx, const char *k)
   cTValue *v, *t = index2adr_check(L, idx);
   TValue key;
   setstrV(L, &key, lj_str_newz(L, k));
-  v = lj_meta_tget(L, t, &key);
+  v = api_tget(L, t, &key);
   if (v == NULL) {
     L->top += 2;
     GMOD_COST_LUA(L, 1);
@@ -842,7 +866,7 @@ uint32_t gmod_getfield(lua_State *L, int idx, const char *k)
   uint32_t sid;
   setstrV(L, &key, lj_str_newz(L, k));
   sid = strV(&key)->sid;
-  v = lj_meta_tget(L, t, &key);
+  v = api_tget(L, t, &key);
   if (v == NULL) {
     L->top += 2;
     GMOD_COST_LUA(L, 1);

@@ -133,6 +133,8 @@ public:
         arena_.push_back({memory, alignment});
         return memory;
     }
+    uint64_t frameDataSerial() const override { return dataSerial; }
+    uint64_t dataSerial = 0;                                    // a front that cannot tell, unless a test says otherwise
     uint64_t recordingFrame() const override { return recording_.load(std::memory_order_acquire); }
     uint64_t completedFrame() const override { return completed_.load(std::memory_order_acquire); }
 

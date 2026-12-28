@@ -622,6 +622,17 @@ static void TestPassJobs()
         Check(all && jobs == 3, "twelve workers: three helper jobs and the caller, one item each time");
         Check(passjobs::RunPass(core, 12, processor, items.data(), sizeof(void*), 3, 0x7FFFFFFF) == 2, "three items: two helpers");
         Check(passjobs::RunPass(core, 12, processor, items.data(), sizeof(void*), 200, 2) == 2, "a thread limit of 2 means two helpers");
+        // the bone passes with our model cache: up to eight threads, but beyond four only with two items for each
+        const auto helpers = [&](uint32_t count, int workers) {
+            for (auto& c : counts) c = 0;
+            const int submitted = passjobs::RunPass(core, workers, processor, items.data(), sizeof(void*), count, 0x7FFFFFFF, passjobs::BonePassThreads);
+            for (uint32_t i = 0; i < Items; i++)
+                if (counts[i] != (i < count ? 1 : 0)) return -1;
+            return submitted;
+        };
+        Check(helpers(Items, 12) == 7 && helpers(16, 12) == 7, "eight threads allowed: seven helpers for sixteen items or more");
+        Check(helpers(14, 12) == 6 && helpers(9, 12) == 3 && helpers(3, 12) == 2, "six helpers for fourteen items, three for nine, two for three");
+        Check(helpers(Items, 5) == 5, "never more helpers than workers");
         for (size_t stride : { size_t(16), size_t(24) })
         {
             for (auto& c : counts) c = 0;

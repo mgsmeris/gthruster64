@@ -210,6 +210,10 @@ public:
         lightmapAt_ = changeId_.load(std::memory_order_relaxed);
         knownVarsFound_ |= kLightmapHeld;
     }
+    // Whether what the material draws covers what is behind it, as SoftwareOcclusion::solid found it out: nullopt when that has to be asked
+    // again. Never kept for a sub-rectangle, whose page the question is about, or a material without its shader state.
+    std::optional<bool> heldSolid() const;
+    void noteSolid(bool solid);     // for a material that is drawReady()
     // Whether the published block has other values of $color and $alpha than the material.
     bool tintUnpublished() const;
     void reportTint() { changeId_.fetch_add(1, std::memory_order_relaxed); }
@@ -223,6 +227,8 @@ public:
     }
     // The pool the material's blocks are reused from (var_block.h), made on first use. Game thread.
     const std::shared_ptr<VarBlockPool>& blockPool();
+    // Whether the variable got a value after the material had the change id `changeId`. Only while there is a pool. Game thread.
+    bool varWrittenSince(size_t index, uint32_t changeId) const { return static_cast<int32_t>(varWrites_[index] - changeId) > 0; }
     size_t varCount() const { settle(); return vars_.size(); }
     MaterialVar* varAt(size_t index) const { return vars_[index].get(); }
     // For a material that only stands for the copies of another's vars (VarBlock): what its GetShaderParams returns.
@@ -400,8 +406,14 @@ private:
     MaterialVar* findOwnVar(std::string_view name) const;
     // A var every shader has, by its place in the parameter list; null while the material has no vars.
     MaterialVar* commonVar(size_t index) const;
+    // What GetAlphaModulation answers, bit by bit.
+    uint32_t alphaBits() const;
     void rebuildParamPointers();
     void closeBlockPool();
+    // The variable at `index` has another value: one with the change id `changeId`, or the next when no change was reported.
+    void noteVarWritten(size_t index, uint32_t changeId) {
+        if (index < varWrites_.size()) varWrites_[index] = changeId;
+    }
     // What the recorded draw this thread is executing reads instead of the material's own; null outside one. The game thread may be
     // changing, uncaching or loading the material meanwhile, so nothing else of it is read then.
     const DrawValues* recordedValues() const {
@@ -425,6 +437,11 @@ private:
     float modulation_[4] = {};                // $color, NaN while only $alpha is known, and $alpha
     uint8_t knownVarsFound_ = 0;
     static constexpr uint8_t kLightmapHeld = 0x80;   // a bit of knownVarsFound_: lightmapHeld_ is the draw $lightmap was written for at lightmapAt_
+    static constexpr uint8_t kSolidHeld = 0x40;      // another: solid_ was found at solidAt_, with the shader state solidState_ and $alpha at solidAlpha_
+    // $alpha is in the key by its value, as modulateUnreported moves it under the same change id.
+    bool solid_ = false;
+    uint32_t solidAt_ = 0, solidAlpha_ = 0;
+    uint64_t solidState_ = 0;
     // Whether somebody keeps what proxyUse answered, and how often such an answer may have changed.
     std::atomic<bool> proxiesAsked_{false};
     static inline std::atomic<uint32_t> s_proxyChanges{1};
@@ -444,7 +461,7 @@ private:
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     // Vars asked for by name very often: in vars_, once their bit in knownVarsFound_ is set; every change of vars_ clears the bits.
-    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };   // at most seven: kLightmapHeld is the eighth bit
+    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };   // at most six: kSolidHeld and kLightmapHeld are the other bits
     MaterialVar* knownVar(KnownVar which);
     MaterialVar* knownVars_[static_cast<size_t>(KnownVar::Count)] = {};
     std::string shaderOverride_;
@@ -472,6 +489,7 @@ private:
     float publishedTint_[4] = {};
     void readTint(float tint[4]) const;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
+    std::vector<uint32_t> varWrites_;   // while there is a pool, by variable: the change id its value came with (noteVarWritten)
     // A sub-rectangle's load job takes a reference on its page from a worker thread, while the game thread counts its own.
     std::atomic<int> refCount_{0};
     int artificialRefs_ = 0;

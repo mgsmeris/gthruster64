@@ -132,12 +132,13 @@ Closing the window also starts the normal game. If you do nothing, the game star
 
 The defaults are what I recommend, and most people never need to touch them. Use the **Settings** button, or edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on and `0` is off. Changes apply at the next start.
 
-The Settings screen has 35 checkboxes, grouped by the part of the game they change. Some set several keys at once; those keys are listed together. "Tested in game" means I have checked it in the running game. Everything else has only passed offline tests.
+The Settings screen has its checkboxes grouped by the part of the game they change. Some set several keys at once; those keys are listed together. "Tested in game" means I have checked it in the running game. Everything else has only passed offline tests.
 
 | Group | Checkbox | Keys | Default | Tested in game |
 |---|---|---|---|---|
 | Lua | LuaJIT 2.1 | `lua_vm` | On | Yes |
 | | Faster ents.GetAll and traces | `ents_getall`, `trace_results` | On | Not yet |
+| | Lighter script calls | `lua_c_calls` | On | Partly: not the polygon and field functions |
 | | Lua garbage collection thread | `gc_worker` | Off | Not yet |
 | Engine | More worker threads | `worker_pool` | On | Yes |
 | | Reuse large memory blocks | `large_block_allocator` | On | Yes |
@@ -153,6 +154,7 @@ The Settings screen has 35 checkboxes, grouped by the part of the game they chan
 | | Faster textures and materials | `texture_lowres`, `material_cache`, `image_resize` | On | Partly: `texture_lowres` yes |
 | | Use our materialsystem.dll | `mod_materialsystem` | Off | Yes, with the other DLLs |
 | | Faster text drawing | `vgui_glyph_lookup` | Off | Installs in game; not measured |
+| | Shorter freezes on new fonts | `vgui_font_cache` | On | Not yet |
 | Renderer | DirectX 12 | `shaderapi_d3d12`, `mod_shaderapi` | Off | Yes, unfinished |
 | | Finer mip levels | `gfx_mip_bias` | Off | Not yet |
 | | Anti-aliasing | `gfx_aa` | Off | Not yet |
@@ -165,9 +167,13 @@ The Settings screen has 35 checkboxes, grouped by the part of the game they chan
 | Models | Faster model building | `model_staging` | On | Yes |
 | | Face animation on the GPU | `gfx_gpu_flex` | Off | Yes, with our studiorender.dll |
 | | Use our studiorender.dll | `mod_studiorender` | Off | Yes, with the other DLLs |
-| Game | Threaded animation | `threaded_bones` | On | Yes |
+| Game | Threaded animation | `threaded_bones`, `pose_buffers` | On | Partly: `threaded_bones` yes |
 | | Faster lighting | `light_cache`, `light_styles`, `disp_shadows` | On | Partly: `light_cache` yes |
+| | Faster dynamic lights | `light_marks` | On | Not yet |
+| | Lighter server updates | `packet_delta_merge`, `packet_weapon_fields`, `packet_interp_time`, `packet_ammo_limits` | On | Not yet |
+| | Reuse entity baselines | `packet_baseline_blocks` | Off | Not yet |
 | | Faster physics math | `physics_isqrt` | On | Not yet |
+| | Faster entity updates | `client_value_history`, `client_nearest_player` | On | Not yet |
 | | Player model crash fix | `ik_lock_check` | On | Not yet |
 | | Lighter addon mounts | `model_refresh` | Off | Installs in game; not measured |
 | Reports | Extra log reports | `diag_jit`, `diag_file_opens`, `shadow_stats` | Off | They only write to the log, and slow the game |
@@ -191,6 +197,7 @@ These refine another setting and do nothing while that setting is off.
 | `shaderapi_texture_heaps` | `shaderapi_d3d12` | 1 | Textures share large blocks of graphics memory (faster loading) |
 | `gfx_aa_method` | `gfx_aa` | SMAA | The anti-aliasing method, by its name in the game's video options. Written by that page |
 | `gfx_view_distance` | `shaderapi_d3d12` | 0 | Render distance: `0` the map's own, `1` to `5` at least 8,000 to 32,000 units, `6` as far as the map reaches. Written by the game's video options |
+| `bone_pass_threads` | `pass_jobs`, `mod_datacache` | 1 | Bone setup uses up to eight threads instead of four |
 | `render_wait_idle`, `render_queue_idle`, `async_server_idle` | `engine_frame` | 0 | Let more of the game thread's waits do idle work. Off, because those waits can run other queued jobs |
 
 There is no separate anisotropic filtering switch any more. It follows the game's own **Filtering Mode** setting.
@@ -429,7 +436,7 @@ The module uses the least invasive technique that does the job:
 | Vtable slot swap | One pointer | `lookup_cache`, `large_block_allocator`, `loading_responsive` |
 | Import slot swap | One pointer in the import table | `loading_readahead`, `gc_worker` |
 | Call-site redirect | The target of one `call` | `texture_lowres`, `model_staging`, `pack_cache`, `image_resize` |
-| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `ik_lock_check`, `fast_profiler`, `vgui_glyph_lookup`, `model_refresh`, `prop_lighting_threads` |
+| Function replacement | A jump at the function's entry, often with a trampoline to the original | `light_cache`, `material_cache`, `ents_getall`, `trace_results`, `disp_shadows`, `physics_isqrt`, `threaded_bones`, `pose_buffers`, `ik_lock_check`, `fast_profiler`, `vgui_glyph_lookup`, `model_refresh`, `prop_lighting_threads` |
 | Export redirect | Jumps at export entries, or an export table entry | `lua_vm`, `shaderapi_d3d12` |
 | Instruction rewrite | A few bytes inside a function | `render_thread`, `threaded_bones` |
 
@@ -591,8 +598,12 @@ The allocator stays installed for the rest of the session, since the game holds 
 | Inverse square root ([physsqrt.h](native/physsqrt.h)) | A store-to-load stall, then 4 dependent Newton steps | `sqrtsd` and `divsd` |
 | Material lookup ([matcache.h](native/matcache.h)) | Normalises and interns the name on every call | Remembers which symbol a name maps to, then searches the live dictionary |
 | `ents.GetAll` ([entsgetall.h](native/entsgetall.h)) | A chain of virtual calls for each entity | Pushes the entity's registry reference directly |
+| Dynamic lights on the world ([lightmarks.h](native/engine/lightmarks.h)) | The engine walks its BSP tree for each light and frame, with cache misses at every node and surface | The same walk over a compact copy of the map: 34 to 40% less time offline with cold caches |
+| Values recorded for interpolation ([varhistory.h](native/engine/varhistory.h)) | Each entity, variable, history and value is waited for in memory, one after the other | Fetches the next entities' memory ahead: 38% less time offline at 80 frames per second, more at higher rates |
+| Nearest player ([nearestplayer.h](native/engine/nearestplayer.h)) | Up to eight virtual calls for each server slot, for each player | Reads the fields directly: 31 to 10 us for 26 players on 128 slots offline |
 | Trace results ([traceresult.h](native/traceresult.h)) | Fetches the result table again for each of about 23 fields | Pushes the table once |
 | Text drawing (`vgui_glyph_lookup`) | Character widths and glyphs found by tree searches per character | Cached answers inline: 1.4 to 3 times faster per character offline |
+| Text after `surface.CreateFont` ([fontcache.h](native/fontcache.h)) | Windows draws every character on the screen again | Kept pixels answer for characters drawn before: 99 to 6 ms for 1273 characters offline, uploads not counted |
 
 The results have to be the same, not merely close. The inverse square root is compared with the shipped function for every positive 32-bit float. The lighting code makes the same engine calls in the same order. Where a rewrite meets a case it doesn't cover, it calls the original function.
 

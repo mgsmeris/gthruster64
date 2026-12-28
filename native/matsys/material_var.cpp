@@ -175,8 +175,10 @@ void MaterialVar::keepTexture() {
 }
 
 void MaterialVar::dropKept() {
-    if (std::exchange(keepsTexture_, false)) asTexture(texture_)->DecrementReferenceCount();
-    if (std::exchange(keepsMaterial_, false)) material_->DecrementReferenceCount();
+    const bool texture = keepsTexture_, material = keepsMaterial_;
+    forgetKept();
+    if (texture) asTexture(texture_)->DecrementReferenceCount();
+    if (material) material_->DecrementReferenceCount();
 }
 
 void MaterialVar::takeName(const MaterialVar& source) {
@@ -247,7 +249,8 @@ void MaterialVar::storeString(const char* text) {
 }
 
 void MaterialVar::changed() {
-    if (owner_) owner_->ReportVarChanged(this);
+    if (isCopy_) written_->store(true, std::memory_order_relaxed);
+    else if (owner_) owner_->ReportVarChanged(this);
 }
 
 void SetTextureFallbacks(TextureFallbacks* fallbacks) { g_textureFallbacks.store(fallbacks, std::memory_order_release); }
@@ -280,7 +283,7 @@ bool MaterialVar::textureReflectivity(float& r, float& g, float& b) const {
 // names the environment cubemap answers with the context's local cubemap, and one with no texture with the error texture; stock
 // says so on the console, ten times at most for each case.
 ITexture* MaterialVar::GetTextureValue() {
-    if (owner_) owner_->Precache();
+    if (owner()) owner_->Precache();
     TextureFallbacks* fallbacks = g_textureFallbacks.load(std::memory_order_acquire);
     if (!fallbacks) return storedTexture();
     if (type() == MATERIAL_VAR_TYPE_TEXTURE) {
@@ -289,7 +292,7 @@ ITexture* MaterialVar::GetTextureValue() {
         if (underWarningLimit(g_invalidTextureWarnings)) Warn("Invalid texture value in CMaterialVar::GetTextureValue\n");
     } else if (underWarningLimit(g_notATextureWarnings)) {
         Warn("Requesting texture value from var \"%s\" which is not a texture value (material: %s)\n", GetName(),
-             owner_ ? owner_->GetName() : "NULL material");
+             owner() ? owner_->GetName() : "NULL material");
     }
     return fallbacks->errorTexture();
 }
@@ -455,7 +458,7 @@ void MaterialVar::SetTextureValue(ITexture* texture) {   // 0x27A80
     texture_ = texture;
     clearNumbers();
     setType(MATERIAL_VAR_TYPE_TEXTURE);
-    if (owner_) keepTexture();   // stock holds a reference (0x27B0F): the material the texture came with may go first
+    if (owner()) keepTexture();   // stock holds a reference (0x27B0F): the material the texture came with may go first
     changed();
 }
 
@@ -479,10 +482,10 @@ void MaterialVar::assignValue(const MaterialVar& source) {
 }
 
 IMaterial* MaterialVar::GetMaterialValue() {   // 0x26A50
-    if (owner_) owner_->Precache();
+    if (owner()) owner_->Precache();
     if (type() == MATERIAL_VAR_TYPE_MATERIAL) return material_;
     if (underWarningLimit(g_notAMaterialWarnings))
-        Warn("Requesting material value from var \"%s\" which is not a material value (material: %s)\n", GetName(), owner_ ? owner_->GetName() : "NULL material");
+        Warn("Requesting material value from var \"%s\" which is not a material value (material: %s)\n", GetName(), owner() ? owner_->GetName() : "NULL material");
     return nullptr;
 }
 

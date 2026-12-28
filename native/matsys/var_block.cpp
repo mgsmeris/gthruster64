@@ -42,21 +42,24 @@ VarBlockPool::~VarBlockPool() {
 }
 
 VarBlock* VarBlock::capture(Material& material, TextureServices& textures, bool withMaterials) {
+    const size_t count = material.varCount();   // first: it waits for a load, which may close the pool
     const std::shared_ptr<VarBlockPool>& pool = material.blockPool();
-    const size_t count = material.varCount();
+    const uint32_t changeId = material.GetChangeID();
     VarBlock* block = pool->take();
     if (block && block->size() != count) {
         pool->noteDeleted();
         delete block;
         block = nullptr;
     }
-    if (!block) {
+    const bool made = !block;
+    if (made) {
         pool->noteMade();
         block = new VarBlock(textures);
         block->vars_ = std::make_unique<MaterialVar[]>(count);
         block->pointers_.reserve(count);
         for (size_t index = 0; index < count; ++index) {
             block->vars_[index].takeName(*material.varAt(index));
+            block->vars_[index].reportWritesTo(block->written_);
             block->pointers_.push_back(&block->vars_[index]);
         }
     }
@@ -64,19 +67,33 @@ VarBlock* VarBlock::capture(Material& material, TextureServices& textures, bool 
     block->lastBuffer = ~0ull;
     block->home_ = pool;
     block->state_ = material.sharedRenderState();
-    for (size_t index = 0; index < count; ++index) {
+    const bool whole = made || block->written_.load(std::memory_order_relaxed);
+    for (size_t index = 0; index < count; ++index)
+        if (whole || material.varWrittenSince(index, block->filledAt_)) block->copyVar(index, *material.varAt(index));
+    block->written_.store(false, std::memory_order_relaxed);
+    block->filledAt_ = changeId;
+    for (const uint16_t index : block->holdingVars_) {
         MaterialVar& copy = block->vars_[index];
-        copy.assignValue(*material.varAt(index));
-        if (ITexture* texture = copy.storedTexture(); texture && texture != kLocalCubemapTexture) {
+        if (ITexture* texture = copy.storedTexture()) {
             textures.retain(texture);
             block->heldTextures_.push_back(texture);
+            continue;
         }
-        if (copy.storedMaterial()) {
-            if (withMaterials) block->holdMaterial(copy);
-            else copy.replaceMaterial(nullptr);
-        }
+        // What the copy showed in its last use has gone, and the other material's variables may have changed.
+        copy.replaceMaterial(withMaterials ? material.varAt(index)->storedMaterial() : nullptr);
+        if (withMaterials) block->holdMaterial(copy);
     }
     return block;
+}
+
+void VarBlock::copyVar(size_t index, const MaterialVar& source) {
+    vars_[index].assignValue(source);
+    ITexture* texture = source.storedTexture();
+    const bool holds = (texture && texture != kLocalCubemapTexture) || source.storedMaterial();
+    const auto at = std::lower_bound(holdingVars_.begin(), holdingVars_.end(), index);
+    const bool held = at != holdingVars_.end() && *at == index;
+    if (holds && !held) holdingVars_.insert(at, static_cast<uint16_t>(index));
+    else if (held && !holds) holdingVars_.erase(at);
 }
 
 // A material whose vars are not there leaves the copy without one, as a shader reads them unasked.

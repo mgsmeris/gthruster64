@@ -35,10 +35,10 @@ constexpr size_t QueryCall = 0x42B90D;                                          
 // thread of the process. A thread with no record that enters BeginFrameLocking (6200) finds the list empty,
 // ThreadSleep(1)s and tries again (62B8) until another thread ends its lock; nothing fails. The game thread
 // already holds a record during the threaded pass (client 208A18 locks, 208B61 calls ThreadedBoneSetup,
-// 208C87 unlocks), so its begin only counts. A pass therefore submits at most three helper jobs (RunPass),
+// 208C87 unlocks), so its begin only counts. A pass therefore submits at most three helper jobs (FrameLockThreads),
 // and passes run one at a time on the game thread: four records at most come from a pass, the caller's
 // among them. A record another thread holds (the render thread, say) can still make one helper wait.
-constexpr int MaxParticipants = 4;
+// Our own datacache.dll only counts there; with it the bone passes may use more threads (BonePassThreads).
 
 struct Pass
 {
@@ -75,6 +75,15 @@ struct Hook
     Stats stats = {};
 };
 Hook g_hooks[PassKinds];
+int g_threads[PassKinds] = { FrameLockThreads, FrameLockThreads, FrameLockThreads };
+
+// A thread beyond the first four is worth its wake only with two items to do.
+int HelperJobs(uint32_t count, int workers, int maxThreads, int threads)
+{
+    constexpr uint32_t ItemsPerExtraThread = 2;
+    const int worthwhile = std::max(FrameLockThreads, static_cast<int>(count / ItemsPerExtraThread));
+    return std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, std::min(threads, worthwhile) - 1 }));
+}
 
 // The replacement. Same arguments as the engine's: processor, items, count, thread limit, pool (unused).
 template <PassKind Kind, size_t Stride>
@@ -82,9 +91,13 @@ void ParallelProcessHook(const Processor* processor, void* items, uint32_t count
 {
     if (!count) return;
     Stats& stats = g_hooks[Kind].stats;
-    stats.jobs += static_cast<uint64_t>(RunPass(*g_core, g_workers, *processor, items, Stride, count, maxThreads));
+    LARGE_INTEGER start, end;
+    QueryPerformanceCounter(&start);
+    stats.jobs += static_cast<uint64_t>(RunPass(*g_core, g_workers, *processor, items, Stride, count, maxThreads, g_threads[Kind]));
+    QueryPerformanceCounter(&end);
     stats.passes++;
     stats.items += count;
+    stats.ticks += static_cast<uint64_t>(end.QuadPart - start.QuadPart);
 }
 
 const char* InstallHook(unsigned char* module, const G64Core* core, PassKind kind, size_t rva, const void* replacement)
@@ -118,11 +131,11 @@ const char* CheckPass(const unsigned char* module, const enginepatch::FunctionSi
 }
 }   // namespace
 
-int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads)
+int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads, int threads)
 {
     if (!count) return 0;
     Pass pass{ &processor, static_cast<char*>(items), stride, count };
-    const int jobs = std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, MaxParticipants - 1 }));
+    const int jobs = HelperJobs(count, workers, maxThreads, threads);
     G64Counter done{};
     for (int i = 0; i < jobs; i++) core.Submit(RunShare, &pass, G64_FRAME, &done);
     RunShare(&pass);                        // the calling thread takes a share too
@@ -151,10 +164,11 @@ const char* CheckQuerySites(const unsigned char* server)
     return server ? CheckPass(server, QueryPass, QueryLoop, QueryWorker, QueryCall) : "server.dll is not loaded";
 }
 
-const char* Install(unsigned char* client, const G64Core* core)
+const char* Install(unsigned char* client, const G64Core* core, int threads)
 {
     if (g_hooks[Bones].site) return "already installed";
     if (const char* why = CheckSites(client)) return why;
+    g_threads[Bones] = threads;
     return InstallHook(client, core, Bones, ParallelProcess.rva, reinterpret_cast<const void*>(&ParallelProcessHook<Bones, 8>));
 }
 

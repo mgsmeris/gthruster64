@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <string_view>
 
 #include "../sa12/gpu_passes.h"
@@ -36,6 +37,14 @@ extern "C" void Sa12SetSoftwareOcclusion(bool on) { g_softwareOcclusion = on; }
 bool SoftwareOcclusion::enabled() { return g_softwareOcclusion.load(std::memory_order_relaxed); }
 
 bool SoftwareOcclusion::solid(Material& material) {
+    if (const std::optional<bool> held = material.heldSolid()) return *held;
+    const bool ready = material.drawReady();     // else the question loads the material, which may change its shader half way
+    const bool found = findSolid(material);
+    if (ready) material.noteSolid(found);
+    return found;
+}
+
+bool SoftwareOcclusion::findSolid(Material& material) {
     // The shaders the world's brush faces use, which leave their vertices where they are. A material that is not one of them (water,
     // sky, a replacement a script made) covers nothing.
     const std::string_view shader = material.GetShaderName();
@@ -82,7 +91,7 @@ void SoftwareOcclusion::beginView(const QueuedRenderContext& context) {
         counts_.rested++;
         return;
     }
-    waited_ = meshesLeftOut_ = false;
+    waited_ = asked_ = meshesLeftOut_ = false;
     verticesCopied_ = 0;
     hidden_ = 0;
     waitedMicroseconds_ = 0.0;
@@ -95,6 +104,7 @@ void SoftwareOcclusion::beginView(const QueuedRenderContext& context) {
 void SoftwareOcclusion::endView() {
     if (!scheduled_) return;
     scheduled_ = false;
+    if (asked_ && !waited_) schedule_.viewWithoutWait(ready_.load(std::memory_order_acquire) && readyAt_ - askedAt_ < kLongestWait);
     schedule_.endView(hidden_, waitedMicroseconds_, !meshesLeftOut_ && allLearnt_.load(std::memory_order_relaxed), Clock::now());
 }
 
@@ -140,6 +150,7 @@ void SoftwareOcclusion::makeGrid(void* self) {
     const Clock::time_point start = Clock::now();
     occlusion.rasteriser_.rasterise(occlusion.view_, occlusion.runner_, occlusion.grid_);
     occlusion.gridNanoseconds_.store(nanosecondsSince(start), std::memory_order_relaxed);
+    occlusion.readyAt_ = Clock::now();
     occlusion.ready_.store(true, std::memory_order_release);
     occlusion.view_.draws.clear();      // the meshes may go
     if (!occlusion.rasteriser_.hasUnknown()) {
@@ -176,22 +187,22 @@ SoftwareOcclusion::Answer SoftwareOcclusion::test(const QueuedRenderContext& con
 
 bool SoftwareOcclusion::waitForGrid() {
     if (ready_.load(std::memory_order_acquire)) return true;
-    if (waited_ || !schedule_.mayWait()) return false;
+    if (asked_) return false;
+    asked_ = true;
+    askedAt_ = Clock::now();
+    if (!schedule_.mayWait()) return false;
     waited_ = true;
     counts_.waited++;
-    const Clock::time_point start = Clock::now();
     bool ready = false;
-    while (!ready && Clock::now() - start < kLongestWait) {
+    while (!ready && Clock::now() - askedAt_ < kLongestWait) {
         _mm_pause();
         ready = ready_.load(std::memory_order_acquire);
     }
-    const uint64_t nanoseconds = nanosecondsSince(start);
+    const uint64_t nanoseconds = nanosecondsSince(askedAt_);
     counts_.waitNanoseconds += nanoseconds;
     waitedMicroseconds_ = static_cast<double>(nanoseconds) / 1e3;
-    if (!ready) {
-        counts_.ranOut++;
-        schedule_.waitRanOut();
-    }
+    counts_.ranOut += !ready;
+    schedule_.waitEnded(ready);
     return ready;
 }
 

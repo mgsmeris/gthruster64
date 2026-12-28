@@ -214,6 +214,10 @@ public:
     }
     // Game thread: memory valid until the frame has been executed.
     virtual void* allocFrameData(size_t bytes, size_t alignment) = 0;
+    // Game thread: a number that stays for as long as what is recorded goes into the same buffer. A draw recorded under the number
+    // allocFrameData gave a block under is executed before the block's memory is used again; after a change that is only sure of the
+    // memory a draw allocates itself. 0: the front cannot tell.
+    virtual uint64_t frameDataSerial() const { return 0; }
     // Any thread.
     virtual SubStream* openSubStream(OrderedSlot slot) = 0;
     virtual void closeSubStream(SubStream* stream) = 0;

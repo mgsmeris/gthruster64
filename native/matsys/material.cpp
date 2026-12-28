@@ -1,6 +1,7 @@
 #include "material.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -167,6 +168,27 @@ void Material::readTint(float tint[4]) const {
     tint[3] = alpha ? alpha->m_VecVal[0] : 1.0f;
 }
 
+uint32_t Material::alphaBits() const {
+    const MaterialVar* alpha = commonVar(kAlphaVar);
+    return std::bit_cast<uint32_t>(alpha && alpha->IsDefined() ? alpha->GetFloatValueInternal() : 1.0f);
+}
+
+std::optional<bool> Material::heldSolid() const {
+    if (!(knownVarsFound_ & kSolidHeld) || solidAt_ != changeId_.load(std::memory_order_relaxed) || solidState_ != renderState_.serial() || loadPending())
+        return std::nullopt;
+    if (solidAlpha_ != alphaBits()) return std::nullopt;    // read last: a load job may be making the variables anew
+    return solid_;
+}
+
+void Material::noteSolid(bool solid) {
+    if (page_ || !renderState_) return;
+    solid_ = solid;
+    solidAt_ = changeId_.load(std::memory_order_relaxed);
+    solidState_ = renderState_.serial();
+    solidAlpha_ = alphaBits();
+    knownVarsFound_ |= kSolidHeld;
+}
+
 bool Material::tintUnpublished() const {
     if (!tintMoved_) return false;
     float now[4];
@@ -179,9 +201,16 @@ void Material::modulateUnreported(const float* color, float alpha) {
     MaterialVar* alphaVar = commonVar(kAlphaVar);
     MaterialVar* colorVar = commonVar(kColorVar);
     if (!alphaVar || !colorVar) return;
-    if (alphaVar->storeFloat(alpha)) tintMoved_ = true;
-    if (color && colorVar->storeVector(color, 3)) tintMoved_ = true;
     const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
+    // A block made at this change id may have the old values: the write counts for the next one.
+    if (alphaVar->storeFloat(alpha)) {
+        tintMoved_ = true;
+        noteVarWritten(kAlphaVar, changeId + 1);
+    }
+    if (color && colorVar->storeVector(color, 3)) {
+        tintMoved_ = true;
+        noteVarWritten(kColorVar, changeId + 1);
+    }
     if (color) std::copy(color, color + 3, modulation_);
     else if (modulationAt_ != changeId) std::fill(modulation_, modulation_ + 3, std::numeric_limits<float>::quiet_NaN());
     modulation_[3] = alpha;
@@ -189,7 +218,10 @@ void Material::modulateUnreported(const float* color, float alpha) {
 }
 
 const std::shared_ptr<VarBlockPool>& Material::blockPool() {
-    if (!blockPool_) blockPool_ = std::make_shared<VarBlockPool>();
+    if (!blockPool_) {
+        blockPool_ = std::make_shared<VarBlockPool>();
+        varWrites_.assign(vars_.size(), changeId_.load(std::memory_order_relaxed));
+    }
     return blockPool_;
 }
 
@@ -198,6 +230,7 @@ void Material::closeBlockPool() {
     if (!blockPool_) return;
     blockPool_->close();
     blockPool_.reset();
+    varWrites_.clear();
 }
 
 Material::Material(MaterialDict& dict, std::string name, std::string textureGroup, bool manual)
@@ -297,6 +330,7 @@ void Material::load() {
 
 MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
     var->setOwner(varOwner_);
+    var->setIndex(vars_.size());
     closeBlockPool();
     vars_.push_back(std::move(var));
     knownVarsFound_ = 0;
@@ -417,6 +451,7 @@ void Material::readKeys(uint32_t section, bool over, KeysRead& read) {
         if (over) read.over[index] = 1;
         if (known) {
             var->setOwner(varOwner_);
+            var->setIndex(index);
             vars_[index] = std::move(var);
         } else {
             addVar(std::move(var));
@@ -1275,7 +1310,9 @@ bool Material::NeedsFixedFunctionFlashlight() const {
 }
 void Material::ReportVarChanged(IMaterialVar* var) {
     if (page_) return page_->ReportVarChanged(var);
-    changeId_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t changeId = changeId_.fetch_add(1, std::memory_order_relaxed) + 1;
+    // A sub-rectangle reports its own variables to its page, whose list they are not in.
+    if (auto* changed = static_cast<MaterialVar*>(var); changed && changed->GetOwningMaterial() == this) noteVarWritten(changed->index(), changeId);
     const uint32_t watch = s_varWatch.load(std::memory_order_relaxed);
     if (!watch || t_loading || s_varWatchThread.load(std::memory_order_relaxed) != std::this_thread::get_id()) return;
     if (varsChangedFor_ != watch) {

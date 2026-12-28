@@ -46,7 +46,9 @@ static HMODULE g_stock;
 #include "gcport.h"
 #include "gcstab.h"
 #include "gcworkertest.h"
+#include "luaapitest.h"
 #include "pairsorder.h"
+#include "stitchtest.h"
 
 static bool StockVm(Vm& vm)
 {
@@ -90,6 +92,15 @@ static std::string Run(const Vm& vm, const char* chunk)
 // Syntax GMod adds to Lua, and the edges around it. Booleans are returned through
 // tostring() so both VMs print them the same way.
 static const char* const Cases[] = {
+    // slots without a name of the script's: loop state, temporaries, varargs, C functions, another thread
+    "local o = {} local a, b = 1, 'x' for i = 1, 2 do for k, v in pairs({5}) do for s = -3, 14 do local r = {debug.getlocal(1, s)} o[#o + 1] = s .. ':' .. select('#', debug.getlocal(1, s)) .. tostring(r[1]) end end end return table.concat(o, ' ')",
+    "local function f(p, ...) local o = {} for s = -3, 10 do local n, v = debug.getlocal(1, s) o[#o + 1] = s .. ':' .. select('#', debug.getlocal(1, s)) .. tostring(n) .. (type(v) == 'table' and 'table' or tostring(n and v)) end return table.concat(o, ' ') end return f(1, 'v1', 'v2')",
+    "local o = {} local t = setmetatable({}, {__index = function(_, k) for l = 1, 3 do for s = 1, 8 do o[#o + 1] = l .. '.' .. s .. tostring((debug.getlocal(l, s))) end end return 3 end}) local x = t.key + 1 return table.concat(o, ' ')",
+    "local o = {} table.sort({2, 1}, function(a, b) if #o == 0 then for l = 1, 3 do for s = 1, 6 do o[#o + 1] = l .. '.' .. s .. tostring((debug.getlocal(l, s))) end end end return a < b end) return table.concat(o, ' ')",
+    "local c = coroutine.create(function(a) local b = 2 for i = 1, 3 do coroutine.yield() end end) coroutine.resume(c, 1) local o = {} for l = 0, 1 do for s = -2, 8 do local n, v = debug.getlocal(c, l, s) o[#o + 1] = l .. '.' .. s .. ':' .. select('#', debug.getlocal(c, l, s)) .. tostring(n) .. tostring(n and v) end end return table.concat(o, ' ')",
+    "local o = {} for i = 1, 1 do local z = 0 for s = -2, 12 do o[#o + 1] = s .. ':' .. select('#', debug.setlocal(1, 50 + s, 1)) end end return table.concat(o, ' ')",
+    "local c = coroutine.create(function(a, ...) local b = 2 for i = 1, 3 do coroutine.yield() end end) coroutine.resume(c, 1, 7) local o = {} for s = -2, 8 do o[#o + 1] = s .. ':' .. tostring(debug.setlocal(c, 1, s, 1)) end return table.concat(o, ' ')",
+    "local o = {} local function f(a, b) local c end for s = -1, 5 do o[#o + 1] = select('#', debug.getlocal(f, s)) .. tostring(debug.getlocal(f, s)) end return table.concat(o, ' ')",
     // what each library contains (names and types), so nothing GMod added or removed is missed
     "local k = {} for n, v in pairs(_G) do if type(n) == 'string' then k[#k + 1] = n .. ':' .. type(v) end end table.sort(k) return #k, table.concat(k, ' ')",
     "local k = {} for n, v in pairs(string) do if type(n) == 'string' then k[#k + 1] = n .. ':' .. type(v) end end table.sort(k) return #k, table.concat(k, ' ')",
@@ -404,6 +415,8 @@ int wmain(int argc, wchar_t** argv)
     }
     printf("vmdiff: %d of %d cases differ\n", diff, n);
     diff += pairsorder::Test(stock, fresh);
+    diff += luaapitest::Test(g_stock);
+    diff += stitchtest::Test();
     diff += gcport::Test(g_stock);
     diff += gcstab::Test(g_stock);
     diff += gcworkertest::Test(200000);

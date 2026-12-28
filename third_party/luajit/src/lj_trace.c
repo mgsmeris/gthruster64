@@ -297,6 +297,9 @@ int lj_trace_flushall(lua_State *L)
 	trace_flushroot(J, T);
       lj_gdbjit_deltrace(J, T);
       T->traceno = T->link = 0;  /* Blacklist the link for cont_stitch. */
+#if LJ_GC64
+      T->gmod_next = NULL;  /* A frame may still hold T: its mcode goes, too. */
+#endif
       setgcrefnull(J->trace[i]);
     }
   }
@@ -595,6 +598,7 @@ static void trace_stop(jit_State *J)
   GCproto *pt = &gcref(J->cur.startpt)->pt;
   TraceNo traceno = J->cur.traceno;
   GCtrace *T = J->curfinal;
+  GCtrace *stitched = NULL;  /* Previous trace, if this one is stitched to it. */
 
   switch (op) {
   case BC_FORL:
@@ -639,7 +643,8 @@ static void trace_stop(jit_State *J)
   case BC_CALL:
   case BC_ITERC:
     /* Trace stitching: patch link of previous trace. */
-    traceref(J, J->exitno)->link = traceno;
+    stitched = traceref(J, J->exitno);
+    stitched->link = traceno;
     break;
 #if LUAJIT_GMOD
   /* gthruster64: stitched after a C metamethod (lj_ffrecord.c). */
@@ -649,7 +654,8 @@ static void trace_stop(jit_State *J)
   case BC_ADDNV: case BC_SUBNV: case BC_MULNV: case BC_DIVNV: case BC_MODNV:
   case BC_ADDVV: case BC_SUBVV: case BC_MULVV: case BC_DIVVV: case BC_MODVV:
   case BC_POW: case BC_UNM: case BC_LEN:
-    traceref(J, J->exitno)->link = traceno;
+    stitched = traceref(J, J->exitno);
+    stitched->link = traceno;
     break;
 #endif
   default:
@@ -664,6 +670,12 @@ static void trace_stop(jit_State *J)
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
   trace_save(J, T);
+#if LJ_GC64
+  if (stitched) {  /* Only now can T be entered. The link keeps T alive. */
+    stitched->gmod_nextmres = T->gmod_mres;
+    stitched->gmod_next = T->mcode;
+  }
+#endif
 #if LUAJIT_GMOD
   gmod_cost_tracenew(J2G(J), T);
 #endif

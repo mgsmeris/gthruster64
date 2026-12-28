@@ -56,6 +56,7 @@
 #include "shadowstat.h"
 #include "dispshadow.h"
 #include "modelrefresh.h"
+#include "fontcache.h"
 #include "glyphlookup.h"
 #include "lightcache.h"
 #include "propambient.h"
@@ -64,6 +65,12 @@
 #include "physsqrt.h"
 #include "engine/longframe.h"
 #include "engine/packets.h"
+#include "engine/deltamerge.h"
+#include "engine/interptime.h"
+#include "engine/nearestplayer.h"
+#include "engine/varhistory.h"
+#include "engine/lightmarks.h"
+#include "engine/weaponfields.h"
 #include "matcache.h"
 #include "memstat.h"
 #include "entsgetall.h"
@@ -810,7 +817,19 @@ static void LogRenderWait()
 }
 
 #include "engine/passjobs.h"
+#include "engine/boxcorners.h"
 static unsigned char* g_passJobsAt;   // client base while installed
+// How many threads a bone pass may use: more than the game's four frame locks only when no thread asks for one, and when the box
+// corners the IK traces read are no longer shared.
+static int ThreadsForBonePasses()
+{
+    if (!OptionOn("bone_pass_threads")) return passjobs::FrameLockThreads;
+    auto engine = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    const char* why = StockModule(L"datacache.dll") ? "the game's datacache.dll has four frame locks" : !engine ? "engine.dll not loaded" : boxcorners::Install(engine);
+    if (!why) return passjobs::BonePassThreads;
+    Log("pass jobs: bone passes keep to %d threads (%s)", passjobs::FrameLockThreads, why);
+    return passjobs::FrameLockThreads;
+}
 static void InstallPassJobsOnce()   // game thread, between frames: no pass is running
 {
     static bool tried;
@@ -819,23 +838,28 @@ static void InstallPassJobsOnce()   // game thread, between frames: no pass is r
     if (!cl) return;   // client.dll comes with the first map: try again then
     tried = true;
     const G64Core* core = g_core.load(std::memory_order_acquire);
-    const char* why = passjobs::Install(cl, core);
-    if (why) { Log("pass jobs: not installed (%s)", why); return; }
+    const int threads = ThreadsForBonePasses();
+    const char* why = passjobs::Install(cl, core, threads);
+    if (why) { boxcorners::Remove(); Log("pass jobs: not installed (%s)", why); return; }
     g_passJobsAt = cl;
-    Log("pass jobs: the client's bone passes run as jobs of the shared scheduler");
+    Log("pass jobs: the client's bone passes run as jobs of the shared scheduler, on %d threads at most", threads);
 }
 static void RemovePassJobs()   // game thread, between frames
 {
     if (!g_passJobsAt) return;
     passjobs::Remove(passjobs::Bones);
+    if (const char* why = boxcorners::Remove()) Log("pass jobs: the box corners' function was not restored (%s)", why);
     g_passJobsAt = nullptr;
 }
 static void LogPassJobs()
 {
     if (!g_passJobsAt) return;
     const passjobs::Stats st = passjobs::ReadStats(passjobs::Bones);
-    if (st.passes) Log("pass jobs: %llu passes, %llu items, %llu jobs submitted",
-                       static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs));
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    if (st.passes) Log("pass jobs: %llu passes, %llu items, %llu jobs submitted, %.1f us per pass",
+                       static_cast<unsigned long long>(st.passes), static_cast<unsigned long long>(st.items), static_cast<unsigned long long>(st.jobs),
+                       static_cast<double>(st.ticks) * 1e6 / static_cast<double>(frequency.QuadPart) / static_cast<double>(st.passes));
 }
 
 // The particle simulation and the server's query cache, as jobs too: the engine makes a kernel event per helper of each pass.
@@ -1343,12 +1367,22 @@ static bool VprofResolve()
     return true;
 }
 
+static VOID CALLBACK OnModuleNotice(ULONG reason, const void*, void*)
+{
+    constexpr ULONG Unloading = 2;      // LDR_DLL_NOTIFICATION_REASON_UNLOADED: sent while the module is still mapped
+    if (reason == Unloading) vprofrec::BeforeUnload();
+}
+
 // Option fast_profiler=1 (vprofrec.h): our own recording behind tier0's profiler entry points.
 // Game thread. With the profiler off nothing is inside those functions. With it on for somebody else, the game thread is not inside
 // them here, and other threads leave them at once (they are not the profiler's target); from the next outermost scope on both record.
 static void InstallVprofRec()
 {
     if (!OptionOn("fast_profiler") && !sessionmodule::Wanted()) return;
+    static void* notices;
+    using Register = LONG(NTAPI*)(ULONG, decltype(&OnModuleNotice), void*, void**);
+    if (const auto reg = reinterpret_cast<Register>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification")); reg && !notices)
+        reg(0, OnModuleNotice, nullptr, &notices);
     static unsigned char* mem;
     HMODULE t0 = GetModuleHandleW(L"tier0.dll");
     if (!mem) mem = AllocNear(reinterpret_cast<unsigned char*>(t0), vprofrec::StubSize);
@@ -2153,6 +2187,25 @@ static void RemoveBones()   // game thread, between frames: no threaded pass is 
     g_bonesAt = nullptr;
 }
 
+// The scratch arrays of bone setup (engine/posebuffers.h): each thread keeps the ones it returned.
+#include "engine/posebuffers.h"
+static void InstallPoseBuffersOnce()   // game thread, between frames: no bone setup is running
+{
+    static bool tried;
+    if (tried || !OptionOn("pose_buffers")) return;
+    auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (!cl) return;   // client.dll comes with the first map: try again then
+    tried = true;
+    const char* why = posebuffers::Install(cl);
+    if (why) Log("pose buffers: not installed (%s)", why);
+    else Log("pose buffers: each thread keeps its scratch arrays for bone setup");
+}
+
+static void RemovePoseBuffers()   // game thread, between frames: no bone setup is running
+{
+    if (const char* why = posebuffers::Remove()) Log("pose buffers: a function was not restored (%s)", why);
+}
+
 static void LogBones()
 {
     if (!g_bonesAt) return;
@@ -2398,6 +2451,37 @@ static void RemoveGlyphLookup()
     g_glyphLookupAt = nullptr;
 }
 
+// Font cache (fontcache.h): characters Windows drew once are not drawn again after surface.CreateFont emptied the glyph cache.
+static bool g_fontCacheOn;
+
+static void InstallFontCacheOnce()   // game thread, between frames: no text is being drawn
+{
+    static bool tried;
+    if (tried || !OptionOn("vgui_font_cache")) return;
+    tried = true;
+    const auto surface = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vguimatsurface.dll"));
+    const auto vgui = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vgui2.dll"));
+    const char* why = surface && vgui ? fontcache::CheckSite(surface, vgui) : "vguimatsurface.dll or vgui2.dll not loaded";
+    if (!why) why = fontcache::Hook(surface, vgui);
+    if (why) { Log("font cache: not installed (%s)", why); return; }
+    g_fontCacheOn = true;
+    Log("font cache: the pixels of drawn characters are kept when surface.CreateFont empties the glyph cache");
+}
+
+static void RemoveFontCache()
+{
+    if (!g_fontCacheOn) return;
+    if (const char* why = fontcache::Unhook()) Log("font cache: not all restored (%s)", why);
+    g_fontCacheOn = false;
+}
+
+static void LogFontCache()
+{
+    if (!g_fontCacheOn) return;
+    Log("font cache: %llu characters drawn by Windows, %llu answered with kept pixels, %.1f MB kept", static_cast<unsigned long long>(fontcache::g_report.drawn.load()),
+        static_cast<unsigned long long>(fontcache::g_report.repeated.load()), static_cast<double>(fontcache::g_report.bytes.load()) / (1024.0 * 1024.0));
+}
+
 // Option spawn_menu=1. Panel depths (panelorder.h): a panel is found among its siblings without a virtual call for each.
 static unsigned char* g_panelOrderAt;   // vgui2 base while installed
 
@@ -2595,10 +2679,10 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
     Log("light cache: static lighting rewritten (lights the entry cannot see are skipped inline, same calls for the rest)");
 }
 
-// Work the client repeats for every update packet (engine/packets.h).
+// Work the client repeats for every update packet and every entity in it (engine/packets.h, deltamerge.h, interptime.h, weaponfields.h).
 static void InstallPacketsOnce()   // game thread, between frames: no packet is being read
 {
-    static bool copiesTried, limitsTried;
+    static bool copiesTried, mergeTried, limitsTried, interpTried, fieldsTried;
     if (!copiesTried && OptionOn("packet_baseline_blocks"))
     {
         copiesTried = true;
@@ -2606,6 +2690,14 @@ static void InstallPacketsOnce()   // game thread, between frames: no packet is 
         const char* why = en ? packets::InstallCopy(en) : "engine.dll not loaded";
         if (why) Log("packets: entity baseline copies not rewritten (%s)", why);
         else Log("packets: entity baseline copies keep a block that has the right size");
+    }
+    if (!mergeTried && OptionOn("packet_delta_merge"))
+    {
+        mergeTried = true;
+        auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+        const char* why = en ? deltamerge::Install(en) : "engine.dll not loaded";
+        if (why) Log("packets: merges of baselines and changes not rewritten (%s)", why);
+        else Log("packets: baselines and changes are merged in runs of properties");
     }
     if (!limitsTried && OptionOn("packet_ammo_limits"))
     {
@@ -2616,12 +2708,59 @@ static void InstallPacketsOnce()   // game thread, between frames: no packet is 
         if (why) Log("packets: ammunition limits not rewritten (%s)", why);
         else Log("packets: ammunition limits read gmod_maxammo once per question");
     }
+    if (!interpTried && OptionOn("packet_interp_time"))
+    {
+        auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+        if (!cl) return;
+        interpTried = true;
+        const char* why = interptime::Install(cl);
+        if (why) Log("packets: interpolation time not rewritten (%s)", why);
+        else Log("packets: the interpolation time is worked out without the CRT's number parser");
+    }
+    if (!fieldsTried && OptionOn("packet_weapon_fields"))   // before InstallLuaCallsOnce: it replaces functions checked here
+    {
+        auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+        HMODULE lua = GetModuleHandleW(L"lua_shared.dll");
+        if (!cl || !lua) return;
+        fieldsTried = true;
+        const char* why = weaponfields::Install(cl, lua);
+        if (why) Log("packets: fields of scripted weapons not rewritten (%s)", why);
+        else Log("packets: fields of scripted weapons are read in one go");
+    }
 }
 
 static void RemovePackets()
 {
-    for (packets::Replacement* patch : { &packets::g_copyPatch, &packets::g_carryPatch })
+    for (enginepatch::Replacement* patch : { &packets::g_copyPatch, &packets::g_carryPatch })
         if (const char* why = patch->Remove()) Log("packets: a function was not restored (%s)", why);
+    for (const char* why : { deltamerge::g_patch.Remove(), interptime::Remove(), weaponfields::Remove() })
+        if (why) Log("packets: a function was not restored (%s)", why);
+}
+
+// Walks of the client over its entities each frame: the values recorded for interpolation (engine/varhistory.h) and the search of
+// each player for one near it (engine/nearestplayer.h).
+static void InstallEntityWalksOnce()   // game thread, between frames: no entity is being updated
+{
+    static bool tried;
+    const auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (tried || !cl) return;
+    tried = true;
+    if (OptionOn("client_value_history"))
+    {
+        if (const char* why = varhistory::Install(cl)) Log("entity walks: recording of values for interpolation not rewritten (%s)", why);
+        else Log("entity walks: values for interpolation are recorded with the next entities' memory fetched ahead");
+    }
+    if (OptionOn("client_nearest_player"))
+    {
+        if (const char* why = nearestplayer::Install(cl)) Log("entity walks: search for the nearest player not rewritten (%s)", why);
+        else Log("entity walks: players find the one near them without virtual calls");
+    }
+}
+
+static void RemoveEntityWalks()
+{
+    for (const char* why : { varhistory::Remove(), nearestplayer::g_patch.Remove() })
+        if (why) Log("entity walks: a function was not restored (%s)", why);
 }
 
 // World and decal batches (fullbatches.h): a full batch list is drawn and continued instead of the rest being left out.
@@ -2720,6 +2859,34 @@ static void RemoveLightStyles()
     if (!g_lightStylesAt) return;
     lightstyles::Unhook(g_lightStylesAt);
     g_lightStylesAt = nullptr;
+}
+
+// The surfaces of the world each dynamic light reaches (engine/lightmarks.h), marked before every view.
+static void InstallLightMarksOnce()   // game thread, between frames: no light is being marked and no map loaded
+{
+    static bool tried;
+    if (tried || !OptionOn("light_marks")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = en ? lightmarks::Install(en) : "engine.dll not loaded") Log("light marks: not rewritten (%s)", why);
+    else Log("light marks: dynamic lights find the surfaces they reach in a copy of the map made for it (1 walk in %u is compared with the engine's)", lightmarks::CheckInterval);
+}
+
+static void RemoveLightMarks()
+{
+    if (const char* why = lightmarks::Remove()) Log("light marks: not all restored (%s)", why);
+}
+
+static void LogLightMarks()
+{
+    if (!lightmarks::g_walkPatch.Installed()) return;
+    if (lightmarks::g_differs) { Log("light marks: the engine's walk is used, as the copy of the map did not match it"); return; }
+    if (lightmarks::g_refused) { Log("light marks: the engine's walk is used on this map (%s)", lightmarks::g_refused); return; }
+    const lightmarks::Report r = lightmarks::g_report;
+    lightmarks::g_report = {};
+    if (r.walks == r.checked) return;
+    Log("light marks: %llu walks, %.0f%% of them for a light that has not changed since its last, %.1f us and %.0f surfaces each; %llu compared with the engine's, no difference",
+        r.walks, 100.0 * r.standing / r.walks, r.ticks / g_tscMs * 1000.0 / (r.walks - r.checked), double(r.marked) / r.walks, r.checked);
 }
 
 // Static prop ambient lighting (propambient.h): the sample rays of each light cache entry traced on pool threads while
@@ -2867,7 +3034,7 @@ static void RemoveTraceResult()
     g_traceResultAt = nullptr;
 }
 
-// The C functions Lua calls most (luac_calls.h): argument, field and entity helpers, Vector.__index.
+// The C functions Lua calls most (luac_calls.h): argument, field and entity helpers, Vector.__index, surface.DrawPoly.
 static int g_luaCallsOn;   // how many are hooked
 
 static void InstallLuaCallsOnce()   // game thread, between frames: no Lua call is running
@@ -3202,12 +3369,14 @@ static void RunTasks(lua_State* main)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallPoseBuffersOnce();
         InstallIkGuardOnce();
         InstallFarViewOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallFontCacheOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
         InstallSteamProgressOnce();
@@ -3215,12 +3384,14 @@ static void RunTasks(lua_State* main)
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallLightMarksOnce();
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallPacketsOnce();
+        InstallEntityWalksOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
@@ -3239,11 +3410,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogFontCache(); LogLightMarks();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemovePoseBuffers(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveFontCache(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveLightMarks(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveEntityWalks(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3275,12 +3446,14 @@ extern "C" void PcallPre(lua_State* L)
         InstallMeshStageOnce();
         InstallRenderThreadOnce();
         InstallBonesOnce();
+        InstallPoseBuffersOnce();
         InstallIkGuardOnce();
         InstallFarViewOnce();
         InstallShadowStatOnce();
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallFontCacheOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
         InstallSteamProgressOnce();
@@ -3288,12 +3461,14 @@ extern "C" void PcallPre(lua_State* L)
         InstallTranslucencyOnce();
         InstallLightCacheOnce();
         InstallLightStylesOnce();
+        InstallLightMarksOnce();
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallPacketsOnce();
+        InstallEntityWalksOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
         InstallTraceResultOnce();
@@ -4001,12 +4176,15 @@ R"(  |___/)",
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_modelRefreshAt != nullptr, "model refresh", "addon mounts reload only the entities that need it" },
         { g_glyphLookupAt != nullptr, "glyph lookups", "cached text characters answered inline" },
+        { g_fontCacheOn, "font cache", "a new font does not have all text drawn again" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
+        { lightmarks::g_walkPatch.Installed(), "light marks", "dynamic lights find their surfaces in fewer steps" },
         { g_fullBatchesAt != nullptr, "full batches", "world and decals drawn in full, however many" },
         { g_propDrawAt != nullptr, "static props", "hidden props cost nothing, the others less" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
-        { packets::g_copyPatch.Installed() || packets::g_carryPatch.Installed(), "server updates", "less repeated work per packet" },
+        { packets::g_copyPatch.Installed() || packets::g_carryPatch.Installed() || deltamerge::g_patch.Installed() || interptime::g_timePatch.Installed() || weaponfields::g_readPatch.Installed(),
+          "server updates", "less repeated work per packet and entity" },
         { g_matCacheAt != nullptr, "material lookup",       "found names skip the string work", ourMaterialSystem },
         { g_entsGetAllAt != nullptr, "ents.GetAll", "entity table built without the push chain" },
         { g_traceResultAt != nullptr, "trace results", "util.Trace* result tables filled directly" },

@@ -2403,12 +2403,23 @@ static void build_subroutines(BuildCtx *ctx)
   |->cont_stitch_link:			// gthruster64: shared with cont_stitchra/nop.
   |  test TRACE:ITYPE, TRACE:ITYPE
   |  jz ->cont_nop
+  |  mov RD, TRACE:ITYPE->gmod_next
+  |  test RD, RD
+  |  jz >5
+  |  // gthruster64: a trace stitched before a *M instruction runs only
+  |  // with the number of results it was recorded for (lj_record.c).
+  |  mov RBd, TRACE:ITYPE->gmod_nextmres
+  |  test RBd, RBd
+  |  jz ->vm_entermcode
+  |  cmp RBd, MULTRES
+  |  je ->vm_entermcode
+  |  jmp ->cont_nop
+  |
+  |5:  // gthruster64: not stitched yet, flushed or blacklisted.
   |  movzx RBd, word TRACE:ITYPE->traceno
   |  movzx RDd, word TRACE:ITYPE->link
   |  cmp RDd, RBd
   |  je ->cont_nop			// Blacklisted.
-  |  test RDd, RDd
-  |  jne >7				// Jump to stitched trace.
   |
   |  // Stitch a new trace to the previous trace.
   |  mov [DISPATCH+DISPATCH_J(exitno)], RB
@@ -2420,19 +2431,6 @@ static void build_subroutines(BuildCtx *ctx)
   |  call extern lj_dispatch_stitch	// (jit_State *J, const BCIns *pc)
   |  mov BASE, L:RB->base
   |  jmp ->cont_nop
-  |
-  |7:  // gthruster64: a trace stitched before a *M instruction runs only
-  |  // with the number of results it was recorded for (lj_record.c).
-  |  mov RA, [DISPATCH+DISPATCH_J(trace)]
-  |  mov TRACE:RA, [RA+RD*8]
-  |  test TRACE:RA, TRACE:RA
-  |  jz ->cont_nop
-  |  mov RBd, TRACE:RA->gmod_mres
-  |  test RBd, RBd
-  |  jz =>BC_JLOOP
-  |  cmp RBd, MULTRES
-  |  jne ->cont_nop
-  |  jmp =>BC_JLOOP
   |
   |9:  // Fill up results with nil.
   |  mov aword [RA], LJ_TNIL
@@ -4904,6 +4902,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  mov RA, [DISPATCH+DISPATCH_J(trace)]
     |  mov TRACE:RD, [RA+RD*8]
     |  mov RD, TRACE:RD->mcode
+    |->vm_entermcode:		// gthruster64: RD = mcode, from cont_stitch.
     |  mov L:RB, SAVE_L
     |  mov [DISPATCH+DISPATCH_GL(jit_base)], BASE
     |  mov [DISPATCH+DISPATCH_GL(tmpbuf.L)], L:RB

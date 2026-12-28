@@ -409,6 +409,24 @@ static GCstr *lj_str_alloc(lua_State *L, const char *str, MSize len,
   return s;  /* Return newly interned string. */
 }
 
+/* gthruster64: memcmp(a, b, len) == 0 for the lookup below, 0 < len. Most
+** strings are names of up to 16 bytes, and the call costs more than the look. */
+static LJ_AINLINE int str_same(const char *a, const char *b, MSize len)
+{
+  if (len > 16) {
+    return memcmp(a, b, len) == 0;
+  } else if (len >= 4) {  /* The words from both ends overlap. */
+    MSize last = len-4;
+    if (((lj_getu32(a) ^ lj_getu32(b)) |
+	 (lj_getu32(a+last) ^ lj_getu32(b+last))) != 0)
+      return 0;
+    return len <= 8 || ((lj_getu32(a+4) ^ lj_getu32(b+4)) |
+			(lj_getu32(a+last-4) ^ lj_getu32(b+last-4))) == 0;
+  } else {
+    return a[0] == b[0] && a[len>>1] == b[len>>1] && a[len-1] == b[len-1];
+  }
+}
+
 /* Intern a string and return string object. */
 GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
 {
@@ -434,7 +452,7 @@ GCstr *lj_str_new(lua_State *L, const char *str, size_t lenx)
     while (o != NULL) {
       GCstr *sx = gco2str(o);
       if (sx->hash == hash && sx->len == len) {
-	if (memcmp(str, strdata(sx), len) == 0) {
+	if (str_same(str, strdata(sx), len)) {
 	  if (isdead(g, o)) flipwhite(o);  /* Resurrect if dead. */
 	  return sx;  /* Return existing string. */
 	}

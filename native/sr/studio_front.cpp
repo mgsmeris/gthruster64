@@ -1,16 +1,17 @@
 #include "studio_front.h"
 
+#include "bone_box.h"
 #include "bone_pose.h"
 #include "lighting.h"
 #include "triangles.h"
 
 #include <algorithm>
-#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <intrin.h>
 #include <thread>
+#include <utility>
 
 namespace sr {
 
@@ -80,18 +81,6 @@ float largestScale(const Matrix3x4& m) {
     for (int column = 0; column < 3; ++column)
         largest = std::max(largest, m[0][column] * m[0][column] + m[1][column] * m[1][column] + m[2][column] * m[2][column]);
     return std::sqrt(largest);
-}
-
-// The most a bone matrix lengthens any vector: its longest column when the columns are square to each other (a turn and a scale),
-// else the root of the sum of their squares, which is never less.
-float largestStretch(const BoneMatrix& bone) {
-    const auto& m = bone.m;
-    const auto product = [&](int a, int b) { return m[0][a] * m[0][b] + m[1][a] * m[1][b] + m[2][a] * m[2][b]; };
-    const float x = product(0, 0), y = product(1, 1), z = product(2, 2);
-    constexpr float kSquare = 1e-3f, kRounding = 1.002f;
-    const float largest = std::max({x, y, z});
-    const bool square = std::max({std::fabs(product(0, 1)), std::fabs(product(0, 2)), std::fabs(product(1, 2))}) <= kSquare * largest;
-    return std::sqrt(square ? largest * kRounding : x + y + z);
 }
 
 bool openFiles(const PrepareInputs& inputs, MdlView* mdl, VvdView* vvd, VtxView* vtx, std::string* error) {
@@ -274,13 +263,16 @@ void StudioRenderFront::LockFlexWeights(int weightCount, float** flexWeights, fl
         *target = static_cast<float*>(services_->front->allocFrameData(bytes ? bytes : sizeof(float), 16));
         std::memset(*target, 0, bytes ? bytes : sizeof(float));
     }
+    lockedFlexes_ = {flexWeights ? *flexWeights : nullptr, flexDelayedWeights ? *flexDelayedWeights : nullptr, weightCount, services_->front->frameDataSerial()};
 }
 
 void StudioRenderFront::UnlockFlexWeights() {}
 
 Matrix3x4* StudioRenderFront::LockBoneMatrices(int boneCount) {
     const size_t bytes = sizeof(BoneMatrix) * static_cast<size_t>(std::max(boneCount, 1));
-    return static_cast<Matrix3x4*>(services_->front->allocFrameData(bytes, 16));
+    auto* bones = static_cast<Matrix3x4*>(services_->front->allocFrameData(bytes, 16));
+    lockedBones_ = {bones, nullptr, boneCount, services_->front->frameDataSerial()};
+    return bones;
 }
 
 void StudioRenderFront::UnlockBoneMatrices() {}
@@ -427,6 +419,10 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods || !boneToWorld) return;
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
     const BoneMatrix* bones = asBones(boneToWorld);
+    // Whoever locks a block draws from it once and writes nothing to it afterwards: the engine (0x107910, 0x103E80 with 0x104450) and the
+    // client (0x1A0E50, 0x21ECA0, 0x53AF2C). Taken now, as a proxy of this draw may lock others; a second draw from the block copies it.
+    const uint64_t bonesLentAt = std::exchange(lockedBones_, {}).lentTo(boneToWorld, nullptr, header.numBones);
+    const uint64_t flexesLentAt = std::exchange(lockedFlexes_, {}).lentTo(flexWeights, flexDelayedWeights, header.numFlexDesc);
 
     if (drawDirect(info, bones, header.numBones, flags, false)) return;
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
@@ -469,10 +465,12 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     args.origin[1] = modelOrigin.y;
     args.origin[2] = modelOrigin.z;
     args.modulates = !stats && !wireframe;
+    args.bonesLentAt = bonesLentAt;
     if (flexWeights && !(flags & kDrawNoFlexes)) {
         args.flexWeights = flexWeights;
         args.flexDelayedWeights = flexDelayedWeights;
         args.numFlexWeights = header.numFlexDesc;
+        args.flexesLentAt = flexesLentAt;
     }
     DrawResults drawn;
     drawer_->drawModel(context_, args, &drawn);
@@ -581,33 +579,25 @@ bool StudioRenderFront::hiddenByOccluders(const void* hardwareData, const Matrix
 }
 
 // The same test for an animated model (an entity): only the world occludes, and the world does not move, so a moving entity is
-// tested where it is now. A vertex is a blend of where each of its bones puts it, and a bone puts it within its reach (measured when
-// the model was built, model_data.h) of the bone's origin, so the box round those spheres holds the model in any pose: collapsed or
-// stretched bones, jiggle bones, a view box that is empty or too small. Bones that move no vertex may hold anything. The model's
-// decals and shadows lie on the same vertices; a model attached to it (a weapon, a hat) is a call of its own.
+// tested where it is now, by the box of its bones (bone_box.h). A vertex is a blend of where each of its bones puts it, and a
+// bone puts it within its reach (measured when the model was built, model_data.h) of the bone's origin, so the box round those
+// spheres holds the model in any pose: collapsed or stretched bones, jiggle bones, a view box that is empty or too small. Bones
+// that move no vertex may hold anything. The model's decals and shadows lie on the same vertices; a model attached to it (a
+// weapon, a hat) is a call of its own.
 bool StudioRenderFront::entityHiddenByOccluders(const DrawModelInfo& info, const BoneMatrix* bones, const float* flexWeights, const float* flexDelayedWeights) const {
     const HardwareModel* model = hardwareModelOf(static_cast<StudioHardwareData*>(info.hardwareData));
     if (!model) return false;
     float flex = 0.0f;
     if (flexWeights) {
         flex = 1.0f;    // a flex with a ramp is at full weight between its targets, whatever the controller's
-        const int count = static_cast<const MdlHeader*>(info.studioHdr)->numFlexDesc;
-        for (int i = 0; i < count; ++i) flex = std::max({flex, std::fabs(flexWeights[i]), flexDelayedWeights ? std::fabs(flexDelayedWeights[i]) : 0.0f});
+        const auto count = static_cast<size_t>(std::max(static_cast<const MdlHeader*>(info.studioHdr)->numFlexDesc, 0));
+        flex = largestMagnitude({flexWeights, count}, flex);
+        if (flexDelayedWeights) flex = largestMagnitude({flexDelayedWeights, count}, flex);
     }
-    float low[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, high[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    for (size_t i = 0; i < model->boneReach.size(); ++i) {
-        if (model->boneReach[i] < 0.0f) continue;
-        const float reach = (model->boneReach[i] + flex * model->boneFlexReach[i]) * largestStretch(bones[i]);
-        for (int k = 0; k < 3; ++k) {
-            const float at = bones[i].m[k][3];
-            if (!std::isfinite(at) || !std::isfinite(reach)) return false;
-            low[k] = std::min(low[k], at - reach);
-            high[k] = std::max(high[k], at + reach);
-        }
-    }
-    if (low[0] > high[0]) return false;
+    BoneBox box;
+    if (!boxOfBones(bones, model->boneReach, model->boneFlexReach, flex, &box)) return false;
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
-    return services_->front->staticPropHidden(low, high, identity, true) && !drawsPastDepth(*model);
+    return services_->front->staticPropHidden(box.low, box.high, identity, true) && !drawsPastDepth(*model);
 }
 
 // Whether one of the materials the model can be drawn with now shows where the model is hidden, whichever body and skin are asked for.

@@ -86,6 +86,19 @@ inline void WriteAbsoluteJump(unsigned char* at, const void* target)
     memcpy(at + sizeof op, &target, sizeof target);
 }
 
+// A field of a shipped object, and the function in one slot (a byte offset) of its virtual table.
+template <class T>
+T& At(const void* base, size_t offset)
+{
+    return *reinterpret_cast<T*>(const_cast<char*>(static_cast<const char*>(base)) + offset);
+}
+
+template <class Function>
+Function* Method(const void* object, size_t slot)
+{
+    return At<Function*>(At<const char*>(object, 0), slot);
+}
+
 // Executable memory below the module and within reach of a 32-bit jump from it.
 inline unsigned char* AllocateNear(const unsigned char* module, size_t size)
 {

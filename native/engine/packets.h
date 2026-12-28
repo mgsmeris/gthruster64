@@ -7,7 +7,7 @@
 //
 // CAmmoDef::MaxCarry (client.dll 1662E0) answers from gmod_maxammo. A convar that holds its value as text is parsed with atoi at
 // each read, up to three times per call, and the local player asks for all 256 ammo types at every packet (1C9CE0). Here the
-// value is read once per call, and plain decimal text without the CRT.
+// value is read once per call, and plain decimal text without the CRT. interptime.h reads its variables the same way.
 //
 // Both keep no state between calls, so any thread may run them, as before.
 #pragma once
@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "patch.h"
+#include "detour.h"
 
 namespace packets
 {
@@ -79,6 +79,9 @@ inline bool CopyPadded(PackedEntity* entity, const void* source, uint32_t bytes)
 constexpr FunctionSite MaxCarry = { 0x1662E0, 0x13D, 0xea3c841786987f06ull };
 constexpr size_t RvaMaxAmmoParent = 0x93A678;                     // gmod_maxammo's m_pParent
 constexpr size_t RvaAtoi = 0x5F9DB4, RvaAtof = 0x5F804C;          // the module's own CRT
+constexpr FunctionSite SetLocale = { 0x614220, 0x13A, 0xe6c6dc598e09b67full };   // proves the next two addresses
+constexpr size_t RvaNumberFormat = 0x8CF338;                      // the CRT's lconv*, whose first member is the decimal point
+constexpr size_t RvaLocale = 0xA95770;                            // the CRT's current locale
 constexpr size_t ConVarParent = 0x38, ConVarFloat = 0x54, ConVarInt = 0x58, ConVarText = 0x78;
 constexpr size_t AmmoCount = 0x08, AmmoSize = 72, AmmoCarry = 0x38, AmmoCarryConVar = 0x50;   // from the start of CAmmoDef
 constexpr int MaxAmmoCap = 99999;
@@ -103,6 +106,39 @@ inline int ParseInt(const char* text)
     return digits && !text[digits] ? value : g_atoi(text);
 }
 
+inline bool DecimalPointIsDot()
+{
+    const char* const numberFormat = At<const char*>(g_client, RvaNumberFormat);
+    return *At<const char*>(numberFormat, 0) == '.';
+}
+
+// Up to 15 digits and the power of ten below them are exact as double, so one division rounds as atof does. Any other text,
+// and a decimal point the user's locale writes differently, is the CRT's.
+inline float ParseFloat(const char* text)
+{
+    static constexpr double PowersOfTen[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15 };
+    constexpr int MaxDigits = 15;
+    const bool negative = *text == '-';
+    int64_t digits = 0;
+    int count = 0, fraction = 0;
+    bool point = false;
+    const char* at = text + negative;
+    for (;; ++at)
+    {
+        if (*at >= '0' && *at <= '9' && count < MaxDigits)
+        {
+            digits = digits * 10 + (*at - '0');
+            ++count;
+            fraction += point;
+        }
+        else if (*at == '.' && !point) point = true;
+        else break;
+    }
+    if (*at || !count || (point && !DecimalPointIsDot())) return static_cast<float>(g_atof(text));
+    const double value = static_cast<double>(digits) / PowersOfTen[fraction];
+    return static_cast<float>(negative ? -value : value);
+}
+
 inline const char* TextValue(const char* convar)
 {
     const char* text = At<const char*>(convar, ConVarText);
@@ -124,42 +160,12 @@ inline int MaxCarryOf(const char* ammoDef, int type)
     if (!carryVar) return 0;
     const char* const parent = At<const char*>(carryVar, ConVarParent);
     const char* const text = TextValue(parent);
-    return _mm_cvttss_si32(_mm_set_ss(text ? static_cast<float>(g_atof(text)) : At<float>(parent, ConVarFloat)));
+    return _mm_cvttss_si32(_mm_set_ss(text ? ParseFloat(text) : At<float>(parent, ConVarFloat)));
 }
 
 // ---------------------------------------------------------------- installing
 
-// One whole function replaced: its entry jumps to ours.
-class Replacement
-{
-public:
-    // nullptr when installed, else why not.
-    const char* Install(unsigned char* module, const FunctionSite& site, const void* target)
-    {
-        if (!enginepatch::MatchesBuild(module, site)) return "the function differs from the known build (or is already rewritten)";
-        unsigned char jump[enginepatch::AbsoluteJumpSize];
-        enginepatch::WriteAbsoluteJump(jump, target);
-        memcpy(original_, module + site.rva, sizeof original_);
-        if (!enginepatch::WriteCode(module + site.rva, jump, sizeof jump)) return "a code page could not be unprotected";
-        at_ = module + site.rva;
-        memcpy(ours_, jump, sizeof ours_);
-        return nullptr;
-    }
-    const char* Remove()
-    {
-        if (!at_) return nullptr;
-        const enginepatch::Restore result = enginepatch::RestoreCode(at_, ours_, original_, sizeof ours_);
-        at_ = nullptr;
-        return enginepatch::RestoreWhy(result, "another module has hooked the function since");
-    }
-    bool Installed() const { return at_ != nullptr; }
-
-private:
-    unsigned char* at_ = nullptr;
-    unsigned char ours_[enginepatch::AbsoluteJumpSize] = {}, original_[enginepatch::AbsoluteJumpSize] = {};
-};
-
-inline Replacement g_copyPatch, g_carryPatch;
+inline enginepatch::Replacement g_copyPatch, g_carryPatch;
 
 inline const char* InstallCopy(unsigned char* engine)
 {
@@ -168,11 +174,19 @@ inline const char* InstallCopy(unsigned char* engine)
     return g_copyPatch.Install(engine, AllocAndCopy, reinterpret_cast<const void*>(&CopyPadded));
 }
 
-inline const char* InstallCarry(unsigned char* client)
+// What ParseInt and ParseFloat need. nullptr, or why the module's CRT is not the known one.
+inline const char* BindNumbers(unsigned char* client)
 {
+    if (!enginepatch::MatchesBuild(client, SetLocale)) return "client.dll's number parsing differs from the known build";
     g_client = client;
     g_atoi = reinterpret_cast<int (*)(const char*)>(client + RvaAtoi);
     g_atof = reinterpret_cast<double (*)(const char*)>(client + RvaAtof);
+    return nullptr;
+}
+
+inline const char* InstallCarry(unsigned char* client)
+{
+    if (const char* why = BindNumbers(client)) return why;
     return g_carryPatch.Install(client, MaxCarry, reinterpret_cast<const void*>(&MaxCarryOf));
 }
 }

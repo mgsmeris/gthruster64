@@ -283,6 +283,11 @@ static void gc_traverse_trace(global_State *g, GCtrace *T)
     if (irt_is64(ir->t) && ir->o != IR_KNULL)
       ref++;
   }
+#if LJ_GC64
+  lj_assertG(!T->gmod_next || (T->link &&
+	     traceref(G2J(g), T->link)->mcode == T->gmod_next),
+	     "trace %d: stitched to other mcode than its link", T->traceno);
+#endif
   if (T->link) gc_marktrace(g, T->link);
   if (T->nextroot) gc_marktrace(g, T->nextroot);
   if (T->nextside) gc_marktrace(g, T->nextside);

@@ -277,6 +277,7 @@ typedef enum {
   XO_MOVSXw =	XO_0f(bf),
   XO_MOVSXd =	XO_(63),
   XO_BSWAP =	XO_0f(c8),
+  XO_PREFETCH =	XO_0f(18),
   XO_CMOV =	XO_0f(40),
 
   XO_MOVSD =	XO_f20f(10),
@@ -347,6 +348,10 @@ typedef enum {
 typedef enum {
   XOg_INC, XOg_DEC, XOg_CALL, XOg_CALLfar, XOg_JMP, XOg_JMPfar, XOg_PUSH
 } x86Group5;
+
+typedef enum {
+  XOg_PREFETCHNTA, XOg_PREFETCHT0
+} x86Prefetch;
 
 /* x86 condition codes. */
 typedef enum {

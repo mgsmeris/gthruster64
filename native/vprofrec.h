@@ -34,6 +34,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
 
 namespace vprofrec
 {
@@ -47,7 +49,7 @@ using ProfFn = void (*)(char* prof);
 
 struct Node   // 128 bytes, in page-aligned memory
 {
-    const char* name;      // compared by address, as tier0 does
+    const char* name;      // compared by address, as tier0 does; its module may be gone, so read `text`
     Node* parent;
     Node* last;            // the child looked up last
     uint64_t start;
@@ -63,7 +65,8 @@ struct Node   // 128 bytes, in page-aligned memory
     uint32_t prevFrame, prevCalls;
     Node* child;
     Node* sibling;
-    char pad2[16];
+    const char* text;      // the name, kept for the life of the process
+    char pad2[8];
 };
 static_assert(sizeof(Node) == 128 && offsetof(Node, prevTicks) == 64);
 
@@ -140,6 +143,20 @@ inline void Roll(Node* n)
     n->usedBefore = g_lastUsed; g_lastUsed = n;
 }
 
+// Under g_lock. The recorder writes names long after their scope ran, also when the game has unloaded the module they came from.
+inline const char* KeptText(const char* name)
+{
+    static std::unordered_map<const char*, std::unique_ptr<char[]>> texts;
+    std::unique_ptr<char[]>& text = texts[name];
+    if (!text)
+    {
+        const size_t size = strlen(name) + 1;
+        text = std::make_unique_for_overwrite<char[]>(size);
+        memcpy(text.get(), name, size);
+    }
+    return text.get();
+}
+
 inline Node* FindChild(Node* parent, const char* name)
 {
     if (parent->last && parent->last->name == name) return parent->last;
@@ -151,10 +168,10 @@ inline Node* FindChild(Node* parent, const char* name)
         {
             if (g_count == MaxNodes) return nullptr;
             Node* n = &g_nodes[g_count++];
-            n->name = name; n->parent = parent;
+            n->name = name; n->text = KeptText(name); n->parent = parent;
             n->frame = g_frame;
             n->usedBefore = g_lastUsed; g_lastUsed = n;
-            if (g_observer.classify) g_observer.classify(name, parent->stage, n->stage, n->counted);
+            if (g_observer.classify) g_observer.classify(n->text, parent->stage, n->stage, n->counted);
             n->sibling = parent->child; parent->child = n;
             s = { parent, n };
         }
@@ -349,7 +366,7 @@ inline void Mark(char* prof)
 inline void* Root(void*) { return g_nodes; }
 inline void* Child(void* n) { Sync(); return static_cast<Node*>(n)->child; }
 inline void* Sibling(void* n) { return static_cast<Node*>(n)->sibling; }
-inline const char* Name(void* n) { return static_cast<Node*>(n)->name; }
+inline const char* Name(void* n) { return static_cast<Node*>(n)->text; }
 inline int Frames(void*) { return g_frames; }
 inline double TotalMs(void* p) { Sync(); auto n = static_cast<Node*>(p); return double(n->totalTicks + (n->frame != g_frame ? n->ticks : 0)) * g_msPerTick; }
 inline int TotalCalls(void* p) { Sync(); auto n = static_cast<Node*>(p); return int(n->totalCalls + (n->frame != g_frame ? n->calls : 0)); }
@@ -420,7 +437,7 @@ inline const char* StartWorker(double ticksPerMs)
     g_lastUsed = nullptr;
     g_ownThread = __readgsdword(0x48);
     g_rootStart = __rdtsc(); g_rootPrev = 0;
-    g_nodes[0].name = "Root"; g_nodes[0].frame = 1; g_nodes[0].start = g_rootStart;
+    g_nodes[0].name = g_nodes[0].text = "Root"; g_nodes[0].frame = 1; g_nodes[0].start = g_rootStart;
     g_w = { g_w.ring, 0, PublishEvery, 0, g_w.own };
     g_watchNode = nullptr; g_watchTicks = g_watchPrev = 0;
     g_published = 0; g_read = 0;
@@ -437,6 +454,14 @@ inline void StopWorker()
     WaitForSingleObject(g_worker, 1000);
     CloseHandle(g_worker); CloseHandle(g_stopWorker);
     g_worker = g_stopWorker = nullptr;
+}
+
+// A module is about to go: the notes still unread may name scopes by addresses inside it.
+inline void BeforeUnload()
+{
+    if (!g_worker) return;
+    if (__readgsdword(0x48) == g_ownThread) Publish();
+    Sync();
 }
 
 // Target thread.

@@ -184,6 +184,20 @@ private:
         std::vector<std::optional<void*>> materials;
     };
 
+    // The frame data the last LockBoneMatrices or LockFlexWeights gave out, until a draw takes it.
+    struct LockedBlock {
+        const void* first = nullptr;
+        const void* second = nullptr;   // the delayed flex weights
+        int count = 0;
+        uint64_t serial = 0;            // RenderFront::frameDataSerial() then
+
+        // What DrawArgs::bonesLentAt and flexesLentAt take: the serial for a draw of `needed` elements from the block, else 0. Without
+        // the second array a draw reads the first alone.
+        uint64_t lentTo(const void* drawn, const void* drawnSecond, int needed) const {
+            return drawn && drawn == first && (!drawnSecond || drawnSecond == second) && needed <= count ? serial : 0;
+        }
+    };
+
     PendingMaterials& pendingMaterialsOf(MdlHandle handle, const void* studioHdr, int numTextures);
     void* pendingMaterial(PendingMaterials& pending, const MdlView& mdl, int texture);
     void releaseMaterials(PendingMaterials& pending);
@@ -220,6 +234,7 @@ private:
     std::unordered_map<MdlHandle, PendingMaterials> pendingMaterials_;
     StudioContext context_;
     RetireList retired_;
+    LockedBlock lockedBones_, lockedFlexes_;
     bool inFrame_ = false;                      // between BeginFrame and EndFrame
 
     std::vector<ShadowCaster> shadows_;

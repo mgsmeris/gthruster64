@@ -8,7 +8,8 @@
 // counted and destroyed on the game thread; the render thread only reads (and its shaders write) the copies.
 //
 // A material with a proxy changes at nearly every bind, so its blocks are reused: a block whose last reference is given
-// back waits in the material's pool, and the next capture only copies the values into it.
+// back waits in the material's pool, and the next capture copies into it only what the material's variables got since
+// the block was filled (Material::varWrittenSince). A block a shader wrote into while it drew is filled anew.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -66,7 +67,7 @@ private:
 
 class VarBlock {
 public:
-    // Copies every variable of `material`, into a spare block of its pool when there is one. The block holds a reference on
+    // The variables of `material` as they are now, in a spare block of its pool when there is one. The block holds a reference on
     // each texture a variable names and gives it back through `textures` with its last reference.
     // The result holds one reference, which the caller owns.
     // A var that holds a material gets one in the copy whose GetShaderParams are copies as well, made now: a shader that draws with
@@ -98,6 +99,7 @@ private:
     explicit VarBlock(TextureServices& textures) : textures_(textures) {}
     ~VarBlock();
     static VarBlock* capture(Material& material, TextureServices& textures, bool withMaterials);
+    void copyVar(size_t index, const MaterialVar& source);
     void holdMaterial(MaterialVar& copy);
     void dropHeld();
 
@@ -107,6 +109,9 @@ private:
     std::shared_ptr<VarBlockPool> home_;   // where the block waits after its last reference; null once it is there
     std::unique_ptr<MaterialVar[]> vars_;   // in one piece: a material's first bind makes them on the game thread
     std::vector<IMaterialVar*> pointers_;
+    std::atomic<bool> written_{false};      // by a shader, on any drawing thread, since the block was filled
+    uint32_t filledAt_ = 0;                 // the material's change id then
+    std::vector<uint16_t> holdingVars_;     // which copies name a texture or a material, in order
     std::vector<ITexture*> heldTextures_;
     std::shared_ptr<ShaderRenderState> state_;
     // The vars of the materials the vars hold, and what stands for each of those materials in the copies.

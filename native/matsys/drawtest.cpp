@@ -2427,6 +2427,58 @@ int main(int argc, char** argv) {
                 }
                 std::printf("  %d materials, %d solid, of %d shaders\n", tried, solid, solidShaders);
                 check(solidShaders == 3 && solid > 200 && seenThrough == 0, "a material taken for solid hides what is behind it", firstSeenThrough.empty() ? "" : std::to_string(seenThrough) + " do not; first " + firstSeenThrough);
+
+                // The answer a material keeps equals the one found anew after whatever is done to the material: its variables, the tint a
+                // draw leaves without a report, before and after its block is published, its shader, its state, a reload.
+                std::mt19937 random(41);
+                const auto below = [&](int limit) { return static_cast<int>(random() % static_cast<unsigned>(limit)); };
+                referenceFiles.given["materials/g64test/kept.vmt"] = "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"" + std::string(kHoles) + "\"\n}\n";
+                Material* kept = dict.find("g64test/kept", "Other textures", false);
+                check(kept && !kept->IsErrorMaterial() && SoftwareOcclusion::solid(*kept), "a solid material to change");
+                const auto set = [&](const char* name, int value) {
+                    bool found = false;
+                    if (g64ms::IMaterialVar* var = kept->FindVar(name, &found, false); found) var->SetIntValue(value);
+                };
+                const auto change = [&] {
+                    const float alpha = below(3) == 0 ? 0.5f : 1.0f, color[3] = {1.0f, static_cast<float>(below(2)), 1.0f};
+                    const bool rarely = below(20) == 0;     // what makes the shader state anew
+                    switch (below(16)) {
+                        case 0: kept->AlphaModulate(alpha); break;
+                        case 1: kept->ColorModulate(color[0], color[1], color[2]); break;
+                        case 2: case 3: case 4: if (kept->drawReady()) kept->modulateUnreported(below(2) ? color : nullptr, alpha); break;
+                        case 5: case 6: context.bind(*kept); break;
+                        case 7: kept->reportTint(); break;
+                        case 8: kept->SetMaterialVarFlag(1u << below(30), below(3) == 0); break;
+                        case 9: set("$flags", 0); break;
+                        case 10: set(below(2) ? "$basetexturenoenvmap" : "$basetexture2noenvmap", below(3) == 0); break;
+                        case 11: set("$alpha", below(3) != 0); break;
+                        case 12: if (rarely) kept->RecomputeStateSnapshots(); break;
+                        case 13: if (rarely) kept->SetShader(below(3) ? "LightmappedGeneric" : below(2) ? "UnlitGeneric" : "WorldVertexTransition"); break;
+                        case 14: if (rarely) below(2) ? kept->Refresh() : kept->RefreshPreservingMaterialVars(); break;
+                        default: if (rarely) kept->Uncache(below(2) == 0); break;
+                    }
+                };
+                constexpr int kSteps = 60000;
+                int covers = 0, held = 0, differ = 0;
+                for (int step = 0; step < kSteps; ++step) {
+                    change();
+                    held += kept->heldSolid().has_value();
+                    const bool answer = SoftwareOcclusion::solid(*kept);
+                    covers += answer;
+                    differ += answer != SoftwareOcclusion::findSolid(*kept) || answer != SoftwareOcclusion::solid(*kept);
+                }
+                check(covers > kSteps / 20 && covers < kSteps && held > kSteps / 10 && differ == 0, "the answer a material keeps is the one found anew",
+                      std::to_string(differ) + " differ");
+                kept->Refresh();
+                constexpr int kAsked = 200000;
+                int counted = 0;
+                const auto nanoseconds = [&](bool (*ask)(Material&)) {
+                    const auto start = std::chrono::steady_clock::now();
+                    for (int i = 0; i < kAsked; ++i) counted += ask(*kept);
+                    return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / kAsked;
+                };
+                const double anew = nanoseconds(SoftwareOcclusion::findSolid), again = nanoseconds(SoftwareOcclusion::solid);
+                std::printf("  kept answers: %d of %d steps solid, %d from the last answer; found anew %.1f ns, kept %.1f ns (%d)\n", covers, kSteps, held, anew, again, counted);
             }
         }
         lightmaps.setCurrentPage(LightmapPages::kInvalidPage);

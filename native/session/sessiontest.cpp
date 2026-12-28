@@ -11,6 +11,7 @@
 //  8. sources: one that is refused or empty is named with its reason, and the others go on without it
 //  9. moments chosen at random are given the scope that was open then
 // 10. the marker key: seen, and the message that carries it reaches the window unchanged
+// 11. work that another thread's timer sets off is found in the stacks as often as it runs, not more often
 // The file of step 3 stays in the folder as known.g64s for gthruster64.exe selftest-session.
 #include <windows.h>
 #include <array>
@@ -28,6 +29,7 @@
 #include "markerkey.h"
 #include "recorder.h"
 #include "ring.h"
+#include "sampler.h"
 
 static int g_failed;
 static void Check(bool ok, const char* what, const std::string& detail = "")
@@ -316,7 +318,7 @@ static void TestTree()
     const vprofrec::Node* last = nullptr;
     const auto scope = [&](vprofrec::Node& n, vprofrec::Node& around, const char* name, uint64_t ticks, uint32_t calls, uint32_t frame)
     {
-        n.name = name; n.parent = &around; n.ticks = ticks; n.calls = calls; n.frame = frame;
+        n.name = n.text = name; n.parent = &around; n.ticks = ticks; n.calls = calls; n.frame = frame;
         session::ClassifyScope(name, around.stage, n.stage, n.counted);
         if (frame == Frame) { n.usedBefore = const_cast<vprofrec::Node*>(last); last = &n; }
     };
@@ -740,6 +742,73 @@ static int SplitLog(const wchar_t* path)
     return 0;
 }
 
+// ---- 11
+
+// As the Lua cost recorder does it: a thread with a timer of about 2 ms asks, and the game thread is busy with the answer for a while.
+static std::atomic<bool> g_askedForAnswer, g_answering;
+static std::atomic<uint32_t> g_stacksTaken, g_stacksAnswering;
+static int NoteWhetherAnswering(void* thread, uint64_t* out, int)
+{
+    if (SuspendThread(thread) == DWORD(-1)) return 0;
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_CONTROL;
+    GetThreadContext(thread, &c);       // the thread stands still once this has returned
+    g_stacksTaken++;
+    g_stacksAnswering += g_answering;
+    ResumeThread(thread);
+    out[0] = c.Rip;
+    return 1;
+}
+static void TestSamplerBesideTimer()
+{
+    constexpr double Seconds = 8, AnswerMs = 0.1, FrameMs = 100, SampledFromMs = 30;
+    const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread asking([stop]
+    {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        const HANDLE waits[] = { stop, timer };
+        uint32_t random = 0x9E3779B9;
+        do
+        {
+            random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+            LARGE_INTEGER due;
+            due.QuadPart = -10LL * (1000 + random % 2000);
+            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            g_askedForAnswer = true;
+        } while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0);
+        CloseHandle(timer);
+    });
+
+    session::StackSampler sampler;
+    sampler.SetThreads(GetCurrentThreadId(), 0);
+    sampler.SetLimits(uint64_t(SampledFromMs * TicksPerMs()), session::StackSampler::NoLimit);     // no frame is kept
+    sampler.clock.Begin(1, __rdtsc());
+    Check(sampler.Start(NoteWhetherAnswering, TicksPerMs()), "the sampler starts");
+    const uint64_t begun = __rdtsc(), end = begun + uint64_t(Seconds * 1000 * TicksPerMs());
+    uint64_t answering = 0, frameEnd = begun;
+    uint32_t frame = 1;
+    for (uint64_t now = begun; now < end; now = __rdtsc())
+    {
+        if (now >= frameEnd) { sampler.clock.Begin(++frame, now); frameEnd = now + uint64_t(FrameMs * TicksPerMs()); }
+        if (!g_askedForAnswer.exchange(false)) { YieldProcessor(); continue; }
+        g_answering = true;
+        SpinFor(AnswerMs);
+        g_answering = false;
+        answering += __rdtsc() - now;
+    }
+    const double share = double(answering) / double(__rdtsc() - begun);
+    sampler.Stop();
+    SetEvent(stop);
+    asking.join();
+    CloseHandle(stop);
+
+    const double all = g_stacksTaken, found = all ? g_stacksAnswering / all : 0;
+    char detail[120];
+    snprintf(detail, sizeof detail, "%.2f %% of the time, %.2f %% of %.0f stacks", share * 100, found * 100, all);
+    Check(all >= 1000 && found > share / 1.5 && found < share * 1.5, "stacks find what a timer sets off as often as it runs", detail);
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) { printf("sessiontest.exe <empty folder>\n"); return 2; }
@@ -759,6 +828,7 @@ int wmain(int argc, wchar_t** argv)
     TestMissingSources(folder);
     TestMoments(folder);
     TestMarkerKey();
+    TestSamplerBesideTimer();
     for (const std::string& line : g_logged) printf("        log: %s\n", line.c_str());
     printf(g_failed ? "FAIL (%d)\n" : "PASS\n", g_failed);
     return g_failed ? 1 : 0;

@@ -7,6 +7,7 @@
 #include "luac_push.h"
 #include "luac_fields.h"
 #include "luac_index.h"
+#include "luac_poly.h"
 
 namespace luac
 {
@@ -30,11 +31,15 @@ inline Site Sites[] = {
     { "entity push", push::RvaEntity, push::RvaEntityLen, 0xa5516cbae085ced5ull, 6, Code(&push::Entity), reinterpret_cast<void**>(&push::g_origEntity) },
     { "typed field", fields::RvaTyped, fields::RvaTypedLen, 0xd9e34d908571f379ull, 5, Code(&fields::Typed), reinterpret_cast<void**>(&fields::g_origTyped) },
     { "number field", fields::RvaInt, fields::RvaIntLen, 0x668307e87d851ba3ull, 5, Code(&fields::Int), reinterpret_cast<void**>(&fields::g_origInt) },
+    { "float field", fields::RvaFloat, fields::RvaFloatLen, 0x06c11c6d156de3c9ull, 5, Code(&fields::Float), reinterpret_cast<void**>(&fields::g_origFloat) },
     { "boolean field", fields::RvaBool, fields::RvaBoolLen, 0x9daf718e5dea4ab5ull, 5, Code(&fields::Bool), reinterpret_cast<void**>(&fields::g_origBool) },
     { "object field", fields::RvaObject, fields::RvaObjectLen, 0x1aaa059feb3b8e8full, 5, Code(&fields::Object), reinterpret_cast<void**>(&fields::g_origObject) },
+    { "list entry", fields::RvaEntry, fields::RvaEntryLen, 0x016ca84d99ca75cfull, 5, Code(&fields::Entry), reinterpret_cast<void**>(&fields::g_origEntry) },
     { "field by stack key", fields::RvaByStack, fields::RvaByStackLen, 0xe62b02c62f8c2957ull, 5, Code(&fields::ByStack), reinterpret_cast<void**>(&fields::g_origByStack) },
     { "Vector.__index", index::RvaVector, index::RvaVectorLen, 0x5515f5fa27b944eaull, 7, Code(&index::Vector), reinterpret_cast<void**>(&index::g_origVector) },
+    { "surface.DrawPoly", poly::RvaDraw, poly::RvaDrawLen, 0x4913b8a2905fe74eull, 5, Code(&poly::Draw), reinterpret_cast<void**>(&poly::g_origDraw) },
 };
+constexpr size_t RvaArgVt = 0x674940;   // vtable of the CLuaObjects made by AE9C0
 constexpr size_t SiteCount = sizeof Sites / sizeof Sites[0];
 constexpr size_t StubSize = 48;   // jump to the rewrite, then the trampoline
 
@@ -46,6 +51,9 @@ inline const entsgetall::Range Inlined[] = {
     { 0xB0030, 0x09, 0xae281a092a69ce8full, false },                 // CLuaObject::SetFromStack, and the slot it calls
     { 0xB0DE0, 0x81, 0x413e3d3dee6104bbull, false },
     { 0xB0F20, 0x4A, 0xc75a3657448ba23bull, false },                 // CLuaObject::UnReference: skipped for an object without a reference
+    // What surface.DrawPoly reads its vertices through: CLuaObject's two constructors and its destructor, AF250 and AED30.
+    { 0xAE990, 0x23, 0x8a8077ba6fdde1f5ull, false }, { 0xAE9C0, 0xDC, 0x271594821856f1d3ull, false }, { 0xAEAA0, 0x54, 0x4766860b25a9e946ull, false },
+    { fields::RvaFloat, fields::RvaFloatLen, 0x06c11c6d156de3c9ull, false }, { fields::RvaEntry, fields::RvaEntryLen, 0x016ca84d99ca75cfull, false },
     { entsgetall::RvaEntPush, 0x60, 0x1a9ef378018ac5e5ull, false }, { entsgetall::RvaLuaEntity, 0x180, 0xbf3dcffdb6a9b9d9ull, false },
 };
 // CLuaInterface: the slot, the function in it, and its bytes.
@@ -98,8 +106,9 @@ inline const char* CheckCommon(const unsigned char* cl, const unsigned char* lua
     for (const IfaceSlot& s : IfaceSlots)
         if (iface[s.slot / 8] != lua + s.rva || Fnv(lua + s.rva, s.len) != s.hash) return "CLuaInterface differs from the known build";
     auto obj = reinterpret_cast<const unsigned char* const*>(cl + entsgetall::RvaObjVt);
+    auto argument = reinterpret_cast<const unsigned char* const*>(cl + RvaArgVt);
     for (const ObjSlot& s : ObjSlots)
-        if (obj[s.slot / 8] != cl + s.rva) return "CLuaObject differs from the known build";
+        if (obj[s.slot / 8] != cl + s.rva || argument[s.slot / 8] != cl + s.rva) return "CLuaObject differs from the known build";
     return nullptr;
 }
 inline bool Known(const Site& s, const unsigned char* cl) { return Fnv(cl + s.rva, s.len) == s.hash; }
@@ -109,6 +118,7 @@ inline void Bind(unsigned char* cl, unsigned char* lua)
     g_cl = cl;
     g_ifaceVt = lua + entsgetall::RvaIfaceVt;
     g_objVt = cl + entsgetall::RvaObjVt;
+    g_argVt = cl + RvaArgVt;
 }
 
 // The entries are 16-byte aligned: eight bytes at once, so code sees the old entry or the new one.
