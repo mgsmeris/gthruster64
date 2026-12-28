@@ -48,7 +48,7 @@ struct SteamApi
 {
     void (*shutdown)();
     int32_t (*gamePipe)();
-    void* (*client)();
+    void* (*createInterface)(const char* version);
     int32_t (*createPipe)(void* client);
     bool (*releasePipe)(void* client, int32_t pipe);
     int32_t (*connectUser)(void* client, int32_t pipe);
@@ -71,7 +71,7 @@ inline const char* BindSteamApi(SteamApi& api)   // nullptr: everything found
     };
     bind(steamApi, "SteamAPI_Shutdown", api.shutdown);
     bind(steamApi, "SteamAPI_GetHSteamPipe", api.gamePipe);
-    bind(steamApi, "SteamClient", api.client);
+    bind(steamApi, "SteamInternal_CreateInterface", api.createInterface);
     bind(steamApi, "SteamAPI_ISteamClient_CreateSteamPipe", api.createPipe);
     bind(steamApi, "SteamAPI_ISteamClient_BReleaseSteamPipe", api.releasePipe);
     bind(steamApi, "SteamAPI_ISteamClient_ConnectToGlobalUser", api.connectUser);
@@ -83,6 +83,10 @@ inline const char* BindSteamApi(SteamApi& api)   // nullptr: everything found
     return found ? nullptr : "a Steam export is missing";
 }
 
+// The version whose slots steam_api64.dll's SteamAPI_ISteamClient functions use. Its export SteamClient returns version 017, where
+// the Workshop interface is in another slot.
+constexpr const char* ClientVersion = "SteamClient023";
+
 // A connection of our own to the Steam client. Open and Close: game thread.
 class Pipe
 {
@@ -90,15 +94,16 @@ public:
     const char* Open(const SteamApi& api)   // nullptr when connected
     {
         api_ = api;
-        client_ = api_.client();
-        if (!client_) return "Steam is not initialised";
+        client_ = api_.createInterface(ClientVersion);
+        if (!client_) return "Steam has no client interface of the known version";
         pipe_ = api_.createPipe(client_);
         if (!pipe_) return "Steam gave no pipe";
         user_ = api_.connectUser(client_, pipe_);
         ugc_ = user_ ? api_.ugcInterface(client_, user_, pipe_, "STEAMUGC_INTERFACE_VERSION021") : nullptr;
         if (ugc_) return nullptr;
+        const char* why = user_ ? "Steam gave no Workshop interface" : "Steam gave no user";
         Close();
-        return "Steam gave no Workshop interface";
+        return why;
     }
 
     void Close()

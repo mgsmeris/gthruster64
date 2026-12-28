@@ -37,7 +37,7 @@ steamprogress::SteamApi FakeSteam()
     steamprogress::SteamApi api{};
     api.shutdown = [] { g_shutDown = true; g_pipeOpenAtShutdown = g_openPipes != 0; };
     api.gamePipe = []() -> int32_t { return 1; };
-    api.client = []() -> void* { return &g_steamClient; };
+    api.createInterface = [](const char* version) -> void* { return strcmp(version, "SteamClient023") ? nullptr : &g_steamClient; };
     api.createPipe = [](void*) -> int32_t { g_openPipes++; return OurPipe; };
     api.releasePipe = [](void*, int32_t pipe) { Check(!g_openUsers && pipe == OurPipe, "the user is released before the pipe"); g_openPipes--; return true; };
     api.connectUser = [](void*, int32_t) -> int32_t { g_openUsers++; return OurUser; };
@@ -249,6 +249,9 @@ int main()
     steamprogress::SteamApi api{};
     const char* why = steamprogress::BindSteamApi(api);
     Check(!why, why ? why : "");
+    // mov rax, [rcx]; jmp [rax+C8h]: the Workshop interface's slot in SteamClient023. Another slot would need another version.
+    constexpr unsigned char UgcSlotJump[] = { 0x48, 0x8B, 0x01, 0x48, 0xFF, 0xA0, 0xC8, 0x00, 0x00, 0x00 };
+    Check(!why && !memcmp(reinterpret_cast<const void*>(api.ugcInterface), UgcSlotJump, sizeof UgcSlotJump), "Steam's functions use the slots of SteamClient023");
 
     std::printf(g_failures ? "steam progress: FAILED (%d)\n" : "steam progress: PASSED\n", g_failures);
     return g_failures ? 1 : 0;
