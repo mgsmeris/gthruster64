@@ -204,6 +204,8 @@ private:
 
     std::vector<Replacement> replacements_;   // game thread
     std::vector<Retired> retired_;            // game thread
+    std::vector<std::unique_ptr<Texture>> freeing_;   // the job's while freeJob_ is pending, else the game thread's
+    G64Counter freeJob_ = {};
 
     std::atomic<uint32_t> activeChains_{0};
     std::atomic<uint64_t> loaded_{0}, failed_{0}, mipsUploaded_{0}, bytesUploaded_{0}, deferredCount_{0};

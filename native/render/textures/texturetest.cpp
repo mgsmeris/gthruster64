@@ -1310,6 +1310,38 @@ void testLifetime(Gpu& gpu) {
                 static_cast<unsigned long long>(tally.mips));
 }
 
+// A load removes thousands of textures at once. The driver takes a fraction of a millisecond to free one: none of that may be the
+// game thread's.
+void testMassRemoval(Gpu& gpu) {
+    std::printf("\n[K] a map's worth of textures removed at once\n");
+    constexpr int kTextures = 1500, kFrames = 400;
+    Rig rig(gpu);
+    SyntheticSpec spec;
+    spec.width = spec.height = 128;
+    spec.seed = 63;
+    const Synthetic file = buildSynthetic(spec);
+    for (int i = 0; i < kTextures; i++) rig.memory.add("materials/mass/" + std::to_string(i) + ".vtf", file.file);
+    if (!rig.start(rig.memory, 1ull << 30)) { check(false, "start"); return; }
+    TextureSystem& system = *rig.system;
+    std::vector<Texture*> textures;
+    for (int i = 0; i < kTextures; i++) textures.push_back(system.loadFile("mass/" + std::to_string(i), "Textures"));
+    if (!settle(system, textures, 60000)) { check(false, "did not settle"); return; }
+    for (Texture* texture : textures) system.release(texture);
+    system.removeUnused();
+    double total = 0, worst = 0;
+    uint64_t frame = system.frame();
+    for (int i = 0; i < kFrames; i++) {
+        const auto before = std::chrono::steady_clock::now();
+        system.beginFrame(++frame);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+        total += ms;
+        worst = (std::max)(worst, ms);
+        Sleep(4);
+    }
+    std::printf("  %d textures: %.1f ms of the game thread in %d frames, %.2f ms in the longest\n", kTextures, total, kFrames, worst);
+    check(total / kTextures < 0.02, "the game thread spent %.3f ms per removed texture", total / kTextures);
+}
+
 // The slots of ITexture, read from the vtable by index as client.dll's compiled calls do.
 template <class R, class... A>
 R callSlot(void* object, int slot, A... args) {
@@ -1738,7 +1770,7 @@ int main(int argc, char** argv) {
         if (wanted('G')) { testStreaming(gpu); reportDebugMessages(gpu, "streaming"); }
         if (wanted('I')) testMissingFile(gpu);
         if (wanted('J')) testIntegerHdr(gpu);
-        if (wanted('K')) { testLifetime(gpu); reportDebugMessages(gpu, "removal and rereads"); }
+        if (wanted('K')) { testLifetime(gpu); testMassRemoval(gpu); reportDebugMessages(gpu, "removal and rereads"); }
         if (wanted('H')) { testProceduralAndRenderTargets(gpu); reportDebugMessages(gpu, "render targets"); }
         if (warp && !only.empty() && only.find("hw") == std::string::npos) break;
     }

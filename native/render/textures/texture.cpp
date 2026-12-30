@@ -16,7 +16,7 @@ constexpr uint32_t kBlockSize = 4;
 constexpr int kBoundGraceFrames = 3;        // a texture bound this recently is "wanted"
 constexpr size_t kKeepBufferBytes = 16u << 20;   // a worker's read buffer larger than this is dropped after use
 constexpr int kFileMipsFloorForBlocks = 4;
-constexpr std::chrono::microseconds kRetireTimePerFrame{1500};   // game thread time a frame spends freeing retired contents
+constexpr size_t kFreedPerJob = 16;            // retired contents one job frees: a worker is held for a few milliseconds at most
 // How long the executor waits for a frame's collected copies. They are a few kilobytes, but the copy queue runs them after every
 // copy submitted before them, up to a full ring of streamed mips. Past the limit the draws go on: a rectangle that is not on the
 // GPU yet shows what the texture held before, for that frame.
@@ -757,12 +757,12 @@ void TextureSystem::applyReplacements() {
     replacements_ = std::move(waiting);
 }
 
-// Releasing a GPU resource costs a fraction of a millisecond, and a new picmip retires every loaded texture at once: the frees are
-// spread over the frames.
+// Releasing a GPU resource costs a fraction of a millisecond in the driver, and a load or a new picmip retires thousands of textures
+// at once: a worker does it, one job at a time.
 void TextureSystem::freeRetired() {
+    if (freeJob_.pending != 0) return;
     const uint64_t now = frame_.load(std::memory_order_relaxed);
-    const auto deadline = std::chrono::steady_clock::now() + kRetireTimePerFrame;
-    for (size_t i = 0; i < retired_.size() && std::chrono::steady_clock::now() < deadline;) {
+    for (size_t i = 0; i < retired_.size() && freeing_.size() < kFreedPerJob;) {
         const Texture& contents = *retired_[i].contents;
         const bool idle = contents.pendingJobs_.load() == 0 && contents.pendingPublications_.load() == 0;
         // Draws recorded up to kBoundGraceFrames ago may still be executing on the GPU with the old contents.
@@ -770,9 +770,12 @@ void TextureSystem::freeRetired() {
             i++;
             continue;
         }
-        retired_[i] = std::move(retired_.back());
+        freeing_.push_back(std::move(retired_[i].contents));
+        if (i + 1 < retired_.size()) retired_[i] = std::move(retired_.back());
         retired_.pop_back();
     }
+    if (freeing_.empty()) return;
+    config_.core->Submit([](void* system) { static_cast<TextureSystem*>(system)->freeing_.clear(); }, this, G64_STREAM, &freeJob_);
 }
 
 bool TextureSystem::waitForIdle(uint32_t timeoutMs) {
@@ -806,6 +809,7 @@ TextureStats TextureSystem::stats() const {
 
 TextureSystem::~TextureSystem() {
     waitForIdle(30000);
+    config_.core->Wait(&freeJob_, G64_STREAM);
     config_.uploader->waitIdle();
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& texture : textures_)
