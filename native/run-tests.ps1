@@ -78,6 +78,7 @@ $tests = @(
     New-Test spawnmenutest
     New-Test steamprogresstest
     New-Test fontcachetest
+    New-Test textdrawtest
     New-Test fstest
     New-Test dctest
     New-Test srtest

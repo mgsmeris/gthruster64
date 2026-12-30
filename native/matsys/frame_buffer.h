@@ -11,6 +11,7 @@
 // A buffer is written by the game thread, handed over whole, read by the render thread, handed back whole. No part of
 // it is shared while it is in use, so it needs no locks of its own.
 #pragma once
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -92,6 +93,8 @@ public:
     // Releases the retained objects in the order they were retained, and empties the buffer. Game thread only,
     // after the render thread finished with it.
     void recycle();
+    // The same until `deadline`: false when objects are left, and the next call of either goes on with those.
+    bool recycleUntil(std::chrono::steady_clock::time_point deadline);
 
     size_t commandCount() const { return commandCount_; }
     size_t commandBytes() const { return commandBytes_; }
@@ -141,6 +144,7 @@ private:
     size_t commandChunk_ = 0;
     size_t dataPage_ = 0;
     std::vector<Retained> retained_;
+    size_t released_ = 0;        // so many of retained_, from its start, are released: recycleUntil stopped there
     std::vector<Preparation> preparations_;
     size_t commandCount_ = 0;
     size_t commandBytes_ = 0;

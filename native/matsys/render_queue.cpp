@@ -18,6 +18,10 @@ namespace g64ms {
 namespace {
 
 constexpr wchar_t kRenderThreadName[] = L"MatRender";
+// The game thread's time at the end of a frame for releasing what finished buffers kept: more than the whole hand over of a usual frame takes. It grows
+// with the buffers that wait, so that a scene that always needs more does not fall behind without end.
+constexpr std::chrono::microseconds kReleaseTimePerFrame{1500};
+constexpr std::chrono::microseconds kReleaseTimePerWaitingBuffer{100};
 
 uint64_t nanosecondsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
@@ -114,7 +118,11 @@ void RenderQueue::publishPartial() {
     if (!recording_->empty()) publish(false);
 }
 
-void RenderQueue::collectCompleted(bool all) {
+void RenderQueue::collectWithinFrame() {
+    collect(false, std::chrono::steady_clock::now() + kReleaseTimePerFrame + kReleaseTimePerWaitingBuffer * static_cast<int64_t>(held_.size()));
+}
+
+void RenderQueue::collect(bool all, std::chrono::steady_clock::time_point deadline) {
     std::vector<std::unique_ptr<FrameBuffer>> done;
     done.swap(held_);
     {
@@ -123,12 +131,12 @@ void RenderQueue::collectCompleted(bool all) {
         finished_.clear();
     }
     const uint64_t framesDone = executedFrames_.load(std::memory_order_acquire);
+    bool inTime = true;
     for (std::unique_ptr<FrameBuffer>& buffer : done) {
-        if (!all && buffer->heldForFrame() && buffer->frame() >= framesDone) {
+        if (!inTime || (!all && buffer->heldForFrame() && buffer->frame() >= framesDone) || !(inTime = buffer->recycleUntil(deadline))) {
             held_.push_back(std::move(buffer));
             continue;
         }
-        buffer->recycle();
         if (free_.size() < kMaxFreeBuffers) free_.push_back(std::move(buffer));
     }
 }
@@ -145,7 +153,7 @@ void RenderQueue::endFrame() {
     if (beforeWait_) beforeWait_(beforeWaitContext_);
     publish(true);
     if (!threaded()) {
-        collectCompleted();
+        collectWithinFrame();
         return;
     }
     {
@@ -158,7 +166,7 @@ void RenderQueue::endFrame() {
             progress_.wait(lock, [&] { return !behind(); });
         }
     }
-    collectCompleted();
+    collectWithinFrame();
 }
 
 void RenderQueue::drain() {

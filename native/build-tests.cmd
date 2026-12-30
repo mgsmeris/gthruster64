@@ -45,6 +45,7 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propambienttest.cpp /Feobj\propa
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ spawnmenutest.cpp /Feobj\spawnmenutest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ steamprogresstest.cpp /Feobj\steamprogresstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ fontcachetest.cpp /Feobj\fontcachetest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ textdrawtest.cpp /Feobj\textdrawtest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\proprelighttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessiontest.cpp session\recorder.cpp /Feobj\sessiontest.exe advapi32.lib user32.lib || exit /b 1
 rem luaccalltest and weaponfieldstest run on GMod's Lua VM and, with "newvm", on ours

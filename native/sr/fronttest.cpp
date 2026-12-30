@@ -1293,6 +1293,73 @@ void testHiddenLod(const PackLibrary& library, const std::vector<std::string>& p
     check(differ == 0 && compared > 0, "a hidden model reports the LOD and the metric of the draw that was left out", std::to_string(differ) + " differ");
 }
 
+// A pass over static props asks about all of them first. One the occluders could not answer for then is asked about again when it is
+// drawn, and passed by if it is hidden: nothing is recorded, and its proxies run as often as for one that is seen.
+void testLateOccluders(const PackLibrary& library, const std::vector<std::string>& paths) {
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    const auto rigid = [](const HardwareModel& model) { return model.numBones <= 1; };
+    check(loadScene(library, paths, rig, &scene, rigid), "late occluders: a static prop model to draw");
+    if (!scene.hardware.numLods) return;
+    DrawModelInfo info = {};
+    info.studioHdr = scene.header.data();
+    info.hardwareData = &scene.hardware;
+    Matrix3x4 place = {};
+    place[0][0] = place[1][1] = place[2][2] = 1.0f;
+    const auto draw = [&](bool hidden, bool late) {
+        rig.render.boxIsHidden = [hidden](const float*, const float*, const float (*)[4]) { return hidden; };
+        rig.render.hidesLateNow = late;
+        rig.front.BeginFrame();
+        rig.front.beginPropPass();
+        rig.front.drawVisibleProp(info, place, 0);
+        rig.front.endPropPass();
+        rig.front.EndFrame();
+        rig.render.presentFrame();
+        rig.render.executeFrames();
+        return !rig.render.frames.back().empty();
+    };
+    check(draw(false, false) && draw(false, true), "a visible prop is drawn, whenever the occluders came");
+    check(draw(true, false), "a prop the pass had its answer for is not asked about again");
+    check(!draw(true, true), "a prop whose answer came late is left out");
+    rig.render.boxIsHidden = nullptr;
+    rig.front.UnloadModel(&scene.hardware);
+}
+
+// What our part of a draw takes the calling thread for an animated model that is seen and for one that is hidden, and what recording it
+// takes a worker (here inline). The front is a fake one, so the real cost of a seen model is higher: binds, slots, the render thread.
+void timeHiddenModels(const PackLibrary& library, const std::vector<std::string>& paths) {
+    constexpr int kDraws = 360, kFrames = 60;
+    FrontRig rig(StudioDrawer::Mode::Inline, 1);
+    Scene scene;
+    const auto character = [](const HardwareModel& model) { return model.numBones >= 40 && model.lodGeometry[0].meshes.size() >= 3; };
+    if (!loadScene(library, paths, rig, &scene, character)) return;
+    std::vector<BoneMatrix> bones(static_cast<size_t>(reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones));
+    for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+    const auto time = [&](bool hidden) {
+        rig.render.boxIsHidden = [hidden](const float*, const float*, const float (*)[4]) { return hidden; };
+        double best = 1e30;
+        for (int frame = 0; frame < kFrames; ++frame) {
+            rig.front.BeginFrame();
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < kDraws; ++i) {
+                DrawModelInfo info = {};
+                info.studioHdr = scene.header.data();
+                info.hardwareData = &scene.hardware;
+                rig.front.DrawModel(nullptr, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {0, 0, 0}, 0);
+            }
+            best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / kDraws);
+            rig.front.EndFrame();
+            rig.render.presentFrame();
+            rig.render.executeFrames();
+        }
+        return best;
+    };
+    const double seen = time(false), unseen = time(true);
+    printf("%d draws of a model with %zu bones: %.2f us each when seen, %.2f us when hidden (a fake front)\n", kDraws, bones.size(), seen, unseen);
+    rig.render.boxIsHidden = nullptr;
+    rig.front.UnloadModel(&scene.hardware);
+}
+
 // The arithmetic of bone_box.h, one bone and one weight at a time.
 float plainStretch(const BoneMatrix& bone) {
     const auto& m = bone.m;
@@ -2251,6 +2318,8 @@ int main(int argc, char** argv) {
     testPendingModels(library, paths);
     testOccluderBoxes(library, candidates);
     testHiddenLod(library, candidates);
+    testLateOccluders(library, library.modelPaths());
+    timeHiddenModels(library, library.modelPaths());
     testDebugDraws(library, candidates);
 
     if (failures || !skipped) printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");

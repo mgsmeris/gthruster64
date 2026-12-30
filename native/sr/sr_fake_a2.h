@@ -92,9 +92,11 @@ public:
     std::function<bool(GeometryHandle)> geometryIsLive;
     // Asked for every box the front tests against the occluders, and for the materials of the ones it hides.
     std::function<bool(const float low[3], const float high[3], const float modelToWorld[3][4])> boxIsHidden;
+    bool hidesLateNow = false;      // what boxIsHidden says may have changed since the first question
     std::function<bool(void* material)> materialDrawsPastDepth;
 
-    bool staticPropHidden(const float low[3], const float high[3], const float modelToWorld[3][4], bool) override { return boxIsHidden && boxIsHidden(low, high, modelToWorld); }
+    bool staticPropHidden(const float low[3], const float high[3], const float modelToWorld[3][4], BoxOf) override { return boxIsHidden && boxIsHidden(low, high, modelToWorld); }
+    bool hidesLate() override { return hidesLateNow; }
     bool drawsPastDepth(void* material) override { return materialDrawsPastDepth && materialDrawsPastDepth(material); }
 
     // The light on the material system's context: what the front was last given.

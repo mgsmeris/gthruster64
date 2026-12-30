@@ -580,7 +580,7 @@ bool StudioRenderFront::hiddenByOccluders(const void* hardwareData, const Matrix
     HardwareModel* model = hardwareModelOf(const_cast<StudioHardwareData*>(static_cast<const StudioHardwareData*>(hardwareData)));
     if (!model || model->numBones > 1 || model->meshHigh.x < model->meshLow.x) return false;    // the call has one matrix only
     const float low[3] = {model->meshLow.x, model->meshLow.y, model->meshLow.z}, high[3] = {model->meshHigh.x, model->meshHigh.y, model->meshHigh.z};
-    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) != 0) && !staticPropDrawsPastDepth(model);
+    return services_->front->staticPropHidden(low, high, modelToWorld, (passes & kPassModel) ? RenderFront::BoxOf::Prop : RenderFront::BoxOf::PropDetails) && !staticPropDrawsPastDepth(model);
 }
 
 // The same test for an animated model (an entity): only the world occludes, and the world does not move, so a moving entity is
@@ -602,7 +602,7 @@ bool StudioRenderFront::entityHiddenByOccluders(const DrawModelInfo& info, const
     BoneBox box;
     if (!boxOfBones(bones, model->boneReach, model->boneFlexReach, flex, &box)) return false;
     static const float identity[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
-    return services_->front->staticPropHidden(box.low, box.high, identity, true) && !drawsPastDepth(*model);
+    return services_->front->staticPropHidden(box.low, box.high, identity, RenderFront::BoxOf::Entity) && !drawsPastDepth(*model);
 }
 
 // Whether one of the materials the model can be drawn with now shows where the model is hidden, whichever body and skin are asked for.
@@ -643,7 +643,7 @@ bool StudioRenderFront::propHidden(const void* hardwareData, const Matrix3x4& mo
 }
 
 void StudioRenderFront::drawVisibleProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags) {
-    drawStaticProp(info, modelToWorld, flags, passesFor(info, flags), false);
+    drawStaticProp(info, modelToWorld, flags, passesFor(info, flags), services_->front->hidesLate());
 }
 
 bool StudioRenderFront::overridden() const {

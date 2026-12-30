@@ -59,6 +59,7 @@
 #include "modelrefresh.h"
 #include "fontcache.h"
 #include "glyphlookup.h"
+#include "textdraw.h"
 #include "lightcache.h"
 #include "propambient.h"
 #include "proprelight.h"
@@ -2541,6 +2542,40 @@ static void RemoveGlyphLookup()
     g_glyphLookupAt = nullptr;
 }
 
+// Whole strings (textdraw.h): text is drawn in fewer draws and measured in one pass, on top of the glyph lookups.
+static bool g_textDrawOn;
+
+static void InstallTextDrawOnce()   // game thread, between frames, after the glyph lookups
+{
+    static bool tried;
+    if (tried || !OptionOn("vgui_text_draw")) return;
+    tried = true;
+    const char* why = g_glyphLookupAt ? textdraw::CheckSite(g_glyphLookupAt) : "vgui_glyph_lookup is off or not installed";
+    unsigned char* stubs = why ? nullptr : AllocNear(g_glyphLookupAt, textdraw::StubBytes);
+    if (!why && !stubs) why = "no memory near the module";
+    if (!why && !textdraw::HookSite(g_glyphLookupAt, stubs)) why = "could not unprotect the text functions";
+    if (why) { Log("text drawing: not rewritten (%s)", why); return; }
+    g_textDrawOn = true;
+    Log("text drawing: the characters of a string are drawn by texture page, text sizes are added up in one pass");
+}
+
+static void RemoveTextDraw()
+{
+    if (!g_textDrawOn) return;
+    if (const char* why = textdraw::Unhook()) Log("text drawing: not all restored (%s)", why);
+    g_textDrawOn = false;
+}
+
+static void LogTextDraw()
+{
+    static uint64_t logged;
+    const textdraw::Report& report = textdraw::g_report;
+    if (!g_textDrawOn || report.strings == logged) return;
+    logged = report.strings;
+    Log("text drawing: %llu strings in %llu draws instead of %llu; %llu strings left to the game's function", static_cast<unsigned long long>(report.strings),
+        static_cast<unsigned long long>(report.draws), static_cast<unsigned long long>(report.shippedDraws), static_cast<unsigned long long>(report.shipped));
+}
+
 // Font cache (fontcache.h): characters Windows drew once are not drawn again after surface.CreateFont emptied the glyph cache.
 static bool g_fontCacheOn;
 static bool g_fontAheadOn;   // fonts of faces without hinting programs are drawn ahead (vgui_font_ahead)
@@ -3503,6 +3538,7 @@ static void RunTasks(lua_State* main)
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallTextDrawOnce();
         InstallFontCacheOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
@@ -3547,11 +3583,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogFontCache(); LogFontAhead(); LogLightMarks();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogTextDraw(); LogFontCache(); LogFontAhead(); LogLightMarks();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemovePoseBuffers(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveFontCache(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveLightMarks(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveEntityWalks(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemovePoseBuffers(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveFontCache(); RemoveTextDraw(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveLightMarks(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveEntityWalks(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3591,6 +3627,7 @@ extern "C" void PcallPre(lua_State* L)
         InstallDispShadowOnce();
         InstallModelRefreshOnce();
         InstallGlyphLookupOnce();
+        InstallTextDrawOnce();
         InstallFontCacheOnce();
         InstallPanelOrderOnce();
         InstallSpawnIconsOnce();
@@ -4419,6 +4456,7 @@ R"(  |___/)",
         { g_dispShadowAt != nullptr, "displacement shadows", "shadow vertex step rewritten" },
         { g_modelRefreshAt != nullptr, "model refresh", "addon mounts reload only the entities that need it" },
         { g_glyphLookupAt != nullptr, "glyph lookups", "cached text characters answered inline" },
+        { g_textDrawOn, "text drawing", "fewer draw calls per string" },
         { g_fontCacheOn, "font cache", "a new font does not have all text drawn again" },
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },

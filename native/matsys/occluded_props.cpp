@@ -97,7 +97,7 @@ void OccludedProps::markCapture(FrameBuffer& buffer, const QueuedRenderContext& 
     if (context.sceneDepthClears() == markedClears_ || !context.worldDrawnInView() || !Sa12OccludedProps() || !context.recordsSceneView()) return;
     markedClears_ = context.sceneDepthClears();
     // Asked in every view: it notes where the eye is.
-    if (!captureHelps(context, frame) || software_.pays()) {
+    if (!captureHelps(context, frame) || software_.replacesCaptures()) {
         ++counts_.unhelpful;
         return;
     }

@@ -89,12 +89,12 @@ void SoftwareOcclusion::beginView(const QueuedRenderContext& context) {
     scheduled_ = schedule_.beginView(now);
     if (!scheduled_) {
         counts_.rested++;
+        hiddenPerView_ = 0.0;
         return;
     }
-    waited_ = asked_ = meshesLeftOut_ = false;
+    askedEarly_ = meshesLeftOut_ = false;
     verticesCopied_ = 0;
     hidden_ = 0;
-    waitedMicroseconds_ = 0.0;
     collecting_.draws.clear();
     collecting_.indices.clear();
     context.backBufferSize(collecting_.width, collecting_.height);
@@ -104,8 +104,8 @@ void SoftwareOcclusion::beginView(const QueuedRenderContext& context) {
 void SoftwareOcclusion::endView() {
     if (!scheduled_) return;
     scheduled_ = false;
-    if (asked_ && !waited_) schedule_.viewWithoutWait(ready_.load(std::memory_order_acquire) && readyAt_ - askedAt_ < kLongestWait);
-    schedule_.endView(hidden_, waitedMicroseconds_, !meshesLeftOut_ && allLearnt_.load(std::memory_order_relaxed), Clock::now());
+    hiddenPerView_ += (hidden_ - hiddenPerView_) * kNewestViewsShare;
+    schedule_.endView(hidden_, !meshesLeftOut_ && allLearnt_.load(std::memory_order_relaxed), Clock::now());
 }
 
 void SoftwareOcclusion::worldTriangles(const QueuedRenderContext& context, const WorldTriangles& triangles) {
@@ -150,7 +150,6 @@ void SoftwareOcclusion::makeGrid(void* self) {
     const Clock::time_point start = Clock::now();
     occlusion.rasteriser_.rasterise(occlusion.view_, occlusion.runner_, occlusion.grid_);
     occlusion.gridNanoseconds_.store(nanosecondsSince(start), std::memory_order_relaxed);
-    occlusion.readyAt_ = Clock::now();
     occlusion.ready_.store(true, std::memory_order_release);
     occlusion.view_.draws.clear();      // the meshes may go
     if (!occlusion.rasteriser_.hasUnknown()) {
@@ -172,7 +171,9 @@ void SoftwareOcclusion::learnTriangles(void* self) {
 SoftwareOcclusion::Answer SoftwareOcclusion::test(const QueuedRenderContext& context, const float boxMin[3], const float boxMax[3],
                                                   const float modelToWorld[3][4], bool counted) {
     worldEnds(context);     // a view without brush entities ends its world at its first model
-    if (stage_ != Stage::Submitted || !sameView(context) || !waitForGrid()) {
+    const bool submitted = stage_ == Stage::Submitted && sameView(context);
+    if (!submitted || !ready_.load(std::memory_order_acquire)) {
+        askedEarly_ |= submitted;
         counts_.notReady += counted;
         return Answer::NotReady;
     }
@@ -185,25 +186,9 @@ SoftwareOcclusion::Answer SoftwareOcclusion::test(const QueuedRenderContext& con
     return hidden ? Answer::Hidden : Answer::Visible;
 }
 
-bool SoftwareOcclusion::waitForGrid() {
-    if (ready_.load(std::memory_order_acquire)) return true;
-    if (asked_) return false;
-    asked_ = true;
-    askedAt_ = Clock::now();
-    if (!schedule_.mayWait()) return false;
-    waited_ = true;
-    counts_.waited++;
-    bool ready = false;
-    while (!ready && Clock::now() - askedAt_ < kLongestWait) {
-        _mm_pause();
-        ready = ready_.load(std::memory_order_acquire);
-    }
-    const uint64_t nanoseconds = nanosecondsSince(askedAt_);
-    counts_.waitNanoseconds += nanoseconds;
-    waitedMicroseconds_ = static_cast<double>(nanoseconds) / 1e3;
-    counts_.ranOut += !ready;
-    schedule_.waitEnded(ready);
-    return ready;
+void SoftwareOcclusion::countEntity(bool hidden) {
+    counts_.entities++;
+    counts_.entitiesHidden += hidden;
 }
 
 void SoftwareOcclusion::finishGrid() {
@@ -214,13 +199,13 @@ void SoftwareOcclusion::report() {
     const Counts& c = counts_;
     if (nextReport_ != Clock::time_point{} && c.views + c.rested + c.late != 0) {
         const auto perView = [&](uint64_t sum) { return c.views ? static_cast<double>(sum) / static_cast<double>(c.views) : 0.0; };
-        Note("software occlusion in the last 10 s: %llu tested, %llu hidden (%.1f %%), %llu without a grid; %llu views with %.0f world triangles, "
-             "grid %.3f ms, game thread waited %.3f ms a view (%llu waits, %llu ran out); "
+        Note("software occlusion in the last 10 s: %llu tested, %llu hidden (%.1f %%), %llu asked without a grid; "
+             "animated models: %llu asked about, %llu hidden; %llu views with %.0f world triangles, grid %.3f ms; "
              "%llu views late, %llu left without one as grids hid too little",
              static_cast<unsigned long long>(c.tested), static_cast<unsigned long long>(c.culled),
              c.tested ? 100.0 * static_cast<double>(c.culled) / static_cast<double>(c.tested) : 0.0, static_cast<unsigned long long>(c.notReady),
-             static_cast<unsigned long long>(c.views), perView(c.triangles), perView(c.gridNanoseconds) / 1e6, perView(c.waitNanoseconds) / 1e6,
-             static_cast<unsigned long long>(c.waited), static_cast<unsigned long long>(c.ranOut), static_cast<unsigned long long>(c.late),
+             static_cast<unsigned long long>(c.entities), static_cast<unsigned long long>(c.entitiesHidden), static_cast<unsigned long long>(c.views),
+             perView(c.triangles), perView(c.gridNanoseconds) / 1e6, static_cast<unsigned long long>(c.late),
              static_cast<unsigned long long>(c.rested));
     }
     counts_ = Counts{};

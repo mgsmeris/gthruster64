@@ -172,6 +172,62 @@ void testFrameBuffer() {
     check(places[5] == places[7], "a buffer used again allocates nothing for the same recording");
 }
 
+// What a buffer kept can be released in parts: every object once, in order, and the buffer is used again only after the last.
+void testReleaseInParts() {
+    static std::vector<int> order;
+    order.clear();
+    constexpr int kObjects = 1000;
+    std::vector<int> objects(kObjects);
+    FrameBuffer buffer;
+    for (int i = 0; i < kObjects; ++i) {
+        objects[i] = i;
+        buffer.retain(&objects[i], [](void* object) { order.push_back(*static_cast<int*>(object)); });
+    }
+    const auto past = std::chrono::steady_clock::now();
+    int calls = 1;
+    while (!buffer.recycleUntil(past)) {
+        check(!buffer.empty(), "a buffer with objects left is not empty");
+        ++calls;
+    }
+    bool inOrder = order.size() == static_cast<size_t>(kObjects);
+    for (int i = 0; inOrder && i < kObjects; ++i) inOrder = order[i] == i;
+    check(inOrder && calls > 10 && buffer.empty(), "releasing in parts releases every object once and in order");
+}
+
+// The frames after a load: one keeps far more than others. No frame pays for all of it, the rest follows, and a wait releases everything.
+void testReleaseTimeLimit() {
+    static std::atomic<int> released;
+    const auto slowRelease = [](void*) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+        while (std::chrono::steady_clock::now() < end) {}
+        released.fetch_add(1);
+    };
+    constexpr int kObjects = 2000;   // 40 ms of releasing
+    for (int threaded = 0; threaded < 2; ++threaded) {
+        released = 0;
+        Executor executor;
+        RenderQueue queue({&executor, 2, threaded != 0});
+        record(queue, 1);
+        for (int i = 0; i < kObjects; ++i) queue.recording().retain(&executor, slowRelease);
+        int mostInOneFrame = 0;
+        int frames = 0;
+        for (; released < kObjects && frames < 200; ++frames) {
+            const int before = released;
+            record(queue, 2);
+            queue.endFrame();
+            mostInOneFrame = (std::max)(mostInOneFrame, released - before);
+            if (threaded) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(released == kObjects && frames > 5, "what a full frame kept is released over several frames");
+        check(mostInOneFrame < kObjects / 4, "no frame releases more than its time allows");
+
+        for (int i = 0; i < kObjects; ++i) queue.recording().retain(&executor, slowRelease);
+        queue.endFrame();
+        queue.drain();
+        check(released == 2 * kObjects, "a wait for the render thread releases everything");
+    }
+}
+
 void testInlineMatchesThreaded() {
     uint64_t results[2] = {};
     for (int threaded = 0; threaded < 2; ++threaded) {
@@ -721,6 +777,8 @@ void testBatchMemory() {
 
 int main() {
     testFrameBuffer();
+    testReleaseInParts();
+    testReleaseTimeLimit();
     testInlineMatchesThreaded();
     testTwoFrameLead();
     testNoWaitWhenRenderKeepsUp();

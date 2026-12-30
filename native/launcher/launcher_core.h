@@ -706,7 +706,7 @@ inline const std::vector<Feature>& Features()
         { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
         { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
-        { "vgui_glyph_lookup", {}, L"Faster text drawing", L"font cache searches inline; untested", Group::Materials, false },
+        { "vgui_glyph_lookup", { "vgui_text_draw" }, L"Faster text drawing", L"faster font lookups, fewer draw calls per text; untested", Group::Materials, false },
         { "vgui_font_cache", {}, L"Shorter freezes on new fonts", L"drawn text is kept when an addon makes a font; untested", Group::Materials, true },
         { "vgui_font_ahead", {}, L"New fonts drawn ahead", L"text in addon fonts without hinting is drawn on another thread before it shows; needs the row above; untested", Group::Materials, false },
         { "spawn_menu", {}, L"Smoother spawn menu", L"model icons load over several frames; untested", Group::Materials, true },

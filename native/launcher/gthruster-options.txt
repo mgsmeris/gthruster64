@@ -44,6 +44,9 @@ material_cache=1
 # vgui_glyph_lookup: text drawing finds each character's width and glyph in the font caches with an inline tree search
 # (vguimatsurface.dll, same results). Tested offline only
 vgui_glyph_lookup=0
+# vgui_text_draw: with vgui_glyph_lookup. A string is drawn with fewer draw calls: its characters are grouped by the texture they are on,
+# unless they overlap. Text sizes are added up in one pass. Same pixels and sizes in the offline test, not tested in game
+vgui_text_draw=0
 # vgui_font_cache: when an addon makes a font, the game throws all drawn text away. The characters' pixels are kept (32 MB at most),
 # so Windows does not draw them again. Same pixels in the offline test. At work in a session of
 # 29 Dec 2026: 2,703 characters in 30 s came from kept pixels, 1,584 were drawn by Windows

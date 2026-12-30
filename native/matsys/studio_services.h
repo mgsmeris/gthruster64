@@ -64,13 +64,14 @@ public:
     float pixelWidthOfSphere(const float origin[3], float radius) override;
     void setAmbientCube(const sr::Vec4* ambientCube) override;
     void setLocalLights(int lightCount, const sr::LightDesc* lights) override;
-    bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) override;
+    bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], BoxOf of) override;
     bool drawsPastDepth(void* material) override;
     bool drawPropPicture(const sr::PropPicture& prop) override;
     void endPropPicture() override;
     void beginPropPass() override;
     void endPropPass() override;
     bool culls() override { return occluded_.culls(); }
+    bool hidesLate() override { return occluded_.software().answersLate(); }
     bool drawsPictures() override { return FarImpostors::ready(); }
     bool materialLoading(void* material, bool start) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;

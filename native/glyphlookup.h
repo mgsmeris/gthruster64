@@ -28,6 +28,9 @@
 // is the stock one (98AF0: the 16-bit character; DA40: font handle, then character) the walk
 // compares inline; any other less function is called as before. The entry bytes and the code
 // the fast paths mirror are verified first; removal writes the entry bytes back.
+//
+// Most searches walk nothing: the place where a key was found last is tried first. A tree holds
+// a key once, so a node in use with that key is the one the walk would end at.
 #pragma once
 #include <windows.h>
 #include <cstdint>
@@ -86,10 +89,27 @@ inline void* g_fontManager;
 inline FontManagerQuery g_isBitmapFont, g_isAdditiveFont;
 inline FontForCharFn g_fontForChar;
 
+// The element of a found node, or nullptr where the stock IsValidIndex check (98BCF, E42F) rejects the index.
+inline char* ValidElement(const char* tree, uint16_t index, size_t nodeSize)
+{
+    if (index == InvalidIndex || index >= *reinterpret_cast<const uint32_t*>(tree + TreeAllocated)) return nullptr;
+    if (index > *reinterpret_cast<const uint16_t*>(tree + TreeLastAlloc)) return nullptr;
+    char* node = *reinterpret_cast<char* const*>(tree + TreeNodes) + size_t(index) * nodeSize;
+    if (*reinterpret_cast<const uint16_t*>(node) == index) return nullptr;   // a free node links to itself
+    return node + NodeElement;
+}
+
+// Where each key was found last, by a hash of the key (game thread only, as the trees). A wrong guess costs one comparison.
+constexpr size_t Guesses = 4096;
+inline uint16_t g_abcGuesses[Guesses], g_glyphGuesses[Guesses];
+
+inline size_t GuessSlot(uint64_t key) { return static_cast<size_t>(key * 0x9E3779B97F4A7C15ull >> 52); }
+static_assert(Guesses == size_t(1) << (64 - 52));
+
 // The node the stock search finds, or InvalidIndex. `keyOf` gives the inline comparison key of an element when the
 // tree's less function is the stock one.
 template <size_t NodeSize, class Key, class KeyOf>
-uint16_t Find(const char* tree, const void* key, LessFn stockLess, KeyOf keyOf)
+uint16_t Find(const char* tree, const void* key, LessFn stockLess, uint16_t& guess, KeyOf keyOf)
 {
     const LessFn less = *reinterpret_cast<const LessFn*>(tree + TreeLess);
     const char* nodes = *reinterpret_cast<const char* const*>(tree + TreeNodes);
@@ -99,6 +119,9 @@ uint16_t Find(const char* tree, const void* key, LessFn stockLess, KeyOf keyOf)
         // The keys are integers, so "neither less" is equality, and the side to go down is picked by address
         // (no branch on the comparison, which a search mispredicts at about every other level).
         const Key wanted = keyOf(static_cast<const char*>(key));
+        // An emptied tree has no root and says nothing about which of its nodes were ever written.
+        if (index == InvalidIndex) return InvalidIndex;
+        if (const char* guessed = ValidElement(tree, guess, NodeSize); guessed && keyOf(guessed) == wanted) return guess;
         while (index != InvalidIndex)
         {
             const char* node = nodes + size_t(index) * NodeSize;
@@ -106,6 +129,7 @@ uint16_t Find(const char* tree, const void* key, LessFn stockLess, KeyOf keyOf)
             if (here == wanted) break;
             index = *reinterpret_cast<const uint16_t*>(node + (here < wanted ? 2 : 0));
         }
+        if (index != InvalidIndex) guess = index;
         return index;
     }
     while (index != InvalidIndex)
@@ -121,68 +145,75 @@ uint16_t Find(const char* tree, const void* key, LessFn stockLess, KeyOf keyOf)
 // The width cache compares the character as an unsigned 16-bit value (98AF0).
 inline uint16_t FindAbc(const void* key, const char* tree)
 {
-    return Find<AbcNodeSize, uint16_t>(tree, key, g_abcLess,
+    uint16_t& guess = g_abcGuesses[GuessSlot(reinterpret_cast<uintptr_t>(tree) ^ uint64_t(*static_cast<const uint16_t*>(key)) << 48)];
+    return Find<AbcNodeSize, uint16_t>(tree, key, g_abcLess, guess,
                                        [](const char* element) { return *reinterpret_cast<const uint16_t*>(element + AbcChar); });
 }
 
 // The glyph cache compares font << 32 | character, unsigned (DA40).
 inline uint16_t FindGlyph(const void* key, const char* tree)
 {
-    return Find<GlyphNodeSize, uint64_t>(tree, key, g_glyphLess, [](const char* element) {
+    const auto keyOf = [](const char* element) {
         return uint64_t(*reinterpret_cast<const uint32_t*>(element + GlyphFont)) << 32 | *reinterpret_cast<const uint16_t*>(element + GlyphChar);
-    });
+    };
+    return Find<GlyphNodeSize, uint64_t>(tree, key, g_glyphLess, g_glyphGuesses[GuessSlot(keyOf(static_cast<const char*>(key)))], keyOf);
 }
 
-// The element of a found node, or nullptr where the stock IsValidIndex check (98BCF, E42F) rejects the index.
-inline char* ValidElement(const char* tree, uint16_t index, size_t nodeSize)
-{
-    if (index == InvalidIndex || index >= *reinterpret_cast<const uint32_t*>(tree + TreeAllocated)) return nullptr;
-    if (index > *reinterpret_cast<const uint16_t*>(tree + TreeLastAlloc)) return nullptr;
-    char* node = *reinterpret_cast<char* const*>(tree + TreeNodes) + size_t(index) * nodeSize;
-    if (*reinterpret_cast<const uint16_t*>(node) == index) return nullptr;   // a free node links to itself
-    return node + NodeElement;
-}
+struct Widths { int a, b, c; };
 
-// GetCharABCWidths for a cached character, as 98BF2-98C22 answers it.
-inline void FastAbc(char* font, int ch, int* a, int* b, int* c)
+// The widths of a cached character, as 98BF2-98C22 reads them; false when the font has not measured it yet.
+inline bool CachedWidths(const char* font, wchar_t ch, Widths& out)
 {
     const uint32_t key[2] = { static_cast<uint16_t>(ch), 0 };
     const char* tree = font + FontWidths;
-    if (const char* widths = ValidElement(tree, FindAbc(key, tree), AbcNodeSize))
-    {
-        *a = static_cast<signed char>(widths[AbcA]);
-        *b = *reinterpret_cast<const int16_t*>(widths + AbcB);
-        *c = static_cast<signed char>(widths[AbcC]);
-        return;
-    }
-    g_abc(font, ch, a, b, c);
+    const char* widths = ValidElement(tree, FindAbc(key, tree), AbcNodeSize);
+    if (!widths) return false;
+    out = { static_cast<signed char>(widths[AbcA]), *reinterpret_cast<const int16_t*>(widths + AbcB), static_cast<signed char>(widths[AbcC]) };
+    return true;
 }
 
-// GetTextureForChar for a cached, rendered glyph of a non-bitmap font, as GetTextureForChars answers it: the draw
-// type (DEFAULT asks the font manager whether the font is additive, DF3C) picks one of the page's texture ids (E723),
-// and the coordinates are handed out as a pointer into the cache's node (E750). A glyph whose third and fourth
-// coordinates are both zero (or NaN) is not rendered yet (E585).
-inline bool FastGlyph(char* cache, int font, int type, wchar_t ch, int* textureId, float** coords)
+// GetCharABCWidths.
+inline void FastAbc(char* font, int ch, int* a, int* b, int* c)
+{
+    Widths widths;
+    if (!CachedWidths(font, static_cast<wchar_t>(ch), widths)) return g_abc(font, ch, a, b, c);
+    *a = widths.a;
+    *b = widths.b;
+    *c = widths.c;
+}
+
+// Which of a page's texture ids a font is drawn with: DEFAULT asks the font manager whether the font is additive (DF3C, E723).
+inline size_t TextureIndex(int font, int type)
 {
     const int drawType = type != 0 ? type : g_isAdditiveFont(g_fontManager, font) ? 2 : 1;
-    const int typeIndex = drawType - 1 < 0 ? 0 : (drawType - 1 > 1 ? 1 : drawType - 1);
+    return drawType - 1 < 0 ? 0 : (drawType - 1 > 1 ? 1 : drawType - 1);
+}
+
+// The coordinates of a cached, rendered glyph as a pointer into the cache's node (E750), and its texture id; nullptr when
+// it is not cached, or not rendered yet: its third and fourth coordinates are both zero (or NaN) then (E585).
+inline float* CachedGlyph(char* cache, int font, wchar_t ch, size_t textureIndex, int& textureId)
+{
+    const uint32_t key[2] = { static_cast<uint32_t>(font), static_cast<uint16_t>(ch) };
+    const char* tree = cache + CacheGlyphs;
+    char* glyph = ValidElement(tree, FindGlyph(key, tree), GlyphNodeSize);
+    if (!glyph) return nullptr;
+    float* uv = reinterpret_cast<float*>(glyph + GlyphCoords);
+    if (!(uv[2] < 0.0f || uv[2] > 0.0f || uv[3] < 0.0f || uv[3] > 0.0f)) return nullptr;
+    const uint32_t page = *reinterpret_cast<const uint32_t*>(glyph + GlyphPage);
+    textureId = (*reinterpret_cast<int16_t* const*>(cache + CachePages))[size_t(page) * PageTextureIds + textureIndex];
+    return uv;
+}
+
+// GetTextureForChar for a cached, rendered glyph of a non-bitmap font, as GetTextureForChars answers it.
+inline bool FastGlyph(char* cache, int font, int type, wchar_t ch, int* textureId, float** coords)
+{
+    const size_t textureIndex = TextureIndex(font, type);
     if (!g_isBitmapFont(g_fontManager, font) && g_fontForChar(g_fontManager, font, ch))
-    {
-        const uint32_t key[2] = { static_cast<uint32_t>(font), static_cast<uint16_t>(ch) };
-        const char* tree = cache + CacheGlyphs;
-        if (char* glyph = ValidElement(tree, FindGlyph(key, tree), GlyphNodeSize))
+        if (float* uv = CachedGlyph(cache, font, ch, textureIndex, *textureId))
         {
-            float* uv = reinterpret_cast<float*>(glyph + GlyphCoords);
-            if (uv[2] < 0.0f || uv[2] > 0.0f || uv[3] < 0.0f || uv[3] > 0.0f)
-            {
-                const uint32_t page = *reinterpret_cast<const uint32_t*>(glyph + GlyphPage);
-                const int16_t* pages = *reinterpret_cast<int16_t* const*>(cache + CachePages);
-                *textureId = pages[size_t(page) * PageTextureIds + size_t(typeIndex)];
-                *coords = uv;
-                return true;
-            }
+            *coords = uv;
+            return true;
         }
-    }
     return g_glyphs(cache, font, type, &ch, textureId, coords, 1);
 }
 

@@ -1,5 +1,5 @@
 // The way gthruster64-ingame.dll's static prop pass (propdraw.h) draws through our studiorender.dll: it asks which props are hidden
-// before it does any work for them, and draws the others without the question being asked again. Game thread only.
+// before it does any work for them, and draws the others. Game thread only.
 #pragma once
 
 namespace sr {
@@ -27,7 +27,7 @@ public:
     virtual bool holdsWhite(const void* hardware, int skin) = 0;
     // For a prop that is not drawn: leaves in its materials what the draw would.
     virtual void passBy(const void* info, const float* modelToWorld, int flags) = 0;
-    // DrawModelStaticProp for a prop hidden() said no to. `info` is a DrawModelInfo_t.
+    // DrawModelStaticProp for a prop hidden() said no to; one that is known to be hidden by now is only passed by. `info` is a DrawModelInfo_t.
     virtual void draw(const void* info, const float* modelToWorld, int flags) = 0;
 
 protected:

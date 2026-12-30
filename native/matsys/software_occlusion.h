@@ -2,6 +2,7 @@
 // system's part. On the game thread it notes the solid world triangles each scene view draws; where that view's world ends, worker
 // threads make a grid of covered cells from them (render/software_occluders.h), and the boxes of the props and models that follow
 // are tested against it. The grid is of the same view and frame as the box, so the eye may move. Where grids hide little, few are made.
+// Nobody waits for a grid: what is asked about before it is there is drawn, which is work the game thread has to do for most of it anyway.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -36,19 +37,24 @@ public:
     void detach(QueuedRenderContext& context);
     // Whether test() can hide anything in the last view the world was drawn in.
     bool answers() const { return enabled() && (stage_ == Stage::Collecting || stage_ == Stage::Submitted); }
-    // Whether the grids of late hid enough to pay for themselves.
-    bool pays() const { return enabled() && schedule_.pays(); }
+    // Whether the grids of late hid enough that a capture of the depth buffer beside them is not worth its GPU time.
+    bool replacesCaptures() const { return enabled() && schedule_.pays() && hiddenPerView_ >= kHiddenForNoCapture; }
     // The world of the view `context` records is drawn: the workers start on its grid. Later calls for the view do nothing.
     void worldEnds(const QueuedRenderContext& context);
-    // Whether the box is hidden in the view `context` records now, which is a scene view. The first question of a view waits for its
-    // grid, at most kLongestWait, unless the last waits were in vain (GridSchedule::mayWait). NotReady: no grid (yet), or the view is not the one the grid was made for.
+    // Whether the box is hidden in the view `context` records now, which is a scene view. NotReady: no grid (yet), or the view is not the
+    // one the grid was made for.
     Answer test(const QueuedRenderContext& context, const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool counted);
+    // Whether a box of this view that test() had no answer for may get one now: the grid came after the first question.
+    bool answersLate() const { return enabled() && stage_ == Stage::Submitted && askedEarly_ && ready_.load(std::memory_order_acquire); }
+    // Counts an animated model for the report, whatever hid it.
+    void countEntity(bool hidden);
     // The tests' view: waits until the grid of the view in progress is finished and its new triangles are known.
     void finishGrid();
 
 private:
-    static constexpr std::chrono::microseconds kLongestWait{500};
     static constexpr std::chrono::seconds kReportInterval{10};
+    static constexpr double kHiddenForNoCapture = 75.0;     // models of 4 us each: the 0.3 ms a capture takes the GPU
+    static constexpr double kNewestViewsShare = 1.0 / 16.0; // of a view in hiddenPerView_
     static constexpr size_t kMostIndices = 3 * 60000;       // of a view; what comes later is left out
     static constexpr size_t kMostTrianglesLearnt = 2048;    // after a view, about 5 ms: a new map's would take a worker many frames
     static constexpr size_t kMostVerticesCopied = 32768;    // in a view: once there are as many, further new meshes wait for the next
@@ -66,8 +72,9 @@ private:
     };
     struct Counts {
         uint64_t tested = 0, culled = 0, notReady = 0;
-        uint64_t views = 0, late = 0, rested = 0, waited = 0, ranOut = 0, triangles = 0;
-        uint64_t waitNanoseconds = 0, gridNanoseconds = 0;
+        uint64_t entities = 0, entitiesHidden = 0;
+        uint64_t views = 0, late = 0, rested = 0, triangles = 0;
+        uint64_t gridNanoseconds = 0;
     };
 
     bool wantsTriangles() const override { return enabled(); }
@@ -77,7 +84,6 @@ private:
     void endView();
     static void makeGrid(void* self);
     static void learnTriangles(void* self);
-    bool waitForGrid();
     void report();
 
     // game thread
@@ -85,15 +91,13 @@ private:
     ViewKey key_;
     occlusion::software::OccluderView collecting_;
     occlusion::software::GridSchedule schedule_;
+    double hiddenPerView_ = 0.0;        // a moving mean
     // of the current view
     bool scheduled_ = false;            // it was to get a grid
-    bool waited_ = false;
-    bool asked_ = false;                // for its grid, which was not there: at askedAt_
-    std::chrono::steady_clock::time_point askedAt_{};
+    bool askedEarly_ = false;           // for its grid, which was not there
     bool meshesLeftOut_ = false;        // their positions are not copied yet
     size_t verticesCopied_ = 0;
     uint32_t hidden_ = 0;
-    double waitedMicroseconds_ = 0.0;
 
     Counts counts_;
     std::chrono::steady_clock::time_point nextReport_{};
@@ -104,7 +108,6 @@ private:
     occlusion::software::OccluderGrid grid_;
     CoreRunner runner_;
     std::atomic<bool> ready_{false}, idle_{true};
-    std::chrono::steady_clock::time_point readyAt_{};   // the job's until ready_
     std::atomic<bool> allLearnt_{true};     // after the last view
     std::atomic<uint64_t> gridNanoseconds_{0};
     G64Counter job_{};

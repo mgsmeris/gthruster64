@@ -319,8 +319,10 @@ void StudioServices::setLocalLights(int lightCount, const sr::LightDesc* lights)
     if (context_) sr::ContextStream::setLocalLights(*context_, lightCount, lights);
 }
 
-bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) {
-    return occluded_.hidden(*context_, queue_->frameNumber(), boxMin, boxMax, modelToWorld, modelPass);
+bool StudioServices::staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], BoxOf of) {
+    const bool hidden = occluded_.hidden(*context_, queue_->frameNumber(), boxMin, boxMax, modelToWorld, of != BoxOf::PropDetails);
+    if (of == BoxOf::Entity) occluded_.software().countEntity(hidden);
+    return hidden;
 }
 
 bool StudioServices::drawsPastDepth(void* handle) {

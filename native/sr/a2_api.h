@@ -205,11 +205,12 @@ public:
     // two calls of the studio renderer (the engine turns the local lights off for static props with baked colours).
     virtual void setAmbientCube(const Vec4* ambientCube) { (void)ambientCube; }
     virtual void setLocalLights(int lightCount, const LightDesc* lights) { (void)lightCount; (void)lights; }
-    // Whether a static prop lay wholly behind the world in a recent frame of the main view, seen from about where the camera is
-    // now (docs/hiz-occlusion.md): its box in model space and its model-to-world matrix. `modelPass`: the call draws the prop's
-    // model (it is counted); its decal and shadow calls in the same frame get the same answer. False: draw it.
-    virtual bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], bool modelPass) {
-        (void)boxMin; (void)boxMax; (void)modelToWorld; (void)modelPass;
+    // Whose box staticPropHidden is asked about. The decal and shadow calls of a prop (PropDetails) are not counted.
+    enum class BoxOf { Prop, PropDetails, Entity };
+    // Whether what the box holds lies wholly behind the world in the main view (docs/hiz-occlusion.md, docs/software-occlusion.md): the
+    // box in model space and the model-to-world matrix. False: draw it.
+    virtual bool staticPropHidden(const float boxMin[3], const float boxMax[3], const float modelToWorld[3][4], BoxOf of) {
+        (void)boxMin; (void)boxMax; (void)modelToWorld; (void)of;
         return false;
     }
     // Game thread: memory valid until the frame has been executed.
@@ -242,6 +243,8 @@ public:
     virtual void endPropPass() {}
     // Whether staticPropHidden and drawPropPicture can answer true at all now: what they are asked costs the caller something to find.
     virtual bool culls() { return true; }
+    // Whether staticPropHidden can now answer true for a box of this view it answered false for: what hides came after the first question.
+    virtual bool hidesLate() { return false; }
     virtual bool drawsPictures() { return true; }
     // Game thread: whether the load of a material that FindMaterialEx answered is still running, without waiting for it. `start`: a load it
     // needs and that has not been asked for is started. False where materials are loaded inside the call that finds them.

@@ -75,6 +75,7 @@ extern "C" void Sa12SetOccludedProps(bool on);
 extern "C" void Sa12SetRenderScale(int percent);
 extern "C" void Sa12RenderScaleStats(uint64_t* scenes, uint64_t* depthPasses, uint32_t* width, uint32_t* height);
 extern "C" void Sa12SetSoftwareOcclusion(bool on);
+extern "C" const G64Core* G64CoreGet();
 extern "C" uint64_t Sa12SkyCoverageMadeLate();
 extern "C" void Sa12SceneEffectStats(uint64_t*, uint64_t*, bool*, bool*);
 extern "C" void Sa12OccluderStats(uint64_t* recorded, uint64_t* fromSamples);
@@ -1869,8 +1870,11 @@ int main(int argc, char** argv) {
                     std::vector<std::vector<uint8_t>> frames;
                     std::vector<std::vector<bool>> culled;
                     size_t elsewhereCulled = 0;
+                    size_t early = 0, earlyHidden = 0, lateFrames = 0;     // questions before the grid was there, and frames that said so
+                    std::vector<double> earlyMicroseconds;                 // by view
                 };
-                const auto renderRun = [&](bool software, bool captures, g64ms::BufferExecutor* runs) {
+                // `late`: every worker is busy when the world ends, so the props are first asked about without a grid, as by a prop pass.
+                const auto renderRun = [&](bool software, bool captures, g64ms::BufferExecutor* runs, bool late = false) {
                     Run out;
                     Sa12SetSoftwareOcclusion(software);
                     Sa12SetOccludedProps(captures);
@@ -1919,11 +1923,40 @@ int main(int argc, char** argv) {
                         queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
                         drawIndexed(queued, pane, paneIndices);
                         wallMaterial->AlphaModulate(1.0f);
+                        struct BusyWorkers {
+                            std::atomic<int> running{0};
+                            std::atomic<bool> released{false};
+                            G64Counter jobs{};
+                            static void hold(void* self) {
+                                auto& busy = *static_cast<BusyWorkers*>(self);
+                                busy.running.fetch_add(1);
+                                while (!busy.released.load()) _mm_pause();
+                            }
+                        } busy;
+                        const G64Core* core = G64CoreGet();
+                        if (late) {
+                            for (int i = 0; i < core->Workers(); ++i) core->Submit(&BusyWorkers::hold, &busy, G64_FRAME, &busy.jobs);
+                            while (busy.running.load() < core->Workers()) _mm_pause();
+                        }
                         // the door ends the world
                         queued.Bind(static_cast<g64ms::IMaterial*>(wallMaterial), nullptr);
                         queued.Translate(kDoorX, 0.0f, 0.0f);
                         queued.Scale(kDoorSize, kDoorSize, 1.0f);
                         drawQuadInMesh(*queued.GetDynamicMesh(true, nullptr, nullptr, nullptr), wallFormat, -0.5f, -0.5f, 1.0f, 1.0f);
+                        if (late) {
+                            const auto start = std::chrono::steady_clock::now();
+                            for (const Place& p : places) {
+                                const float modelToWorld[3][4] = {{kPropSize, 0, 0, p.x}, {0, kPropSize, 0, p.y}, {0, 0, kPropSize, p.z - kWallZ}};
+                                out.earlyHidden += occluded.hidden(queued, gameFrame, boxMin, boxMax, modelToWorld, true);
+                            }
+                            out.earlyMicroseconds.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+                            out.early += places.size();
+                            const bool before = occluded.software().answersLate();
+                            busy.released = true;
+                            core->Wait(&busy.jobs, G64_FRAME);
+                            occluded.software().finishGrid();
+                            out.lateFrames += !before && occluded.software().answersLate();
+                        }
                         occluded.software().finishGrid();   // however busy the machine is
                         out.culled.emplace_back(places.size(), false);
                         for (size_t i = 0; i < places.size(); ++i) {
@@ -2005,7 +2038,14 @@ int main(int argc, char** argv) {
                 };
                 Case cases[] = {{"render thread", renderRun(true, false, nullptr)},
                                 {"3 workers", renderRun(true, false, parallel.get())},
-                                {"with the captures", renderRun(true, true, nullptr)}};
+                                {"with the captures", renderRun(true, true, nullptr)},
+                                {"grid late", renderRun(true, false, nullptr, true)}};
+                Run& lateRun = cases[3].run;
+                std::sort(lateRun.earlyMicroseconds.begin(), lateRun.earlyMicroseconds.end());
+                std::printf("  grid late: %zu questions a view before it was there, %.1f us in the median view\n", places.size(),
+                            lateRun.earlyMicroseconds[lateRun.earlyMicroseconds.size() / 2]);
+                check(lateRun.early > 0 && lateRun.earlyHidden == 0, "without its grid a view hides nothing", std::to_string(lateRun.earlyHidden));
+                check(lateRun.lateFrames == static_cast<size_t>(kFrames), "once it is there the view says that it answers late", std::to_string(lateRun.lateFrames));
                 Sa12SetSoftwareOcclusion(false);
                 Sa12SetOccludedProps(false);
                 if (sharingTarget) stack->services().release(sharingTarget);

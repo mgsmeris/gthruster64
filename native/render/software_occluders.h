@@ -828,30 +828,26 @@ private:
 
 // ---- which views get a grid
 
-// A grid takes the workers' time and may make the game thread wait, and in open country or in a closed room it hides next to nothing.
+// A grid takes the workers' time, and in open country or in a closed room it hides next to nothing.
 // So the views' grids are judged by what they saved: while they do not pay, there is a rest without any, then a trial of a few views.
 class GridSchedule {
 public:
     using Time = std::chrono::steady_clock::time_point;
     static constexpr double kPropMicroseconds = 4.0;    // what a prop that is not drawn saves the game thread and the render thread
-    static constexpr double kGridMicroseconds = 32.0;   // what a grid must save beyond the wait for it, for the workers' time
+    static constexpr double kGridMicroseconds = 32.0;   // what a grid must save, for the workers' time
     static constexpr int kTrialViews = 4, kJudgedViews = 32;
-    static constexpr int kViewsWithoutWait = 16;        // from the one whose wait ran out; each further wait in vain doubles them
-    static constexpr int kMostViewsWithoutWait = 1024;
-    static constexpr int kViewsInTime = 8;              // in a row, whose grid a wait would have got: waits are allowed again
     static constexpr std::chrono::milliseconds kShortestRest{250}, kLongestRest{1000};
 
     // A view begins: whether it gets a grid.
     bool beginView(Time now) {
-        if (viewsWithoutWait_ > 0) --viewsWithoutWait_;
         if (state_ != State::Resting) return true;
         if (now < restEnds_) return false;
         startTrial();
         return true;
     }
     // Such a view is over. `complete`: its grid had all the world it could have; an incomplete one is no proof that grids do not pay.
-    void endView(uint32_t hiddenProps, double waitedMicroseconds, bool complete, Time now) {
-        const double saved = hiddenProps * kPropMicroseconds - waitedMicroseconds - kGridMicroseconds;
+    void endView(uint32_t hiddenProps, bool complete, Time now) {
+        const double saved = hiddenProps * kPropMicroseconds - kGridMicroseconds;
         if (state_ == State::Trial) {
             if (saved > 0.0) {
                 state_ = State::Working;
@@ -868,26 +864,6 @@ public:
         else startRest(now);
     }
     bool pays() const { return state_ == State::Working; }
-
-    // Whether the game thread may wait for a grid that is not ready. A machine too busy for it in one view is so in the next ones too.
-    bool mayWait() const { return viewsWithoutWait_ == 0; }
-    void waitEnded(bool gridReady) {
-        viewsInTime_ = 0;
-        if (gridReady) {
-            nextWithoutWait_ = kViewsWithoutWait;
-            return;
-        }
-        viewsWithoutWait_ = nextWithoutWait_;
-        nextWithoutWait_ = (std::min)(nextWithoutWait_ * 2, kMostViewsWithoutWait);
-    }
-    // A view that found its grid missing and did not wait for it is over. `inTime`: the grid came within the time a wait may take.
-    void viewWithoutWait(bool inTime) {
-        viewsInTime_ = inTime ? viewsInTime_ + 1 : 0;
-        if (viewsInTime_ < kViewsInTime) return;
-        viewsInTime_ = 0;
-        viewsWithoutWait_ = 0;
-        nextWithoutWait_ = kViewsWithoutWait;
-    }
 
 private:
     enum class State { Trial, Working, Resting };
@@ -908,9 +884,6 @@ private:
 
     State state_ = State::Trial;
     int viewsLeft_ = kTrialViews;       // of the trial, or until the working grids are judged again
-    int viewsWithoutWait_ = 0;          // still to come
-    int nextWithoutWait_ = kViewsWithoutWait;   // after the next wait in vain
-    int viewsInTime_ = 0;
     double saved_ = 0.0;                // microseconds, since the last judgement
     std::chrono::milliseconds rest_ = kShortestRest;    // the next one
     Time restEnds_{};

@@ -102,7 +102,8 @@ public:
     EyeGlint* eyeGlint() { return glint_.get(); }
     StudioCvars& cvars() { return cvars_; }
 
-    // The static prop pass of propdraw.h (prop_pass.h): the pass asks propHidden first, then draws without the question.
+    // The static prop pass of propdraw.h (prop_pass.h): the pass asks propHidden about all of them first; the draw asks
+    // again only where the answer may have come in between (RenderFront::hidesLate).
     void beginPropPass() { services_->front->beginPropPass(); }
     void endPropPass() { services_->front->endPropPass(); }
     bool overridden() const;

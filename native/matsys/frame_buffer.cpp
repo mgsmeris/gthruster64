@@ -90,9 +90,17 @@ void FrameBuffer::collect(std::vector<CommandRef>& out) const {
     }
 }
 
-void FrameBuffer::recycle() {
-    for (const Retained& entry : retained_) entry.release(entry.object);
+void FrameBuffer::recycle() { recycleUntil((std::chrono::steady_clock::time_point::max)()); }
+
+bool FrameBuffer::recycleUntil(std::chrono::steady_clock::time_point deadline) {
+    constexpr size_t kReleasesPerLook = 16;   // the clock is read once for so many
+    while (released_ < retained_.size()) {
+        const Retained entry = retained_[released_++];
+        entry.release(entry.object);
+        if (released_ % kReleasesPerLook == 0 && released_ < retained_.size() && std::chrono::steady_clock::now() >= deadline) return false;
+    }
     retained_.clear();
+    released_ = 0;
     preparations_.clear();
     // Keep the memory up to the cap so a steady frame allocates nothing; the first chunk and page are kept always.
     auto trim = [](std::vector<Chunk>& chunks) {
@@ -108,6 +116,7 @@ void FrameBuffer::recycle() {
     commandCount_ = commandBytes_ = dataBytes_ = 0;
     endsFrame_ = heldForFrame_ = false;
     last_ = nullptr;
+    return true;
 }
 
 }   // namespace g64ms
