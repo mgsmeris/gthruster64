@@ -21,6 +21,8 @@ const G64Stream* streamApi();
 
 class IoFile {
 public:
+    static constexpr uint32_t kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
     IoFile() = default;
     IoFile(const IoFile&) = delete;
     IoFile& operator=(const IoFile&) = delete;
@@ -28,9 +30,12 @@ public:
     IoFile& operator=(IoFile&& other) noexcept;
     ~IoFile() { close(); }
 
-    // Opens `path` for reading, shared with other readers and writers. Returns false when the file does not exist,
-    // is a directory, or the stream DLL is missing.
-    bool open(const char* path);
+    // Opens `path` for reading; others may read, write, rename and delete the file meanwhile. Returns false when the file
+    // does not exist, is a directory, or the stream DLL is missing.
+    bool open(const char* path) { return open(path, kShareAll); }
+    // The same, where `shareMode` (FILE_SHARE_* bits) says what others may do meanwhile; false also when somebody has the
+    // file open in a way those bits do not allow. A g64stream.dll older than OpenFileShared opens with kShareAll.
+    bool open(const char* path, uint32_t shareMode);
     void close();
 
     bool isOpen() const { return file_ != nullptr; }

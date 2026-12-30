@@ -1,6 +1,7 @@
 @echo off
-rem Builds the studiorender tests (srtest, modeltest, asynctest, drawtest, fronttest, triangletest, vertextest, eyeglinttest) and runs them.
-rem It also builds our studiorender.dll (obj\sr\studiorender.dll); with the argument "dll" only that (build.cmd).
+rem Builds the studiorender tests (srtest, modeltest, asynctest, srdrawtest, fronttest, triangletest, vertextest, eyeglinttest) and runs them.
+rem It also builds our studiorender.dll (obj\sr\studiorender.dll); with the argument "dll" only that (build.cmd);
+rem "testexe" builds everything and runs nothing (build-tests.cmd).
 rem Other arguments are passed to the test (--game <folder>, --no-corpus, --models <n>).
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
@@ -23,8 +24,8 @@ cl %SR_FLAGS% sr\modeltest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cp
 echo built modeltest
 cl %SR_FLAGS% sr\asynctest.cpp sr\ext_interface.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\asynctest.exe /link synchronization.lib || exit /b 1
 echo built asynctest
-cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\eye_glint.cpp sr\lighting.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\drawtest.exe /link synchronization.lib || exit /b 1
-echo built drawtest
+cl %SR_FLAGS% sr\drawtest.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp sr\lod.cpp sr\draw_request.cpp sr\eyes.cpp sr\eye_glint.cpp sr\lighting.cpp sr\decals.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\srdrawtest.exe /link synchronization.lib || exit /b 1
+echo built srdrawtest
 cl %SR_FLAGS% sr\fronttest.cpp sr\ext_interface.cpp sr\studio_front.cpp sr\studio_cvars.cpp gamesdk\convar.cpp sr\draw_request.cpp sr\lod.cpp sr\lighting.cpp sr\eyes.cpp sr\eye_glint.cpp sr\decals.cpp sr\debug_draw.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\model_build.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\fronttest.exe /link synchronization.lib || exit /b 1
 echo built fronttest
 cl %SR_FLAGS% sr\triangletest.cpp sr\triangles.cpp sr\mdl_view.cpp sr\corpus.cpp sr\vertex_format.cpp sr\model_prepare.cpp sr\model_restrip.cpp sr\model_pack.cpp sr\model_finish.cpp sr\flex.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\triangletest.exe /link synchronization.lib || exit /b 1
@@ -33,13 +34,14 @@ cl %SR_FLAGS% sr\eyeglinttest.cpp sr\eye_glint.cpp sr\eyes.cpp sr\lighting.cpp /
 echo built eyeglinttest
 cl %SR_FLAGS% sr\vertextest.cpp sr\vertex_format.cpp sr\mdl_view.cpp sr\corpus.cpp fs\vpk.cpp fs\pack.cpp fs\io.cpp fs\report.cpp fs\path.cpp /Feobj\vertextest.exe /link synchronization.lib || exit /b 1
 echo built vertextest
+if /i "%1"=="testexe" exit /b 0
 obj\srtest.exe %*
 if errorlevel 1 exit /b 1
 obj\modeltest.exe
 if errorlevel 1 exit /b 1
 obj\asynctest.exe
 if errorlevel 1 exit /b 1
-obj\drawtest.exe
+obj\srdrawtest.exe
 if errorlevel 1 exit /b 1
 obj\fronttest.exe
 if errorlevel 1 exit /b 1

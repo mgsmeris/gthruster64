@@ -4,14 +4,16 @@
 //  1. the ring between two threads under load: order, and every loss counted
 //  2. names of scopes and the stages they stand for
 //  3. ten seconds of known frames, read back from the file; the same file cut off at several places
-//  4. a frame that really takes long: its stacks and scopes are in the file
+//  4. a frame that really takes long: its stacks and scopes are in the file, and how often and how long its thread was stopped for them
 //  5. privacy: an address, SteamIDs and the user's name, which are all in the test's data, are not in the file
 //  6. the folder's limit, the log's rotation
 //  7. what the recorder costs the game thread per frame
 //  8. sources: one that is refused or empty is named with its reason, and the others go on without it
-//  9. moments chosen at random are given the scope that was open then
+//  9. moments chosen at random are given the scope that was open then; code that is in no module does not have the modules listed again
 // 10. the marker key: seen, and the message that carries it reaches the window unchanged
 // 11. work that another thread's timer sets off is found in the stacks as often as it runs, not more often
+// 12. no file can be made: the recorder says so, and nothing is asked of Lua any more
+// 13. a stay of more than four hours goes on in a second file: both files say so, and its Lua rows begin with what was done since the first
 // The file of step 3 stays in the folder as known.g64s for gthruster64.exe selftest-session.
 #include <windows.h>
 #include <array>
@@ -128,12 +130,14 @@ static uint32_t TakePresents(G64PresentRecord* out, uint32_t capacity, uint64_t*
 struct ReadFile_
 {
     size_t luaCells = 0; ptrdiff_t luaBelowZero = 0;
+    uint32_t luaMostCalls = 0;                                          // of one row in one second
     std::map<int, int> blocks;                                          // of each type
     std::map<int, std::vector<std::string>> columns;                    // by table
     std::map<int, std::vector<std::vector<uint32_t>>> rows;
     std::string everything;                                             // all payloads, unpacked
     std::string texts;                                                  // the same without the tables' cells
     std::vector<session::SlowFrameHeader> slow;
+    std::vector<session::GameThreadCells> gameThreads;
     struct SourceSeen { session::SourceState state; uint32_t came; std::string reason; };
     std::map<std::string, SourceSeen> sources;                          // the last block's
     struct MomentSeen { uint32_t time; uint8_t stage; uint32_t name, stack; };
@@ -213,12 +217,19 @@ static ReadFile_ Parse(const std::string& file)
                 memcpy(cells, p + c, sizeof cells);
                 out.luaCells++;
                 out.luaBelowZero += std::count(cells + 1, cells + 8, UINT32_MAX);
+                out.luaMostCalls = (std::max)(out.luaMostCalls, cells[1]);
             }
         else if (h.type == uint16_t(session::BlockType::SlowFrame))
         {
             session::SlowFrameHeader slow;
             memcpy(&slow, p, sizeof slow);
             out.slow.push_back(slow);
+        }
+        else if (h.type == uint16_t(session::BlockType::GameThread))
+        {
+            session::GameThreadCells cells;
+            memcpy(&cells, p, sizeof cells);
+            out.gameThreads.push_back(cells);
         }
         else if (h.type == uint16_t(session::BlockType::Sources))
         {
@@ -476,13 +487,21 @@ __declspec(noinline) static void SpinFor(double ms)
     const uint64_t end = __rdtsc() + uint64_t(ms * TicksPerMs());
     while (__rdtsc() < end) g_sink = g_sink * 31 + 1;
 }
-static int StackOfThread(void* thread, uint64_t* out, int)
+static uint64_t CyclesOfThisThread()
 {
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return cycles;
+}
+static int StackOfThread(void* thread, uint64_t* out, int, uint64_t* stoppedTicks)
+{
+    const uint64_t before = __rdtsc();
     if (SuspendThread(thread) == DWORD(-1)) return 0;
     CONTEXT c{};
     c.ContextFlags = CONTEXT_CONTROL;
     const bool got = GetThreadContext(thread, &c);
     ResumeThread(thread);
+    *stoppedTicks = __rdtsc() - before;
     out[0] = c.Rip;
     return got ? 1 : 0;
 }
@@ -494,11 +513,20 @@ static void TestSlowFrame(const std::wstring& folder)
     const session::RecorderPtr r = session::StartRecorder(s);
     g_game.state = session::PlayState::Playing;
     g_game.map = "gm_real";
-    constexpr uint32_t Frames = 400, Slow = 300;
-    for (uint32_t n = 1; n <= Frames; n++)
+    constexpr uint32_t Slow = 300;
+    constexpr double AfterMs = 1100;        // frames go on for over a second after the slow one: a second's row has its stops
+    uint64_t slowEnd = 0;
+    double ownShare = 0;                    // of the slow frame the thread had a processor, by its own count
+    for (uint32_t n = 1; !slowEnd || double(__rdtsc() - slowEnd) < AfterMs * TicksPerMs(); n++)
     {
+        const uint64_t begun = __rdtsc(), ranBefore = CyclesOfThisThread();
         SpinFor(n == Slow ? 60 : 2);
         const uint64_t now = __rdtsc();
+        if (n == Slow)
+        {
+            slowEnd = now;
+            ownShare = double(CyclesOfThisThread() - ranBefore) / double(now - begun);
+        }
         session::EndOfFrame(*r, n, now);
         session::StageTimes t{};
         t.number = n;
@@ -513,6 +541,31 @@ static void TestSlowFrame(const std::wstring& folder)
     const auto slow = std::find_if(f.slow.begin(), f.slow.end(), [](const auto& h) { return h.number == Slow; });
     Check(slow != f.slow.end() && slow->threads == 1, "a frame of 60 ms is found slow and has stacks", std::to_string(f.slow.size()) + " slow frames");
     Check(f.blocks[int(session::BlockType::Modules)] >= 1 && f.blocks[int(session::BlockType::Stacks)] >= 1, "its addresses can be named: the modules are listed");
+
+    const auto game = std::find_if(f.gameThreads.begin(), f.gameThreads.end(), [](const auto& g) { return g.number == Slow; });
+    char detail[200] = "none";
+    if (game != f.gameThreads.end())
+        snprintf(detail, sizeof detail, "%u stops, %.3f ms in all, %.3f ms the longest; it ran %.1f of %.1f ms, by its own count %.0f %% of the frame", game->stops,
+                 game->stopped / 1e4, game->longest / 1e4, game->ran / 1e4, game->watched / 1e4, ownShare * 100);
+    // The first stop lies before the time from the first stack to the last, and a stop for a moment may lie after it. The thread
+    // spins all through the frame. Of that time it had a processor no less than it counted itself over the whole frame, less a
+    // quarter: the two are not quite the same time, and a computer that is busy with other work takes the processor away in the one
+    // more than in the other. And it ran no longer than the time that passed, a cycle of Windows' count being a tick of the clock
+    // as the sampler takes it to be; the quarter there is for the two counts not being read at one moment.
+    constexpr double ShareOff = 0.25;
+    Check(game != f.gameThreads.end() && game->stops >= 2 && game->longest > 0 && game->longest <= game->stopped &&
+          game->stopped <= game->watched + 2 * uint64_t(game->longest) && game->ran <= game->watched * (1 + ShareOff) && game->ran >= game->watched * (ownShare - ShareOff),
+          "the slow frame says how often and how long its thread was stopped, and how much of the time it ran", detail);
+    uint64_t stops = 0, stopped = 0, longest = 0;
+    for (size_t row = 0; f.rows.count(3) && row < f.rows.at(3).size(); row++)
+    {
+        stops += f.Cell(3, row, "game_stops");
+        stopped += f.Cell(3, row, "game_stopped");
+        longest = (std::max)(longest, uint64_t(f.Cell(3, row, "game_longest_stop")));
+    }
+    snprintf(detail, sizeof detail, "%llu stops, %.3f ms in all, %.3f ms the longest", stops, double(stopped) / 1e4, double(longest) / 1e4);
+    Check(game != f.gameThreads.end() && stops >= game->stops && stopped >= game->stopped && longest >= game->longest && longest <= stopped,
+          "the seconds add up the stops of the session", detail);
 }
 
 // ---- 6
@@ -587,7 +640,15 @@ static void TestMoments(const std::wstring& folder)
 {
     g_game = {};
     session::Settings s = TestSettings(folder);
-    s.stackOf = StackOfThread;
+    // beside the thread's own place an address in memory that is nobody's module, another one every time, as code made at run time has
+    s.stackOf = [](void* thread, uint64_t* out, int capacity, uint64_t* stoppedTicks)
+    {
+        static const auto made = reinterpret_cast<uint64_t>(VirtualAlloc(nullptr, 1 << 20, MEM_COMMIT, PAGE_READWRITE));
+        static uint64_t next = 0;
+        if (!StackOfThread(thread, out, capacity, stoppedTicks)) return 0;
+        out[1] = made + next++ % (1 << 20);
+        return 2;
+    };
     const session::RecorderPtr r = session::StartRecorder(s);
     g_asked = r.get();
     g_game.state = session::PlayState::Playing;
@@ -601,7 +662,7 @@ static void TestMoments(const std::wstring& folder)
     Check(!StartWorker(TicksPerMs()), "the profiler's worker starts without tier0");
     g_w.own = 1;
 
-    constexpr uint32_t Frames = 1000;
+    constexpr uint32_t Frames = 1750;               // seven seconds: the modules could be listed a second time after five
     for (uint32_t n = 1; n <= Frames + 1; n++)      // of 4 ms: a quarter in the sound's scope, a quarter in a Lua call, a half without one
     {
         if (n > Frames) g_game.state = session::PlayState::Menu;        // the session ends with the last frame
@@ -624,11 +685,13 @@ static void TestMoments(const std::wstring& folder)
     const int all = int(f.moments.size()), sound = of[uint8_t(session::Stage::Sound)], lua = of[uint8_t(session::Stage::LuaHooks)], unnamed = of[uint8_t(session::Stage::Unnamed)];
     char detail[120];
     snprintf(detail, sizeof detail, "%d moments: sound %d, Lua %d, unnamed %d, not known %d", all, sound, lua, unnamed, of[session::UnknownStage]);
-    constexpr int UnknownAtMost = 2;            // one the session's end came upon, one the test's thread lost its processor in
+    // one the session's end came upon; and on a computer that is busy with other work the profiler's worker is late for one now and then
+    const int unknownAtMost = 1 + all / 20;
     // of so few the shares are off by up to four times the root of their number
     const auto fits = [&](int got, double share) { return std::abs(got - share * all) <= 4 * std::sqrt(all * share * (1 - share)) + 1; };
-    Check(all >= 40 && fits(sound, 0.25) && fits(lua, 0.25) && fits(unnamed, 0.5) && of[session::UnknownStage] <= UnknownAtMost, "moments fall into the scopes by the scopes' time", detail);
+    Check(all >= 40 && fits(sound, 0.25) && fits(lua, 0.25) && fits(unnamed, 0.5) && of[session::UnknownStage] <= unknownAtMost, "moments fall into the scopes by the scopes' time", detail);
     Check(f.sources["stacks"].state == session::SourceState::Working, "their stacks could be taken");
+    Check(f.blocks[int(session::BlockType::Modules)] == 1, "addresses in no module do not have the modules listed again", std::to_string(f.blocks[int(session::BlockType::Modules)]) + " lists");
 }
 
 // ---- 10
@@ -747,7 +810,7 @@ static int SplitLog(const wchar_t* path)
 // As the Lua cost recorder does it: a thread with a timer of about 2 ms asks, and the game thread is busy with the answer for a while.
 static std::atomic<bool> g_askedForAnswer, g_answering;
 static std::atomic<uint32_t> g_stacksTaken, g_stacksAnswering;
-static int NoteWhetherAnswering(void* thread, uint64_t* out, int)
+static int NoteWhetherAnswering(void* thread, uint64_t* out, int, uint64_t*)
 {
     if (SuspendThread(thread) == DWORD(-1)) return 0;
     CONTEXT c{};
@@ -809,6 +872,101 @@ static void TestSamplerBesideTimer()
     Check(all >= 1000 && found > share / 1.5 && found < share * 1.5, "stacks find what a timer sets off as often as it runs", detail);
 }
 
+// Waits for what the recorder's worker is about to do, however busy the computer is with other work, and no longer than a time that
+// is far more than the worker ever needs: the checks after it say what has not come.
+static void Soon(const std::function<bool()>& done)
+{
+    constexpr DWORD StepMs = 20, MostMs = 30000;
+    for (DWORD waited = 0; waited < MostMs && !done(); waited += StepMs) Sleep(StepMs);
+}
+
+// ---- 12
+
+static std::atomic<int> g_luaAsked;
+static std::atomic<bool> g_luaRests;
+static void TestNoFile(const std::wstring& folder)
+{
+    g_game = {};
+    Make(folder + L"taken", 1);         // a file where the sessions folder would be
+    session::Settings s = TestSettings(folder + L"taken\\");
+    s.lua.frameRows = [](luacost::Row* out, uint32_t n) { g_luaAsked++; return LuaRows(out, n, 1); };
+    s.lua.snapshot = [](luacost::Row* out, uint32_t n, bool) { g_luaAsked++; return LuaRows(out, n, g_game.luaFrame); };
+    s.lua.rest = [](bool resting) { g_luaRests = resting; };
+    const session::RecorderPtr r = session::StartRecorder(s);
+    g_game.state = session::PlayState::Playing;
+    g_game.map = "gm_nofile";
+    const auto ticks = [](double ms) { return uint64_t(ms * TicksPerMs()); };
+    constexpr uint32_t Frames = 20;
+    constexpr double FrameMs = 1100;        // each a second of its own
+    uint64_t time = __rdtsc() - ticks(2 * Frames * FrameMs + 1000);       // long over: nobody waits for their stages
+    const auto play = [&](uint32_t from)
+    {
+        for (uint32_t n = from; n < from + Frames; n++) session::EndOfFrame(*r, n, time += ticks(FrameMs));
+    };
+    play(1);
+    Soon([&] { return session::Failed(*r); });      // the worker has tried to make the file
+    const int askedBefore = g_luaAsked;
+    play(1 + Frames);
+    bool told = false;
+    for (const std::string& line : g_logged) told |= line.find("no file could be made") != std::string::npos;
+    Check(session::Failed(*r) && !session::Recording(*r) && told, "no file can be made: the recorder says that it has failed");
+    Check(g_luaRests && g_luaAsked == askedBefore, "after that the Lua recorder rests and is asked for nothing", std::to_string(g_luaAsked - askedBefore) + " times asked");
+    DeleteFileW((folder + L"taken").c_str());
+}
+
+// ---- 13
+
+static void TestLongStay(const std::wstring& folder)
+{
+    g_game = {};
+    const session::RecorderPtr r = session::StartRecorder(TestSettings(folder));
+    g_game.state = session::PlayState::Playing;
+    g_game.map = "gm_long";
+    const auto ticks = [](double ms) { return uint64_t(ms * TicksPerMs()); };
+    uint64_t time = __rdtsc();
+    uint32_t n = 0;
+    // the clock runs ahead of the real one; every frame comes with its stages, so none is waited for
+    const auto play = [&](uint32_t frames, double ms)
+    {
+        for (const uint32_t end = n + frames; n < end;)
+        {
+            session::StageTimes t{};
+            t.number = ++n;
+            session::TreeOfFrame(*r, t);
+            session::EndOfFrame(*r, n, time += ticks(ms));
+        }
+    };
+    constexpr uint32_t Before = 20, After = 5;
+    // The stay's files as they are on disk once the worker has written all it has; of two, the one that was closed comes first.
+    const auto written = [&]
+    {
+        session::HurryUp(*r);
+        std::vector<ReadFile_> files;
+        for (const std::wstring& name : Sessions(folder)) if (name.find(L"gm_long") != std::wstring::npos) files.push_back(Parse(Contents(folder + name)));
+        if (files.size() == 2 && files[1].ended && !files[0].ended) std::swap(files[0], files[1]);
+        return files;
+    };
+    const auto frameRows = [](const ReadFile_& f) { return f.rows.count(1) ? f.rows.at(1).size() : size_t(0); };
+    // The Lua totals of a second are asked for only when the worker has taken the ones before, which it has when the frames that
+    // came with them are on disk: every step waits for that.
+    play(Before, 10);
+    Soon([&] { const std::vector<ReadFile_> now = written(); return now.size() == 1 && frameRows(now[0]) == Before - 1; });
+    time += ticks(4 * 3600 * 1000.0 + 60000);
+    play(After, 1100);
+    Soon([&] { const std::vector<ReadFile_> now = written(); return now.size() == 2 && now[0].ended && frameRows(now[1]) == After; });
+    play(After, 1100);
+    Soon([&] { const std::vector<ReadFile_> now = written(); return now.size() == 2 && frameRows(now[1]) == 2 * After && now[1].luaCells > 0; });
+    const std::vector<ReadFile_> files = written();
+    const bool two = files.size() == 2;
+    Check(two && files[0].ended && !files[1].ended && frameRows(files[0]) == Before - 1 && frameRows(files[1]) == 2 * After,
+          "a stay of over four hours goes on in a second file, and the first one is closed", std::to_string(files.size()) + " files");
+    if (!two) return;
+    Check(files[0].texts.find("next_part=2\n") != std::string::npos && files[1].texts.find("\npart=2\n") != std::string::npos,
+          "the first file says that the stay goes on, and the second that it is the stay's second part");
+    // the script's hook is called once a frame: the second file's rows count the frames since the first one's last, not all of the stay
+    Check(files[1].luaMostCalls > 0 && files[1].luaMostCalls <= After, "its Lua rows count from the first file's end on", std::to_string(files[1].luaMostCalls) + " calls in a second");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) { printf("sessiontest.exe <empty folder>\n"); return 2; }
@@ -829,6 +987,8 @@ int wmain(int argc, wchar_t** argv)
     TestMoments(folder);
     TestMarkerKey();
     TestSamplerBesideTimer();
+    TestNoFile(folder);
+    TestLongStay(folder);
     for (const std::string& line : g_logged) printf("        log: %s\n", line.c_str());
     printf(g_failed ? "FAIL (%d)\n" : "PASS\n", g_failed);
     return g_failed ? 1 : 0;

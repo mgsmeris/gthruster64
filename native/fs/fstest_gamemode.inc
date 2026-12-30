@@ -213,6 +213,7 @@ void compareGamemodeAndLegacy(const SubsystemContext& context) {
         api->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "MOD");
         api->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
     }
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(folder, ignored);
 }

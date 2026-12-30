@@ -49,6 +49,7 @@
 #define COST_STATES	4	/* Client, server, menu; one more while one is remade. */
 #define COST_TRACES	32768
 #define COST_ALLOCS	16
+#define COST_HELD	16384	/* Upvalues one reading of the names looks at. */
 
 int gmod_cost_on;
 GmodCostCtl gmod_cost_ctl;
@@ -65,6 +66,10 @@ static uint64_t cost_allocated;
 static int64_t cost_allocleft;
 
 typedef struct CostTrace { uintptr_t lo; uint32_t size, no; } CostTrace;
+/* Where gmod_cost_names goes on: in the global table or the registry, at
+** which of its nodes, and at which node of the table that one holds.
+*/
+typedef struct CostHeld { MSize top, node, sub; } CostHeld;
 typedef struct CostState {	/* global_State.gmod_cost */
   GmodCostCtl *ctl;		/* These two are known to vm_x64.dasc. */
   ASMFunction next[GG_LEN_DDISP];  /* What the vm_cost_* targets go on to. */
@@ -74,6 +79,7 @@ typedef struct CostState {	/* global_State.gmod_cost */
   uint32_t inlua;	/* ctl.inlua before the table was changed. */
   lua_Alloc allocf;		/* The state's own. */
   void *allocd;
+  CostHeld held;
   uint32_t n;
   CostTrace t[COST_TRACES];	/* Highest address first: new code comes last. */
 } CostMap;
@@ -255,6 +261,7 @@ int gmod_cost_attach(lua_State *L)
   m->ctl = &gmod_cost_ctl;
   m->g = g;
   m->laid = m->polls = m->inlua = 0;
+  memset(&m->held, 0, sizeof(m->held));
   m->n = 0;
   for (i = J->sizetrace; i > 1; i--)
     if (traceref(J, i-1)) map_add(m, traceref(J, i-1));
@@ -304,14 +311,22 @@ static void frame_proto(GmodCostFrame *f, GCproto *pt)
   f->line = (int32_t)pt->firstline;
 }
 
-/* False for functions of the VM itself (pcall, coroutine.resume). */
+/* A function that runs C code of the game or of a library, whatever number
+** the library gave it; not one the VM runs itself (pcall, coroutine.resume).
+*/
+static int fn_isc(const GCfunc *fn)
+{
+  return !isluafunc(fn) && bc_op(*mref(fn->c.pc, BCIns)) <= BC_FUNCCW;
+}
+
+/* False for functions of the VM itself. */
 static int frame_fn(GmodCostFrame *f, GCfunc *fn)
 {
   if (isluafunc(fn)) {
     frame_proto(f, funcproto(fn));
     return 1;
   }
-  if (bc_op(*mref(fn->c.pc, BCIns)) > BC_FUNCCW) return 0;
+  if (!fn_isc(fn)) return 0;
   memset(f, 0, sizeof(*f));
   f->id = (const void *)(uintptr_t)fn->c.f;
   f->func = fn;
@@ -809,21 +824,63 @@ int gmod_cost_global(lua_State *L, const char *lib, const char *name, GmodCostFr
   return o && tvisfunc(o) && frame_fn(f, funcV(o));
 }
 
+#define COST_HELDBY	"held by "
+
+/* "held by <name>", cut off at the buffer's end. */
+static void name_heldby(char *out, size_t size, const char *name)
+{
+  size_t len = strlen(name);
+  if (len > size - sizeof(COST_HELDBY)) len = size - sizeof(COST_HELDBY);
+  memcpy(out, COST_HELDBY, sizeof(COST_HELDBY)-1);
+  memcpy(out + sizeof(COST_HELDBY)-1, name, len);
+  out[sizeof(COST_HELDBY)-1 + len] = '\0';
+}
+
 static void names_tab(const GCtab *t, const char *lib, GmodCostNameFn fn, void *ctx)
 {
   Node *node = noderef(t->node);
   MSize i;
   for (i = 0; i <= t->hmask; i++)
     if (tvisstr(&node[i].key) && tvisfunc(&node[i].val) &&
-	iscfunc(funcV(&node[i].val)))
+	fn_isc(funcV(&node[i].val)))
       fn(ctx, lib, strVdata(&node[i].key), funcV(&node[i].val)->c.f);
 }
 
-/* Names every C function of the global table, its libraries and the metatables. */
+/* The C functions that the Lua function lib.key (lib NULL: key alone) holds in
+** upvalues, as an addon's function holds the one whose place it took. Such a
+** function may have no name of its own any more; it is named after the
+** function that holds it, and the name says so. Returns the upvalues it
+** looked at.
+*/
+static int names_held(const GCfunc *f, const char *lib, const char *key, GmodCostNameFn fn, void *ctx)
+{
+  char by[96];
+  MSize j;
+  for (j = 0; j < f->l.nupvalues; j++) {
+    cTValue *v = uvval(&gcref(f->l.uvptr[j])->uv);
+    if (!tvisfunc(v) || !fn_isc(funcV(v))) continue;
+    name_heldby(by, sizeof(by), lib ? lib : key);
+    if (lib) fn(ctx, by, key, funcV(v)->c.f);
+    else fn(ctx, NULL, by, funcV(v)->c.f);
+  }
+  return f->l.nupvalues;
+}
+
+/* Names every C function of the global table, its libraries and the
+** metatables. After all of those come the ones their Lua functions hold: a
+** name of a function's own comes first for whoever keeps the first name.
+**
+** An upvalue is memory that no cache has, and a server's functions have many
+** thousands of them. So one call looks at COST_HELD of them and the next goes
+** on where this one ended; a state with fewer is looked through every time.
+** Until its turn has come, a function that is only held has no name here.
+*/
 void gmod_cost_names(lua_State *L, GmodCostNameFn fn, void *ctx)
 {
   global_State *g = G(L);
+  CostMap *m = map_get(g);
   const GCtab *top[2];
+  int32_t left = COST_HELD;
   int k;
   top[0] = tabref(mainthread(g)->env);
   top[1] = tabV(registry(L));
@@ -836,6 +893,35 @@ void gmod_cost_names(lua_State *L, GmodCostNameFn fn, void *ctx)
 	  tabV(&node[i].val) != top[0] && tabV(&node[i].val)->hmask < 4096)
 	names_tab(tabV(&node[i].val), strVdata(&node[i].key), fn, ctx);
   }
+  if (!m) return;  /* The place to go on at is kept with an attached state. */
+  /* The tables may have changed since the place was kept: it is checked
+  ** against their sizes, and a function that moved waits for the next round.
+  */
+  for (; m->held.top < 2; m->held.top++, m->held.node = m->held.sub = 0) {
+    const GCtab *t = top[m->held.top];
+    const Node *node = noderef(t->node);
+    for (; m->held.node <= t->hmask; m->held.node++, m->held.sub = 0) {
+      const Node *n = &node[m->held.node];
+      if (left <= 0) return;
+      if (!tvisstr(&n->key)) continue;
+      if (tvisfunc(&n->val)) {
+	if (isluafunc(funcV(&n->val)))
+	  left -= names_held(funcV(&n->val), NULL, strVdata(&n->key), fn, ctx);
+      } else if (tvistab(&n->val) && tabV(&n->val) != top[0] &&
+		 tabV(&n->val)->hmask < 4096) {
+	const GCtab *lib = tabV(&n->val);
+	const Node *libnode = noderef(lib->node);
+	for (; m->held.sub <= lib->hmask; m->held.sub++) {
+	  const Node *e = &libnode[m->held.sub];
+	  if (left <= 0) return;
+	  if (tvisstr(&e->key) && tvisfunc(&e->val) && isluafunc(funcV(&e->val)))
+	    left -= names_held(funcV(&e->val), strVdata(&n->key),
+			       strVdata(&e->key), fn, ctx);
+	}
+      }
+    }
+  }
+  m->held.top = 0;
 }
 
 /* -- On and off ----------------------------------------------------------- */

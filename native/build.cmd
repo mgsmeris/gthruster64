@@ -4,6 +4,8 @@ setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
+rem the build lock of every replacement DLL (tested_builds.h): this computer's game files. An input of every DLL, so it comes first.
+call "%~dp0gen-tested-builds.cmd" || exit /b 1
 ml64 /nologo /c /Foobj\thunk.obj thunk.asm >nul || exit /b 1
 ml64 /nologo /c /Foobj\ticksite.obj engine\ticksite.asm >nul || exit /b 1
 rem the new VM (lua_vm=1): LuaJIT 2.1 from build-luajit.cmd, linked in
@@ -13,8 +15,6 @@ set SDK=..\sdk2013\mp\src
 call "%~dp0build-render.cmd" || (echo build-render.cmd failed & exit /b 1)
 rem the drop-in shaderapidx9.dll for the redirect loader (docs/shaderapi-d3d12.md): a front over g64render.dll; it ships in gthruster64\bin\win64
 if not exist obj\sa12 mkdir obj\sa12
-rem the build lock of every replacement DLL (tested_builds.h): this computer's game files
-call "%~dp0gen-tested-builds.cmd" || exit /b 1
 call "%~dp0uptodate.cmd" obj\sa12\shaderapidx9.dll && goto sa12_built
 cl /nologo /LD /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /Zi /Fdobj\sa12\shaderapidx9_c.pdb /Foobj\sa12\ sa12\shaderapidx9_dll.cpp render\render_link.cpp /Feobj\sa12\shaderapidx9.dll /link /DEBUG /OPT:REF /OPT:ICF /PDB:obj\sa12\shaderapidx9.pdb obj\g64render.lib delayimp.lib /DELAYLOAD:g64render.dll user32.lib advapi32.lib >nul || (echo shaderapidx9_dll.cpp failed & exit /b 1)
 :sa12_built
@@ -56,3 +56,4 @@ call "%~dp0build-matsystem.cmd" || (echo build-matsystem.cmd failed & exit /b 1)
 if exist ..\dist for %%f in (obj\fs\filesystem_stdio obj\dc\datacache obj\sr\studiorender) do (copy /y %%f.dll ..\dist\bin\win64\ >nul & copy /y %%f.pdb ..\dist\bin\win64\ >nul)
 if exist ..\dist copy /y obj\matsystem\materialsystem.dll ..\dist\bin\win64\ >nul
 echo built obj\gthruster64-ingame.dll
+exit /b 0

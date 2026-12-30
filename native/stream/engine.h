@@ -1,8 +1,8 @@
-// The engine behind g64stream.h: the request queue, the workers, the backends that read.
+// The engine behind g64stream.h: the request queue, the workers and the reads.
 //
 // Workers block on one completion port and take two kinds of packets from it:
 //   - a start token (no OVERLAPPED, the engine's address as the key): pop the most urgent queued request and start it;
-//   - a finished read (the request's OVERLAPPED), from overlapped I/O or posted by the IoRing thread.
+//   - a finished read (the request's OVERLAPPED).
 // Starting a request resolves its name, allocates its buffer and issues the read; the completion packet comes back
 // to any worker, which ends the request: Decode as a core job, then Done.
 #pragma once
@@ -18,7 +18,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -27,7 +26,6 @@
 namespace g64stream {
 
 class Engine;
-class RingBackend;
 
 struct File {
     HANDLE handle = INVALID_HANDLE_VALUE;
@@ -35,8 +33,8 @@ struct File {
     std::atomic<int> refs{1};
 };
 
-// Key of a completion packet that comes from the IoRing thread: the low 32 bits carry the HRESULT of the read.
-constexpr ULONG_PTR kRingKeyFlag = ULONG_PTR{1} << 32;
+// What OpenFile lets others do with a file while it is open: everything.
+constexpr uint32_t kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 class Request : public OVERLAPPED {
 public:
@@ -58,7 +56,6 @@ public:
 
 private:
     friend class Engine;
-    friend class RingBackend;
 
     Engine& engine_;
     std::atomic<int> references_{1};
@@ -108,7 +105,7 @@ public:
     static Engine& get();
 
     // files
-    static File* openFile(const char* path);
+    static File* openFile(const char* path, uint32_t shareMode);
     static void addRefFile(File* file) { file->refs.fetch_add(1, std::memory_order_relaxed); }
     static void releaseFile(File* file);
     static size_t readAt(const File& file, uint64_t offset, void* destination, size_t length);
@@ -124,14 +121,12 @@ public:
     void suspend(void* group);
     void resume(void* group);
     void stats(G64StreamStats& out);
-    int backend() const { return backend_; }
 
     static void* allocateBuffer(size_t bytes);
     static void freeBuffer(void* buffer);
 
 private:
     friend class Request;
-    friend class RingBackend;
 
     Engine();
     void startWorkers();
@@ -156,8 +151,6 @@ private:
     void releaseSlot();
 
     HANDLE port_ = nullptr;
-    int backend_ = G64_STREAM_BACKEND_OVERLAPPED;
-    std::unique_ptr<RingBackend> ring_;
     const G64Core* core_ = nullptr;
 
     std::mutex mutex_;                          // guards queue_, parked_, live_, suspended_, counters_ and sequence_
@@ -174,20 +167,6 @@ private:
     std::atomic<uint64_t> started_[G64_PRIORITIES] = {};
     std::atomic<uint64_t> waitTicks_[G64_PRIORITIES] = {};
     std::atomic<uint64_t> waitMaxTicks_[G64_PRIORITIES] = {};
-};
-
-// ring.cpp: the IoRing backend. Reads are handed over from any worker; each one comes back as a packet on the port.
-class RingBackend {
-public:
-    // Null when this system has no IoRing.
-    static std::unique_ptr<RingBackend> create(HANDLE port);
-    ~RingBackend();
-    void read(HANDLE file, void* destination, uint32_t length, uint64_t offset, OVERLAPPED* tag);
-
-private:
-    struct Impl;
-    explicit RingBackend(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
 };
 
 }   // namespace g64stream

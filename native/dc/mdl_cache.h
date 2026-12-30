@@ -13,9 +13,13 @@
 //   - With the studio renderer's G64StudioRender001 the hardware mesh is built in two steps (PrepareModel on the
 //     workers, FinishModel on the game thread within a budget) and the getter answers null until it is done. MarkFrame
 //     drives the builds, not the getters: a burst of new entities asks thousands of times in one frame, and a mesh never
-//     appears between two uses of one frame. The collision set, which the engine waits for, does not wait for the mesh.
-//   - Over its budget (datacachesize) the cache evicts vertex data, hardware data and animation blocks, least
-//     recently used first (budget.cpp); a getter that finds one gone requests it again.
+//     appears between two uses of one frame. The builds a getter missed in the last frames go first. The collision set,
+//     which the engine waits for, does not wait for the mesh. Between BeginMapLoad and EndMapLoad the hardware getter
+//     waits for its mesh instead: the engine lights the static props from what it is given then. A mesh that is not built
+//     within a minute of such a wait ends the waits of that load.
+//   - Over its budget (datacachesize) the cache evicts vertex data and animation blocks, least recently used first
+//     (budget.cpp); a getter that finds one gone requests it again. A hardware mesh stays until its model is flushed.
+//   - A model whose last reference is released is unloaded whole, as in the stock cache; its entry, name and handle stay.
 // Threads: the interface slots other than the getters are for the game thread only.
 #pragma once
 #include "cvars.h"
@@ -26,7 +30,6 @@
 #include "name_ids.h"
 #include "scaled_collide.h"
 #include "virtual_model.h"
-#include "warm_list.h"
 #include "../core/g64core.h"
 
 #include <atomic>
@@ -87,9 +90,8 @@ struct Entry {
     uint16_t refs = 0;
     void* userData = nullptr;
     bool errorModel = false;
-    bool prefetched = false;                       // created by the warm list, not yet asked for by the engine
     TypeData types[kDataTypeCount];
-    std::unique_ptr<AnimTable> animTableOwner;     // the table below, owned by the game thread; null while the header is flushed
+    std::unique_ptr<AnimTable> animTableOwner;     // the table below, owned by the game thread; null while the header is flushed, and for a model without blocks
     std::atomic<const AnimTable*> animTable{nullptr};   // what any thread reads; set when the header is published, cleared when it is flushed
     std::atomic<int> animReaders{0};               // threads inside animTable; a retired table is freed only at zero
     // Autoplay list of a model with no virtual model. Bone setup asks for it from worker threads, many at once for one model, so it is
@@ -162,20 +164,15 @@ public:
     bool verifyHeaders(const void* studioHdr);
     void* cacheVertexData(const void* studioHdr);
 
-    // G64DataCache002 (ext_interface.cpp)
-    void prefetchModel(const char* name, G64Priority priority);
+    // G64DataCache003 (ext_interface.cpp)
     void getStats(ext::DcStats* stats);
-    void setIdleCallback(void (*callback)(void*), void* context) { idleCallback_ = callback; idleContext_ = context; }
-    bool waitIdle(int timeoutMs);
-    void setMapName(const char* name) { warm_.setMapName(name ? name : ""); }
-    void setWarmListDirectory(const char* directory) { warm_.setDirectory(directory ? directory : ""); }
     ext::IG64DataCache::FileSizes fileSizes(const void* studioHdr, const void* vtx) const;
     bool isLoading(MdlHandle handle, int type) const;
     StudioHwDataImage* finishHardwareData(const void* studioHdr);
 
     size_t bytesInUse(DataType section) const;   // accounted bytes of ModelData, ModelMesh, AnimBlock
-    // Frees the least recently used evictable data until the accounted bytes are within the budget; returns the
-    // number of blocks freed. The pump calls it once per frame; tests call it directly.
+    // Frees the least recently used vertex files and animation blocks until their accounted bytes are within the budget;
+    // returns the number of blocks freed. MarkFrame calls it.
     int enforceBudget();
 
 private:
@@ -197,12 +194,9 @@ private:
     void drainRetired(bool all);
     void destroyEntries();
     void prefetchMaterials(const Entry& e);
-    struct MaterialQueue;
-    // With the queue's lock held: has a job of the names' class look at the queue, unless one is there already.
+    // With the queue's lock held: has a job look at the queue, unless one is there already.
     void submitMaterialJob();
-    template <bool MaterialQueue::*Queued>
     static void materialJob(void* cache);
-    void drainMaterialQueue(std::unique_lock<std::mutex>& lock);
     void cancelMaterialPrefetch();
 
     // loading (loaders.cpp)
@@ -226,7 +220,6 @@ private:
     void freeJob(LoadJob* job);
     void finishAllPending();
     void requestEverything(MdlHandle handle);
-    void stepPrefetch();
 
     // hardware builds through the studio renderer's extension (loaders.cpp)
     bool startBuild(LoadJob* job, Entry& e);
@@ -236,10 +229,12 @@ private:
     void finishBuilds();
     void dropBuild(LoadJob* job);
     bool acceptHardware(bool built, Block& block);
+    void logLateMeshes();
 
     // collision sets (collision.cpp)
     void requestCollision(MdlHandle handle, Entry& e);
     bool finishCollisionChain(LoadJob* job, Entry& e);
+    bool walkWaitsFor(MdlHandle from, MdlHandle target) const;
     void publishBorrowedCollision(MdlHandle handle, Entry& e, MdlHandle lender);
     const VCollideImage* scaledCollision(Entry& e, const VCollideImage& loaded, float scale);
     void unloadCollision(MdlHandle handle, Entry& e, bool notifyUnload);
@@ -268,7 +263,6 @@ private:
     std::deque<Entry> owned_;                             // entries never move: callers hold pointers into them
     std::unordered_map<std::string, MdlHandle> byName_;   // lower case name
     MdlHandle nextHandle_ = 0;
-    std::vector<uint8_t> errorFile_;                      // models/error.mdl as read from disk, for substitutions
 
     // loading
     std::mutex completedMutex_;
@@ -279,23 +273,14 @@ private:
     double finishSpentMs_ = 0.0;                          // of this frame's finish budget (with the studio renderer's extension)
     double buildsAdvancedMs_ = 0.0;                       // when the builds were last advanced during a map load
     std::atomic<int> asyncSwitch_[kDataTypeCount];        // SetAsyncLoad overrides, -1: follow the console variable
-    G64Priority requestPriority_ = G64_LOAD;              // the job class of the requests being made (G64_STREAM while prefetching)
-    bool requestOverridesPriority_ = false;
-
-    // warm list and prefetch
-    WarmList warm_;
-    std::deque<std::string> prefetchQueue_;
 
     // Names on their way to the material system. The probes and the reading of the files are a job's, one at a time however many
     // models are loaded: the names of a map would else keep every worker from the frame's jobs.
     struct MaterialQueue {
         std::mutex mutex;
-        std::deque<std::string> wanted, ahead;   // of models the engine asked for; of the warm list's, taken after them
-        bool loadJobQueued = false, streamJobQueued = false;   // not started; both can be: names the engine waits for came later
-        bool draining = false;                                 // one job at a time asks
-        G64Counter jobs = {};                    // not guarded by the mutex: waited on
-        G64Priority priority() const { return wanted.empty() ? G64_STREAM : G64_LOAD; }
-        bool empty() const { return wanted.empty() && ahead.empty(); }
+        std::deque<std::string> names;
+        bool jobActive = false;   // a job is queued or asking: one at a time
+        G64Counter jobs = {};     // not guarded by the mutex: waited on
     };
     MaterialQueue materialQueue_;
 
@@ -313,18 +298,27 @@ private:
     };
     std::vector<Retired> retired_;
     std::atomic<int> lockDepth_{0};                       // BeginLock calls not yet matched by EndLock (header locks are not counted)
-    bool evictionDeferred_ = false;                       // over budget while a lock was held: EndLock tries again (game thread)
     int frameCounter_[kDataTypeCount + 1] = {};
     std::atomic<int> frame_{0};
     std::atomic<int64_t> sectionBytes_[3] = {};           // ModelData, ModelMesh, AnimBlock
     std::thread::id gameThread_;
     bool mapLoading_ = false;
-    void (*idleCallback_)(void*) = nullptr;
-    void* idleContext_ = nullptr;
 
     // counters (docs 2.5); the sync points are written on the game thread, D5 from any thread
     ext::DcStats stats_;
     std::atomic<uint64_t> workerMisses_{0};
+
+    // What the log is told (game thread): the counters as they stood at the last map load's line, and the meshes that came late
+    // in play, which share one line.
+    ext::DcStats loggedStats_;
+    uint64_t longestBuildSinceLogged_ = 0;                // frames
+    struct LateMeshes {
+        int count = 0;
+        int longestFrames = 0;
+        std::string longestName;
+        double sinceMs = 0.0;                             // when the first of them was counted
+    };
+    LateMeshes lateMeshes_;
 };
 
 constexpr double kMapLoadFinishBudgetMs = 4.0;   // for finish steps between two readings of the clock during a map load

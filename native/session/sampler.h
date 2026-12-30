@@ -1,6 +1,9 @@
 // Stacks of the threads a frame is made by, taken while a frame runs long (session/recorder.h). The thread that takes them sleeps
 // until a frame is older than usual, so in a game that runs evenly it wakes about once a frame and stops nobody.
 //
+// A stack is taken by stopping its thread. What that costs the game thread is counted and timed stop by stop, so a recording says
+// what its own stacks took from the game, and a frame that ran long says how much of it the thread stood still or had no processor.
+//
 // About twenty times a second, at moments that have nothing to do with the frames, it also takes one stack of the game thread: over a
 // session these tell what the time is that no scope names.
 //
@@ -49,12 +52,20 @@ struct SampledStack
     uint16_t samples;
     uint64_t address[longframe::MaxDepth];
 };
+// The game thread while a frame was sampled.
+struct GameThreadSeen
+{
+    uint32_t stops;                     // by the sampler
+    uint64_t stoppedTicks, longestStop;
+    uint64_t watchedTicks, ranTicks;    // from its first stack to its last: the time that passed, and the processor time it had of it
+};
 struct SampledFrame
 {
     static constexpr size_t MaxStacks = 36, StacksPerKind = MaxStacks / size_t(ThreadKind::Count);
     uint32_t number;
     uint32_t stacks;
-    uint64_t suspendedTicks;
+    uint64_t samplerTicks;              // the sampler's own time on the frame's stacks, of all threads, the unwinding included
+    GameThreadSeen game;
     uint16_t samples[size_t(ThreadKind::Count)];
     SampledStack stack[MaxStacks];
 };
@@ -71,7 +82,8 @@ struct SampledMoment
 class StackSampler
 {
 public:
-    using StackOfFn = int (*)(void* thread, uint64_t* out, int capacity);
+    // The return addresses of `thread`, innermost first, and how long the thread stood still for them.
+    using StackOfFn = int (*)(void* thread, uint64_t* out, int capacity, uint64_t* stoppedTicks);
 
     // From `sampleFrom` ticks on a frame is sampled; one that ends before `keepFrom` is forgotten. Worker.
     void SetLimits(uint64_t sampleFrom, uint64_t keepFrom)
@@ -111,7 +123,10 @@ public:
     Ring<SampledFrame, 16> frames;
     Ring<SampledMoment, 256> moments;
     Ring<uint64_t, 256> momentTimes;                                    // the same moments, for whoever knows the scopes
-    std::atomic<uint64_t> samplesTaken{ 0 }, suspendedTicks{ 0 };       // in all
+    std::atomic<uint64_t> samplesTaken{ 0 }, samplerTicks{ 0 };         // in all; the time is the sampler's own, the unwinding included
+    // The game thread's stops: how many, how long in all, and the longest since TakeLongestStop.
+    std::atomic<uint64_t> gameStops{ 0 }, gameStoppedTicks{ 0 };
+    uint64_t TakeLongestStop() { return gameLongestStop_.exchange(0, std::memory_order_relaxed); }      // worker
 
 private:
     static constexpr double PeriodMs = 2, LongestSampledMs = 500, IdleMs = 50;
@@ -157,7 +172,13 @@ private:
             DelayAtRandom();
             uint32_t numberNow;
             if (!clock.Read(numberNow, start) || numberNow != number) { waitMs = 0; continue; }     // it ended meanwhile
-            if (!sampled) { sampled = number; frameStart_ = start; }
+            if (!sampled)
+            {
+                sampled = number;
+                frameStart_ = start;
+                seen_ = {};
+                firstAt_ = 0;
+            }
             SampleAll();
             waitMs = PeriodMs;
         }
@@ -195,29 +216,58 @@ private:
     void TakeMoment(bool playing)
     {
         momentAt_ = __rdtsc() + uint64_t((LeastMomentMs + (MostMomentMs - LeastMomentMs) * Random()) * ticksPerMs_);
-        const auto game = std::find_if(watched_.begin(), watched_.end(), [](const Watched& w) { return w.kind == ThreadKind::Game; });
-        if (!playing || game == watched_.end()) return;
+        if (!playing || game_ >= watched_.size()) return;
         DelayAtRandom();
         SampledMoment m;
         m.time = __rdtsc();
         momentTimes.Push(m.time);       // before the stack is read: the game thread's notes go on, and are not read twice
-        m.depth = uint32_t(stackOf_(game->handle, m.address, SampledMoment::MaxDepth));
-        suspendedTicks.fetch_add(__rdtsc() - m.time, std::memory_order_relaxed);
-        samplesTaken.fetch_add(1, std::memory_order_relaxed);
+        m.depth = uint32_t(StackOf(watched_[game_], m.address, SampledMoment::MaxDepth));
+        samplerTicks.fetch_add(__rdtsc() - m.time, std::memory_order_relaxed);
         moments.Push(m);
     }
 
+    // One stack of `w`. A stop of the game thread is counted and timed.
+    int StackOf(const Watched& w, uint64_t* out, int capacity)
+    {
+        uint64_t stopped = 0;
+        const int depth = stackOf_(w.handle, out, capacity, &stopped);
+        samplesTaken.fetch_add(1, std::memory_order_relaxed);
+        if (w.kind != ThreadKind::Game) return depth;
+        gameStops.fetch_add(1, std::memory_order_relaxed);
+        gameStoppedTicks.fetch_add(stopped, std::memory_order_relaxed);
+        if (stopped > gameLongestStop_.load(std::memory_order_relaxed)) gameLongestStop_.store(stopped, std::memory_order_relaxed);
+        seen_.stops++;
+        seen_.stoppedTicks += stopped;
+        seen_.longestStop = (std::max)(seen_.longestStop, stopped);
+        return depth;
+    }
+
+    // The game thread in every round, and one of the others: the render thread in every second round, the draw workers in turn in
+    // the rounds between. Those mostly wait for work, and one that is stopped when its work arrives begins it late.
     void SampleAll()
     {
         const uint64_t before = __rdtsc();
-        for (const Watched& w : watched_)
+        if (game_ < watched_.size())
         {
-            longframe::Stack stack;
-            stack.count = stackOf_(w.handle, stack.rip, longframe::MaxDepth);
-            stacks_[size_t(w.kind)].Add(stack);
-            samplesTaken.fetch_add(1, std::memory_order_relaxed);
+            Sample(watched_[game_]);
+            // what the thread has run so far, by Windows' count of its processor cycles, which are the clock's ticks
+            ULONG64 ran = 0;
+            if (QueryThreadCycleTime(watched_[game_].handle, &ran))
+            {
+                const uint64_t now = __rdtsc();
+                if (!firstAt_) { firstAt_ = now; firstRan_ = ran; }
+                seen_.watchedTicks = now - firstAt_;
+                seen_.ranTicks = ran - firstRan_;
+            }
         }
+        if (!turns_.empty()) Sample(watched_[turns_[round_++ % turns_.size()]]);
         frameTicks_ += __rdtsc() - before;
+    }
+    void Sample(const Watched& w)
+    {
+        longframe::Stack stack;
+        stack.count = StackOf(w, stack.rip, longframe::MaxDepth);
+        stacks_[size_t(w.kind)].Add(stack);
     }
 
     // The frame after `number` began at `end`.
@@ -229,7 +279,8 @@ private:
             {
                 f->number = number;
                 f->stacks = 0;
-                f->suspendedTicks = frameTicks_;
+                f->samplerTicks = frameTicks_;
+                f->game = seen_;
                 for (size_t k = 0; k < size_t(ThreadKind::Count); k++)
                 {
                     f->samples[k] = uint16_t((std::min)(stacks_[k].Samples(), int(UINT16_MAX)));
@@ -245,7 +296,7 @@ private:
                 frames.Commit();
             }
         }
-        suspendedTicks.fetch_add(frameTicks_, std::memory_order_relaxed);
+        samplerTicks.fetch_add(frameTicks_, std::memory_order_relaxed);
         frameTicks_ = 0;
         for (longframe::ThreadStacks& s : stacks_) s.Clear();
     }
@@ -254,6 +305,8 @@ private:
     {
         for (const Watched& w : watched_) CloseHandle(w.handle);
         watched_.clear();
+        turns_.clear();
+        game_ = NoThread;
     }
 
     // The game thread, the render thread, and every thread named as a draw worker (matsys/parallel_draws.cpp).
@@ -283,6 +336,20 @@ private:
             else watched_.push_back({ h, kind });
         }
         CloseHandle(all);
+
+        size_t renderAt = NoThread;
+        for (size_t i = 0; i < watched_.size(); i++)
+        {
+            if (watched_[i].kind == ThreadKind::Game) game_ = i;
+            if (watched_[i].kind == ThreadKind::Render) renderAt = i;
+        }
+        for (size_t i = 0; i < watched_.size(); i++)
+        {
+            if (watched_[i].kind != ThreadKind::DrawWorker) continue;
+            if (renderAt != NoThread) turns_.push_back(renderAt);
+            turns_.push_back(i);
+        }
+        if (turns_.empty() && renderAt != NoThread) turns_.push_back(renderAt);
     }
 
 public:
@@ -297,8 +364,15 @@ private:
     // the sampler's own
     longframe::ThreadStacks stacks_[size_t(ThreadKind::Count)];
     uint64_t frameTicks_ = 0, frameStart_ = 0;
+    GameThreadSeen seen_{};                         // in the frame that is sampled
+    uint64_t firstAt_ = 0, firstRan_ = 0;           // the game thread's first stack of that frame: when, and what it had run by then
+    std::atomic<uint64_t> gameLongestStop_{ 0 };
     uint64_t momentAt_ = 0, random_ = 0x9E3779B97F4A7C15ull;
+    static constexpr size_t NoThread = ~size_t(0);
     std::vector<Watched> watched_;
+    size_t game_ = NoThread;                        // the game thread's place in `watched_`
+    std::vector<size_t> turns_;                     // the places of the other threads, in the order they are sampled
+    size_t round_ = 0;
     DWORD lastGame_ = 0, lastRender_ = 0;
     ULONGLONG lookedAt_ = 0;
 };

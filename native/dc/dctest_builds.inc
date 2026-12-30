@@ -4,7 +4,9 @@
 //  - animation blocks, while finishing meshes takes more than a frame has for it;
 //  - one mesh asked for by its header (util.GetModelMeshes), which is finished alone;
 //  - a renderer that refuses a build, whose model goes through LoadModel;
-//  - a map load, where the getter finishes the mesh it is asked for as LoadModel would.
+//  - a mesh something asks for in play, which is finished before the ones that have waited longer;
+//  - a map load, where the getter reads and finishes the mesh it is asked for as LoadModel would, however far its files have come,
+//    whoever said the load began, and no longer than to the first EndMapLoad or to a mesh that is not built within a minute.
 
 namespace builds {
 
@@ -211,6 +213,38 @@ void test(const Options& options, StockSetup& stock, const std::vector<std::stri
         ours.image.shutdownAndDisconnect();
     }
 
+    // In play a frame has time for one of these meshes. The one a getter just missed is that one, wherever it stands among the others.
+    {
+        FakeStudioExt renderer;
+        renderer.neverFinish = true;
+        stock.world.setExtensions(&renderer, nullptr);
+        OurImage ours;
+        if (!bringUp(options, counter, ours, "")) { expect(false, "our DLL did not come up with the extension"); return; }
+        const std::vector<MdlHandle> handles = touch(ours, names);
+        startBuilds(ours, renderer, meshes);
+        renderer.neverFinish = false;
+        renderer.pendingFinishes = 0;
+        renderer.stepMilliseconds = 8;
+        std::vector<size_t> withMesh;
+        for (size_t i = 0; i < handles.size(); ++i)
+            if (hasMesh[i]) withMesh.push_back(i);
+        // Asked for from the back of the list and from its middle: not all of them can be the oldest build.
+        int asked = 0, first = 0, alone = 0;
+        for (const size_t pick : {withMesh.size() - 1, withMesh.size() / 2, withMesh.size() - 2, withMesh.size() / 3}) {
+            if (pick >= withMesh.size()) continue;
+            const MdlHandle wanted = handles[withMesh[pick]];
+            if (!loadingMesh(ours, wanted)) continue;
+            ++asked;
+            const int publishedBefore = countPublished(ours, handles);
+            const bool missed = getHardware(ours, wanted) == nullptr;
+            conform::vcall<void>(ours.mdl(), mdl::MarkFrame);
+            first += missed && getHardware(ours, wanted) != nullptr;
+            alone += countPublished(ours, handles) == publishedBefore + 1;
+        }
+        expect(asked > 1 && first == asked && alone == asked, "the mesh a getter missed is the one the next frame finishes (%d asked, %d came first, %d came alone)", asked, first, alone);
+        ours.image.shutdownAndDisconnect();
+    }
+
     // A map load: no frame is marked, and the getter has the mesh as soon as its files are here.
     {
         FakeStudioExt renderer;
@@ -230,6 +264,61 @@ void test(const Options& options, StockSetup& stock, const std::vector<std::stri
         int differing = 0;
         for (size_t i = 0; i < handles.size(); ++i) differing += (getHardware(ours, handles[i]) != nullptr) != hasMesh[i];
         expect(renderer.prepared >= meshes && differing == 0, "during a map load the getter finishes the mesh it is asked for (%d builds, %d differ)", renderer.prepared, differing);
+        conform::vcall<void>(ours.mdl(), mdl::EndMapLoad);
+        ours.image.shutdownAndDisconnect();
+    }
+
+    // A map load both the engine and the in-game module announce, and a getter that is the first to ask for its model: the engine
+    // lights a static prop from the mesh it gets at that call and does not ask again.
+    {
+        FakeStudioExt renderer;
+        stock.world.setExtensions(&renderer, nullptr);
+        OurImage ours;
+        if (!bringUp(options, counter, ours, "")) { expect(false, "our DLL did not come up with the extension"); return; }
+        conform::vcall<void>(ours.mdl(), mdl::BeginMapLoad);
+        conform::vcall<void>(ours.mdl(), mdl::BeginMapLoad);
+        int differing = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const MdlHandle h = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, names[i].c_str());
+            differing += (getHardware(ours, h) != nullptr) != hasMesh[i];
+        }
+        expect(renderer.prepared >= meshes && differing == 0, "during a map load the first getter of a model reads and builds its mesh (%d builds, %d differ)", renderer.prepared, differing);
+        conform::vcall<void>(ours.mdl(), mdl::EndMapLoad);
+
+        // One EndMapLoad ends the load, however often it was begun: a model first asked for after it is built by the frames.
+        int afterLoad = 0, answered = 0;
+        const uint64_t waitsBefore = statsOf(ours).waits;
+        for (size_t i = names.size(); i < all.size() && afterLoad < 4; ++i) {
+            const MdlHandle h = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, all[i].c_str());
+            void* const mesh = getHardware(ours, h);
+            if (!loadingMesh(ours, h)) continue;   // a model without a mesh
+            ++afterLoad;
+            answered += mesh != nullptr;
+        }
+        expect(afterLoad > 0 && answered == 0 && statsOf(ours).waits == waitsBefore, "after EndMapLoad the getter waits for no mesh (%d models, %d answered at once)", afterLoad, answered);
+        conform::vcall<void>(ours.mdl(), mdl::EndMapLoad);   // the engine's own, after the in-game module's
+        ours.image.shutdownAndDisconnect();
+    }
+
+    // A map load with a mesh no step finishes: the wait for it runs out after a minute (which this takes), and the next model's
+    // getter does not wait.
+    {
+        FakeStudioExt renderer;
+        renderer.neverFinish = true;
+        renderer.stepMilliseconds = 1;
+        stock.world.setExtensions(&renderer, nullptr);
+        OurImage ours;
+        if (!bringUp(options, counter, ours, "")) { expect(false, "our DLL did not come up with the extension"); return; }
+        conform::vcall<void>(ours.mdl(), mdl::BeginMapLoad);
+        int asked = 0, answered = 0;
+        uint64_t waitsAfterFirst = 0;
+        for (size_t i = 0; i < names.size() && asked < 2; ++i) {
+            if (!hasMesh[i]) continue;
+            const MdlHandle h = conform::vcall<MdlHandle>(ours.mdl(), mdl::FindMDL, names[i].c_str());
+            answered += getHardware(ours, h) != nullptr;
+            if (++asked == 1) waitsAfterFirst = statsOf(ours).waits;
+        }
+        expect(asked == 2 && answered == 0 && statsOf(ours).waits == waitsAfterFirst, "a mesh that is never built ends the waits of its map load (%d asked, %d answered)", asked, answered);
         conform::vcall<void>(ours.mdl(), mdl::EndMapLoad);
         ours.image.shutdownAndDisconnect();
     }

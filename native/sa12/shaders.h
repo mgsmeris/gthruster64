@@ -1,15 +1,19 @@
 // Shader manager of the D3D12 shader API. The shader DLLs name a shader file and a static combo
-// index in the shadow state, and a dynamic combo index per draw. Each .vcs file is found as the
-// game finds it (loose files in garrysmod\, then garrysmod's VPK, then hl2's; in each, as stock
-// looks, shaders\psh\ or shaders\vsh\ first, where stdshader_dx8's shader model 1 files are,
-// then shaders\fxc\), a static combo is decoded on first use, and each dynamic combo is turned
-// into Shader Model 5 on first draw: the SM1-SM3 bytecode goes through the converter
+// index in the shadow state, and a dynamic combo index per draw. Each .vcs file is read through
+// the game's file system where stock looks for it: shaders\psh\ or shaders\vsh\ first, where
+// stdshader_dx8's shader model 1 files are, then shaders\fxc\, each under the search paths MOD,
+// BSP and THIRDPARTY, so the files of addons, of mounted .gma files and of the map are found
+// too. Without a file system (the offline tests) the loose files in garrysmod\, garrysmod's VPK
+// and hl2's are read instead. A static combo is decoded on first use, and each dynamic combo is
+// turned into Shader Model 5 on first draw: the SM1-SM3 bytecode goes through the converter
 // (sm3hlsl.h), which compiles the whole shipped corpus, and the result is kept for the session.
 //
 // Compiling one combo takes tens of milliseconds, so:
 //  - every compiled combo is written to a disk cache (SetCacheDir), one file per combo, keyed by
 //    the combo's SM2/SM3 bytecode, vertex or pixel, the options and TranslatorVersion; a later
-//    session loads it instead of compiling;
+//    session loads it instead of compiling. A file's time is the time a session last loaded it,
+//    and once per session a background thread deletes the files that were unused for
+//    CacheKeepDays when the cache was last in use;
 //  - with async set, a combo that is neither in memory nor on disk is compiled on a pool of
 //    background threads and Get returns Pending() meanwhile (the draw is skipped; the next draw
 //    after the compile finds it);
@@ -75,6 +79,19 @@ public:
     bool async = false;
     std::atomic<bool> loadPrefetched{ false };
     UINT compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL1;   // level 3 gives the same code and is no faster
+    // A whole file through the game's file system: the path is relative to a search path, pathId names the search paths asked.
+    // Any thread. Set before Open; without it the shader files are read from the game's folder and packs directly.
+    bool (*gameFile)(const char* path, const char* pathId, std::vector<uint8_t>& out) = nullptr;
+    // The file system behind gameFile goes away (the shader API shuts down) or is there again. Once it is closed no thread is inside
+    // gameFile and none calls it: a file not read yet is not looked up and not taken for missing, so a draw after the file system
+    // is back finds it.
+    void SetGameFilesOpen(bool open)
+    {
+        std::lock_guard<std::mutex> g(lock);
+        gameFilesOpen = open;
+    }
+    // A cache file no session had loaded for this long when the cache was last in use is deleted.
+    static constexpr int CacheKeepDays = 42;
 
     ShaderManager() = default;
     ShaderManager(const ShaderManager&) = delete;
@@ -89,6 +106,7 @@ public:
     void Open(const std::wstring& root)
     {
         loose = root + L"\\garrysmod\\shaders\\";
+        if (gameFile) return;
         const wchar_t* paks[] = { L"\\garrysmod\\garrysmod_dir.vpk", L"\\sourceengine\\hl2_misc_dir.vpk" };
         for (auto* p : paks)
         {
@@ -104,6 +122,8 @@ public:
         if (cacheDir.empty()) return;
         if (cacheDir.back() != L'\\' && cacheDir.back() != L'/') cacheDir += L'\\';
         CreateDirectoryW(cacheDir.c_str(), nullptr);
+        FILETIME now; GetSystemTimeAsFileTime(&now);
+        cacheOpened = Ticks(now);
     }
     const std::wstring& CacheDir() const { return cacheDir; }
     // The folder of the module this code is linked into.
@@ -135,10 +155,10 @@ public:
 
     // Bytecode of a dynamic combo, converted with the given options; nullptr when the file or
     // combo is missing, Pending() while it compiles in the background (async only).
-    // wait: made on this thread whatever async says (the warm-up's workers).
+    // wait: made on this thread whatever async says (the warm-up's workers, which ask ahead of the game).
     const Compiled* Get(const std::string& file, int staticIndex, int dynamicIndex, bool pixel, const sm3::Options& options, bool wait = false)
     {
-        Static* s = Find(file, pixel, staticIndex);
+        Static* s = Find(file, pixel, staticIndex, wait);
         if (!s || dynamicIndex < 0 || size_t(dynamicIndex) >= s->sm3.size() || s->sm3[size_t(dynamicIndex)].empty()) return nullptr;
         const sm3::Options o = ForBytecode(options, s->sm3[size_t(dynamicIndex)]);
         Job j{ s, file, staticIndex, dynamicIndex, pixel, o, false };
@@ -309,6 +329,51 @@ public:
         return PathOf(Key(s->sm3[size_t(dynamicIndex)], pixel, OptionsKey(ForBytecode(o, s->sm3[size_t(dynamicIndex)]))));
     }
 
+    // Deletes the cache files no session had loaded for CacheKeepDays when the cache was last in use, those of an older converter
+    // among them (no session asks for them again), and the files a killed process was still writing. The cache's last use is the
+    // newest time its files had before this session: measured against the clock, the first session after a long break would
+    // delete every file and compile them all again. A file with a time from SetCacheDir on was loaded or written by this session;
+    // the time it had before is in lastUseReplaced. A file's time is the time of its last use only since Load writes it, so the
+    // folder holds a marker file made by the first call: nothing counts as unused from before the marker's time.
+    void PruneCache()
+    {
+        if (cacheDir.empty()) return;
+        FILETIME nowTime; GetSystemTimeAsFileTime(&nowTime);
+        const uint64_t now = Ticks(nowTime);
+        uint64_t since = now;
+        const std::wstring marker = cacheDir + L"last-use-times.since";
+        WIN32_FILE_ATTRIBUTE_DATA a;
+        if (GetFileAttributesExW(marker.c_str(), GetFileExInfoStandard, &a)) since = Ticks(a.ftLastWriteTime);
+        else if (HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr); h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileW((cacheDir + L"*.s5*").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) return;
+        const auto endsWith = [](const std::wstring& name, const wchar_t* end) { const size_t n = wcslen(end); return name.size() >= n && !name.compare(name.size() - n, n, end); };
+        struct Cached { std::wstring name; uint64_t used; };
+        std::vector<Cached> cached;
+        uint64_t lastUse = 0, unused = 0, unfinished = 0;
+        do
+        {
+            const std::wstring name = fd.cFileName;
+            const uint64_t written = Ticks(fd.ftLastWriteTime);
+            if (endsWith(name, L".s5"))
+            {
+                if (written < cacheOpened && written > lastUse) lastUse = written;
+                cached.push_back({ name, written > since ? written : since });
+            }
+            else if (endsWith(name, L".tmp") && now > written + TicksPerDay && DeleteFileW((cacheDir + name).c_str())) unfinished++;
+        } while (!stop && FindNextFileW(find, &fd));
+        FindClose(find);
+        // read after the files' times: Load notes a time before it writes over it
+        const uint64_t replaced = lastUseReplaced;
+        if (replaced > lastUse) lastUse = replaced;
+        for (size_t i = 0; i < cached.size() && !stop; i++)
+            if (cached[i].used + CacheKeepDays * TicksPerDay <= lastUse && DeleteFileW((cacheDir + cached[i].name).c_str())) unused++;
+        if ((unused || unfinished) && log)
+            log("shaderapi12: shader cache: %llu files not used for %d days before its last use and %llu unfinished ones deleted", (unsigned long long)unused, CacheKeepDays,
+                (unsigned long long)unfinished);
+    }
+
 private:
     enum : uint8_t { None, Queued, Running, Done };
     static constexpr size_t MaxQueued = 16384;      // prefetch jobs waiting; more are dropped
@@ -325,6 +390,8 @@ private:
     struct DiskKey { uint64_t a, b, options; uint32_t pixel; };
     struct DiskHeader { uint32_t magic, version, pixel, codeSize, infoSize, reserved; uint64_t a, b, options, sum; };
     static constexpr uint32_t DiskMagic = 0x35433553;   // "S5C5"
+    static constexpr uint64_t TicksPerDay = 864000000000ull;      // of a FILETIME: 100 ns each
+    static uint64_t Ticks(const FILETIME& t) { return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; }
 
     std::wstring loose, cacheDir;
     std::vector<std::unique_ptr<Vpk>> vpks;
@@ -333,10 +400,13 @@ private:
     std::condition_variable work, done;      // work queued; a slot finished
     std::deque<Job> high, low;               // draws waiting; prefetch
     std::unordered_set<uint64_t> prefetchSeen;
+    bool gameFilesOpen = true;
     std::vector<std::thread> workers;
     int busy = 0;
     std::atomic<bool> stop{ false };
     std::atomic<uint64_t> nextId{ 0 };
+    uint64_t cacheOpened = 0;                       // SetCacheDir's time: a cache file with a later time is this session's
+    std::atomic<uint64_t> lastUseReplaced{ 0 };     // the newest file time Load has written over
     std::once_flag compilerOnce;
     pD3DCompile compiler = nullptr;
 
@@ -374,11 +444,13 @@ private:
         if (!workers.empty() || stop) return;
         unsigned n = std::thread::hardware_concurrency() / 2;
         if (n < 2) n = 2;
-        for (unsigned i = 0; i < n; i++) workers.emplace_back([this] { Worker(); });
+        for (unsigned i = 0; i < n; i++) workers.emplace_back([this, i] { Worker(i == 0); });
     }
-    void Worker()
+    // prunes: this thread cleans the disk cache up before its first job, once per session and off the game's threads.
+    void Worker(bool prunes)
     {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (prunes) PruneCache();
         for (;;)
         {
             Job j;
@@ -439,25 +511,40 @@ private:
     }
 
     // A shader file, looked up once per name and stage (a vertex and a pixel shader file may share a name in psh\ and vsh\).
-    FileEntry* File(const std::string& name, bool pixel)
+    // ahead: asked before the game asks (the warm-up, from an earlier session's record). The file may not be there yet: an
+    // addon's Lua mounts its .gma after the map is known, and the map's own files come with the map. So a file not found
+    // ahead is looked up again by the next ask; only the game's own ask takes it for missing, as stock does.
+    FileEntry* File(const std::string& name, bool pixel, bool ahead = false)
     {
         const std::string key = (pixel ? "p:" : "v:") + name;
         auto it = files.find(key);
         if (it != files.end()) return it->second.missing ? nullptr : &it->second;
-        FileEntry& f = files[key];
+        if (gameFile && !gameFilesOpen) return nullptr;
         std::vector<uint8_t> bytes;
-        if (!Read(name + ".vcs", pixel, bytes)) { f.missing = true; if (log) log("shaderapi12: shader file %s.vcs not found", name.c_str()); return nullptr; }
+        const bool found = Read(name + ".vcs", pixel, bytes);
+        if (!found && ahead) return nullptr;
+        FileEntry& f = files[key];
+        if (!found) { f.missing = true; if (log) log("shaderapi12: shader file %s.vcs not found", name.c_str()); return nullptr; }
         f.vcs = std::make_unique<Vcs>();
         if (!f.vcs->Load(std::move(bytes))) { f.missing = true; if (log) log("shaderapi12: %s.vcs: %s", name.c_str(), f.vcs->error); return nullptr; }
         return &f;
     }
 
-    // As stock: shaders/psh (pixel) or shaders/vsh (vertex) first, then shaders/fxc, each in every place the game reads.
+    // As stock: shaders\psh (pixel) or shaders\vsh (vertex) first, then shaders\fxc. Stock asks the file system for each under the
+    // search paths MOD (the game's folder and packs), BSP (the files packed into the map) and THIRDPARTY (addons, workshop items and
+    // mounted .gma files), in that order.
     bool Read(const std::string& file, bool pixel, std::vector<uint8_t>& out)
     {
-        for (const char* folder : { pixel ? "psh/" : "vsh/", "fxc/" })
+        for (const char* folder : { pixel ? "psh" : "vsh", "fxc" })
         {
-            const std::string path = folder + file;
+            if (gameFile)
+            {
+                const std::string inGame = std::string("shaders\\") + folder + "\\" + file;
+                for (const char* pathId : { "MOD", "BSP", "THIRDPARTY" })
+                    if (gameFile(inGame.c_str(), pathId, out)) return true;
+                continue;
+            }
+            const std::string path = std::string(folder) + "/" + file;
             std::wstring w(path.begin(), path.end());
             FILE* fp = nullptr;
             if (!_wfopen_s(&fp, (loose + w).c_str(), L"rb") && fp)
@@ -475,13 +562,13 @@ private:
     }
 
     // A static combo, decoded on first use outside the manager lock (under its file's).
-    Static* Find(const std::string& name, bool pixel, int staticIndex)
+    Static* Find(const std::string& name, bool pixel, int staticIndex, bool ahead = false)
     {
         FileEntry* f;
         Static* s;
         {
             std::lock_guard<std::mutex> g(lock);
-            f = File(name, pixel);
+            f = File(name, pixel, ahead);
             if (!f) return nullptr;
             auto& p = f->statics[staticIndex];
             if (!p) p = std::make_unique<Static>();
@@ -582,7 +669,12 @@ private:
         if (cacheDir.empty()) return nullptr;
         LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
         DiskKey k = Key(j.s->sm3[size_t(j.dyn)], j.pixel, OptionsKey(j.o));
-        HANDLE h = CreateFileW(PathOf(k).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        // Opened with the right to write the file's time (below); a cache that may only be read is loaded from without it.
+        const std::wstring path = PathOf(k);
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND)
+            h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h == INVALID_HANDLE_VALUE) return nullptr;
         std::vector<uint8_t> b;
         LARGE_INTEGER size{};
@@ -592,6 +684,16 @@ private:
             b.resize(size_t(size.QuadPart));
             DWORD got = 0;
             ok = ReadFile(h, b.data(), DWORD(b.size()), &got, nullptr) && got == b.size();
+        }
+        // The file's time says when it was last used (PruneCache); written once a day at most. PruneCache measures against the
+        // times the files had before this session, so the newest time written over is kept for it.
+        FILETIME used, now;
+        GetSystemTimeAsFileTime(&now);
+        if (ok && GetFileTime(h, nullptr, nullptr, &used) && Ticks(now) > Ticks(used) + TicksPerDay)
+        {
+            uint64_t newest = lastUseReplaced;
+            while (newest < Ticks(used) && !lastUseReplaced.compare_exchange_weak(newest, Ticks(used))) {}
+            SetFileTime(h, nullptr, nullptr, &now);
         }
         CloseHandle(h);
         if (!ok) return nullptr;

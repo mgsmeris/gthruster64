@@ -1,9 +1,12 @@
 // Differential test of the new VM (LuaJIT 2.1 from third_party, statically linked) against
 // GMod's stock lua_shared.dll: every case runs in both, and the results or error messages
-// must be identical. Exit code 0 only when no case differs.
+// must be identical. Exit code 0 only when no case differs. The game's type checks (isstring and
+// the like, from the game's own DLLs) run in both as well, with their calls made and with the
+// calls recorded as their results (jit_type_checks).
 //   vmdiff.exe            run all cases, print the differing ones
 //   vmdiff.exe -v         print every case
 #include <windows.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -14,6 +17,8 @@ extern "C" {
 #include "obj/luajit/src/lauxlib.h"
 #include "obj/luajit/src/lualib.h"
 }
+#include "obj/luajit/src/lj_gmodapi.h"
+#include "jitstat.h"
 
 struct Vm
 {
@@ -27,11 +32,30 @@ struct Vm
     void (*settop)(lua_State*, int);
     int (*type)(lua_State*, int);
     void (*close)(lua_State*);
+    void (*pushcclosure)(lua_State*, lua_CFunction, int);
+    void (*setfield)(lua_State*, int, const char*);
+    void* (*newuserdata)(lua_State*, size_t);
+    void (*pushlightuserdata)(lua_State*, void*);
+    uint32_t (*traces)(lua_State*);   // the traces a state holds, read from the VM's own JIT state
 };
+
+static uint32_t NewTraces(lua_State* L)
+{
+    GmodJitState s;
+    gmod_jitstate(L, &s);
+    return s.alive;
+}
+
+// The stock VM's JIT state by its offsets (jitstat.h); a stock lua_State keeps its global_State at +10h.
+static uint32_t StockTraces(lua_State* L)
+{
+    return jitstat::Read(*reinterpret_cast<const unsigned char**>(reinterpret_cast<char*>(L) + 0x10)).alive;
+}
 
 static Vm NewVm()
 {
-    return { "new", luaL_newstate, luaL_openlibs, luaL_loadbuffer, lua_pcall, lua_tolstring, lua_gettop, lua_settop, lua_type, lua_close };
+    return { "new", luaL_newstate, luaL_openlibs, luaL_loadbuffer, lua_pcall, lua_tolstring, lua_gettop, lua_settop, lua_type, lua_close,
+             lua_pushcclosure, lua_setfield, lua_newuserdata, lua_pushlightuserdata, NewTraces };
 }
 
 template <class T> static bool Get(HMODULE m, const char* n, T& out)
@@ -57,14 +81,17 @@ static bool StockVm(Vm& vm)
     if (!m) { printf("stock lua_shared: load failed (%lu)\n", GetLastError()); return false; }
     g_stock = m;
     vm.name = "stock";
+    vm.traces = StockTraces;
     return Get(m, "luaL_newstate", vm.newstate) & Get(m, "luaL_openlibs", vm.openlibs) & Get(m, "luaL_loadbuffer", vm.loadbuffer) &
            Get(m, "lua_pcall", vm.pcall) & Get(m, "lua_tolstring", vm.tolstring) & Get(m, "lua_gettop", vm.gettop) &
-           Get(m, "lua_settop", vm.settop) & Get(m, "lua_type", vm.type) & Get(m, "lua_close", vm.close);
+           Get(m, "lua_settop", vm.settop) & Get(m, "lua_type", vm.type) & Get(m, "lua_close", vm.close) &
+           Get(m, "lua_pushcclosure", vm.pushcclosure) & Get(m, "lua_setfield", vm.setfield) & Get(m, "lua_newuserdata", vm.newuserdata) &
+           Get(m, "lua_pushlightuserdata", vm.pushlightuserdata);
 }
 
 // "compile error: <msg>", "runtime error: <msg>" or the results joined by ", "
-// (each through tostring, so types show as their usual text).
-static std::string Run(const Vm& vm, const char* chunk)
+// (each through tostring, so types show as their usual text). traces: how many the state holds at the end.
+static std::string Run(const Vm& vm, const char* chunk, uint32_t* traces = nullptr)
 {
     lua_State* L = vm.newstate();
     vm.openlibs(L);
@@ -85,6 +112,7 @@ static std::string Run(const Vm& vm, const char* chunk)
         }
         if (!n) out = "(no results)";
     }
+    if (traces) *traces = vm.traces(L);
     vm.close(L);
     return out;
 }
@@ -198,7 +226,7 @@ static const char* const Cases[] = {
     "local o = {} for _, l in ipairs({'string','table','math','os','debug','coroutine','package','jit','bit'}) do"
     " local t = _G[l] if type(t) == 'table' then local ks = {} for k in pairs(t) do ks[#ks+1] = tostring(k) end"
     " table.sort(ks) o[#o+1] = l .. '{' .. table.concat(ks, ',') .. '}' end end return table.concat(o, ' ')",
-    "local o = {} for k in pairs(jit.opt or {}) do o[#o+1] = k end table.sort(o) return jit.version, jit.arch, table.concat(o, ',')",
+    "local o = {} for k in pairs(jit.opt or {}) do o[#o+1] = k end table.sort(o) return jit.arch, table.concat(o, ',')",
     "return package.path, package.cpath",
     "local r = debug.getregistry() return type(r), r == debug.getregistry(), next(r), getmetatable(r)",
     "local r = debug.getregistry() return tostring(r == debug.getregistry()), tostring(rawget(r, '_LOADED') ~= nil), tostring(getmetatable(r) ~= nil), tostring(debug.getmetatable(r) ~= nil), tostring(pcall(rawset, r, 'x', 1)), tostring(r.x)",
@@ -234,11 +262,51 @@ static const char* const Cases[] = {
     "return \"\\u{48}\\z   i\"",
     "return 1 & 3",
     "return 7 // 2",
+    // addresses a script can read carry GMod's mask: "0x" and 16 digits, and a value that is no object gives the mask itself
+    "return #tostring({}), #tostring(function() end), #tostring(coroutine.create(print)), string.format('%p %p %p', 1, nil, true)",
+    "local m = '8088082280880822' local function bits(h) if #h ~= 16 then return 'length ' .. #h end"
+    " for i = 1, 16 do local k = tonumber(m:sub(i, i), 16) if bit.band(tonumber(h:sub(i, i), 16), k) ~= k then return 'digit ' .. i end end return 'masked' end"
+    " local function p(v) return bits(string.format('%p', v):sub(3)) end local function s(v) return bits(tostring(v):match('0x(%x+)$')) end"
+    " return p({}), p(print), p(function() end), p(coroutine.create(print)), p('s'), s({}), s(function() end), s(coroutine.create(print))",
+    // a C function without a name in a traceback: where its closure keeps the function, masked (the same 4 GB as the closure, not the code)
+    "local tb pcall(pcall, function() tb = debug.traceback() end) local at = tb:match(' at 0x(%x+)') local fn = string.format('%p', pcall):sub(3)"
+    " return (tb:gsub('0x%x+', 'ADDRESS')), #at, tostring(at:sub(1, 8) == fn:sub(1, 8))",
+    // the numbers of the built-in functions, and a traceback through one
+    "return tostring(print), tostring(os.time), tostring(debug.getinfo), tostring(jit.attach), tostring(jit.opt.start), jit.util.funcinfo(string.format).ffid",
+    "local tb table.sort({2, 1}, function(a, b) tb = tb or debug.traceback() return a < b end) return tb",
+    // jit.attach only raises; of jit.util all but funcinfo and funcbc check nothing and give nothing, or zeros
+    "return pcall(jit.attach, print, 'bc')",
+    "return pcall(jit.attach)",
+    "return pcall(function() jit.attach(print, 'bc') end)",
+    "local u = jit.util local function c(...) return select('#', ...) end return c(u.funck(print, 1)), c(u.funck()), c(u.funcuvname(print, 0)), c(u.funcuvname()),"
+    " c(u.traceinfo(1)), c(u.traceinfo()), c(u.traceir(1, 1)), c(u.traceir()), c(u.tracek(1, 1)), c(u.tracek()), c(u.tracesnap(1, 0)), c(u.tracesnap())",
+    "local u = jit.util local function c(...) return select('#', ...) .. ':' .. table.concat({...}, ' ') end"
+    " return c(u.tracemc(1)), c(u.tracemc()), c(u.traceexitstub(0)), c(u.traceexitstub()), c(u.ircalladdr(0)), c(u.ircalladdr())",
+    "local s = 0 for i = 1, 1000 do s = s + i end return s, select('#', jit.util.traceinfo(1)), type(jit.util.funcbc(function() end, 0))",
+    "local function keys(t) local k = {} for n, v in pairs(t) do k[#k + 1] = n .. ':' .. type(v) end table.sort(k) return table.concat(k, ' ') end"
+    " return jit.util.funcinfo(print).addr, keys(jit.util.funcinfo(print)), jit.util.funcinfo(pairs).addr, keys(jit.util.funcinfo(function() end))",
+    // upvalues of a function that is not Lua: nothing is given and nothing is set, after the arguments were checked in GMod's order
+    "local function c(...) return select('#', ...) end return c(debug.getupvalue(pairs, 1)), c(debug.getupvalue(type, 1)), c(debug.getupvalue(ipairs, 1)),"
+    " c(debug.getupvalue(coroutine.wrap(print), 1)), c(debug.upvalueid(print)), c(debug.upvalueid(print, 1))",
+    "local n = select('#', debug.setupvalue(pairs, 1, print)) local s = 0 for k, v in pairs({1, 2, 3}) do s = s + v end return n, s",
+    "return pcall(debug.getupvalue, pairs)",
+    "return pcall(debug.getupvalue, 1, 1)",
+    "return pcall(debug.setupvalue, pairs, 1)",
+    "return pcall(debug.upvalueid, 1)",
+    "return pcall(debug.upvalueid, function() end)",
+    "local a, b = 1, 2 local function f() return a + b end return debug.getupvalue(f, 1), debug.setupvalue(f, 1, 5), f(), select('#', debug.getupvalue(f, 3)),"
+    " type(debug.upvalueid(f, 1)), debug.upvalueid(f, 1) == debug.upvalueid(f, 1)",
+    // what the VM says of itself
+    "return jit.version, jit.version_num",
+    "return jit.os, jit.arch",
+    "return jit.status()",
+    "return pcall(jit.opt.start, 'fma')",
+    "jit.opt.start(1) local a = {jit.status()} jit.opt.start('-fold', 'hotloop=10') local b = {jit.status()} return #a, #b, table.concat(a, ' ', 2), table.concat(b, ' ', 2)",
 };
 
 // Differences that are intended: the case prefix, and why it may differ.
 static const struct { const char* prefix; const char* why; } Known[] = {
-    { "local o = {} for k in pairs(jit.opt", "jit.version names the real VM (LuaJIT 2.1 rolling)" },
+    { "return jit.version, jit.version_num", "jit.version and jit.version_num name the real VM (LuaJIT 2.1 rolling)" },
     // syntax LuaJIT 2.1 accepts on top of GMod's: code that compiles in GMod means the
     // same; only code GMod rejects compiles here
     { "local continue = 1", "continue is a keyword only where a statement starts" },
@@ -254,8 +322,8 @@ static const char* KnownWhy(const char* c)
 }
 
 // JIT reach: GMod library code that the stock VM leaves interpreted (the JIT monitor's
-// worst positions in game). Each chunk runs hot, then returns the number of live traces
-// and the result, so both VMs must agree on the result and the new one should compile.
+// worst positions in game). Each chunk runs hot in both VMs and must fail in neither; the
+// traces each state then holds show whether the new one compiles more.
 static const char* const JitCases[] = {
     // table.Merge (lua/includes/extensions/table.lua:85), source as shipped
     "local function Merge(dest, source, forceOverride) for k, v in pairs(source) do"
@@ -274,11 +342,278 @@ static const char* const JitCases[] = {
     " for f = 1, 20000 do for key, pnl in pairs(Notices) do if (pnl.h > 3) then continue end h = h + pnl.h end end",
 };
 
-static std::string RunJit(const Vm& vm, const char* body)
+static std::string RunJit(const Vm& vm, const char* body, uint32_t& traces)
 {
-    std::string chunk = std::string("for rep = 1, 10 do ") + body + " end" +
-        " local tr = 0 for i = 1, 10000 do if jit.util.traceinfo(i) then tr = tr + 1 end end return tr";
-    return Run(vm, chunk.c_str());
+    std::string chunk = std::string("for rep = 1, 10 do ") + body + " end";
+    return Run(vm, chunk.c_str(), &traces);
+}
+
+// ---- the game's type checks (jit_type_checks: luavm.h, lj_ffrecord.c) ------------------------
+// isstring, isnumber, istable, isfunction and isbool of the game's own DLLs run here. The DLLs are
+// mapped without their imports, which these functions do not use: all they call is the Lua
+// interface of the state, and that is the Iface below. In the stock VM its methods are
+// lua_shared's own, and that run is the reference. The new VM must give the same with every call
+// made and with the calls recorded as their results.
+namespace typechecks
+{
+struct Iface { void* vtable; lua_State* state; };   // what a type check touches of a CLuaInterface
+
+// The three methods on the new VM linked in here. lua_shared's own call its exports, which run the
+// stock VM until the swap.
+static void SetState(Iface* self, lua_State* L) { self->state = L; }
+static bool IsType(Iface* self, int index, int type) { return lua_type(self->state, index) == type; }
+static void PushBool(Iface* self, bool value) { lua_pushboolean(self->state, value); }
+static void* g_methods[128];   // a vtable with these three at their slots (Methods)
+
+static void* Methods()
+{
+    g_methods[31] = reinterpret_cast<void*>(&PushBool);
+    g_methods[39] = reinterpret_cast<void*>(&IsType);
+    g_methods[50] = reinterpret_cast<void*>(&SetState);
+    return g_methods;
+}
+
+static Iface g_own, g_other;              // the interface of the state, and another one the DLL can point at
+static void** g_dllIface;                 // where the mapped DLL keeps its interface pointer
+static const luavm::TypeCheckDll* g_dll;  // the DLL whose functions the script runs, and where it is mapped
+static HMODULE g_mapped;
+static lua_State* g_main;
+static std::string g_threads;             // per where(): 'm' when the interface is on the main thread, else 'c'
+static const Vm* g_vm;                    // the VM the script runs in
+
+// The script's helpers. Flip and Where use no Lua API, so both VMs can call them.
+static int Flip(lua_State*) { *g_dllIface = *g_dllIface == &g_own ? &g_other : &g_own; return 0; }
+static int Where(lua_State*) { g_threads += g_own.state == g_main ? 'm' : 'c'; return 0; }
+
+// compile(text): the text as a function, through the API of the script's VM. GMod's base library has no
+// loadstring. Text that does not compile gives its message, and calling that ends the script.
+static int Compile(lua_State* L)
+{
+    size_t size = 0;
+    const char* text = g_vm->tolstring(L, 1, &size);
+    if (!text) return 0;
+    g_vm->loadbuffer(L, text, size, "=loop");
+    return 1;
+}
+
+// GmodTypeCheckFn for the run without the swap: the functions of the mapped DLL, by address alone.
+static int Mapped(lua_State* L, lua_CFunction f, GmodTypeCheck* tc)
+{
+    for (const luavm::TypeCheckSite& s : g_dll->sites)
+    {
+        if (reinterpret_cast<uint8_t*>(f) != luavm::At(g_mapped, static_cast<uint32_t>(s.code.rva))) continue;
+        tc->type = s.type;
+        tc->iface = g_dllIface;
+        tc->base = *reinterpret_cast<void**>(reinterpret_cast<char*>(L) + luavm::StateIface);
+        tc->state = &static_cast<Iface*>(tc->base)->state;
+        return 1;
+    }
+    return 0;
+}
+
+static int g_recorded[LUA_TTHREAD + 1];   // calls recorded as their result, by the type tested for
+static void CountRecorded(const GmodJitEvent* e) { if (e->kind == GMOD_JE_TYPECHECK) g_recorded[e->reason]++; }
+
+// Every function with every kind of argument, in a loop of its own that gets compiled: without a hook, with a
+// call hook set afterwards (it must see every call), and without again. Then the DLL pointing at another
+// interface, whose thread holds no string: the function pushes there, so the call gives back its argument, and
+// with a number that is true where the recorded result is false. Then two threads taking turns, and where the
+// interface is left. Their loop leaves the call out of its first pass, which is always the interpreter's: so
+// the first call a thread makes after the other one had the interface is one of the compiled loop.
+static const char* const Script =
+    "local names = { 'isstring', 'isnumber', 'istable', 'isfunction', 'isbool' }\n"
+    "local N = 200\n"
+    "local one = 'local f, v, n = ... local c = 0 for i = 1, n do if f(v) then c = c + 1 end end return c'\n"
+    "local none = 'local f, v, n = ... local c = 0 for i = 1, n do if f() then c = c + 1 end end return c'\n"
+    "local vals = { false, true, 1, 1.5, 'x', {}, function() end, print, coroutine.create(print), UD, LUD }\n"
+    "local out = {}\n"
+    "local function try(f, run, v)\n"
+    "  local seen = 0\n"
+    "  local a = run(f, v, N)\n"
+    "  debug.sethook(function() if debug.getinfo(2, 'f').func == f then seen = seen + 1 end end, 'c')\n"
+    "  local b = run(f, v, N)\n"
+    "  debug.sethook()\n"
+    "  local c = run(f, v, N)\n"
+    "  if b ~= a or c ~= a or seen ~= N then return '(' .. a .. ' ' .. b .. ' ' .. c .. ' ' .. seen .. ')' end\n"
+    "  return a == N and 'T' or a == 0 and 'F' or '(' .. a .. ')'\n"
+    "end\n"
+    "for _, name in ipairs(names) do\n"
+    "  local f = _G[name]\n"
+    "  local row = try(f, compile(none)) .. try(f, compile(one), nil)\n"
+    "  for i = 1, #vals do row = row .. try(f, compile(one), vals[i]) end\n"
+    "  out[#out + 1] = name .. ' ' .. row\n"
+    "end\n"
+    "where()\n"
+    "local run = compile(one)\n"
+    "local a = run(isstring, 'x', N)\n"
+    "flip()\n"
+    "local b = run(isstring, 'x', 120) + run(isstring, 1, 120)\n"
+    "flip()\n"
+    "out[#out + 1] = 'other ' .. a .. ' ' .. b .. ' ' .. run(isstring, 'x', N) + run(isstring, 1, N)\n"
+    "local function loop(f, v, n) local c = 0 for i = 1, n do if i > 1 and f(v) then c = c + 1 end end return c end\n"
+    "local turn = coroutine.wrap(function(f, v, n) while true do f, v, n = coroutine.yield(loop(f, v, n)) end end)\n"
+    "local t = 0\n"
+    "for r = 1, 30 do t = t + loop(isstring, 'x', 100) + turn(isstring, 'y', 100) + loop(isnumber, 'x', 100) + turn(isnumber, 2, 100) end\n"
+    "isstring(1)\n"
+    "where()\n"
+    "t = t + turn(isstring, 'y', 100)\n"
+    "where()\n"
+    "out[#out + 1] = 'threads ' .. t\n"
+    "isstring(1)\n"
+    "where()\n"
+    "return table.concat(out, ', ')\n";
+// The arguments in order: none, nil, false, true, 1, 1.5, a string, a table, a Lua function, a C function, a thread,
+// a userdata, a light userdata. The interface is on the main thread after the first part and after a call there
+// that follows the turns, on the other thread after one more turn, and on the main thread again after a call there.
+static const char* const Expected =
+    "isstring FFFFFFTFFFFFF, isnumber FFFFTTFFFFFFF, istable FFFFFFFTFFFFF, isfunction FFFFFFFFTTFFF, isbool FFTTFFFFFFFFF, "
+    "other 200 240 200, threads 9009, interface mmcm";
+
+static HMODULE Map(const wchar_t* name)
+{
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(g_stock, path, MAX_PATH);
+    std::wstring file(path);
+    file.replace(file.rfind(L'\\') + 1, std::wstring::npos, name);
+    return LoadLibraryExW(file.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+}
+
+// The script in a state of vm, with the five functions of the mapped DLL as globals and an interface that has the
+// methods of vtable.
+static std::string RunScript(const Vm& vm, HMODULE dll, const luavm::TypeCheckDll& d, void* vtable)
+{
+    static const char* const names[] = { "isstring", "isnumber", "istable", "isfunction", "isbool" };   // the order of TypeCheckDll::sites
+    lua_State* L = vm.newstate();
+    lua_State* elsewhere = vm.newstate();
+    vm.openlibs(L);
+    g_own = { vtable, L };
+    g_other = { vtable, elsewhere };
+    g_main = L;
+    g_vm = &vm;
+    g_threads.clear();
+    g_dll = &d;
+    g_mapped = dll;
+    g_dllIface = reinterpret_cast<void**>(luavm::At(dll, d.iface));
+    *g_dllIface = &g_own;
+    *reinterpret_cast<void**>(reinterpret_cast<char*>(L) + luavm::StateIface) = &g_own;
+    for (int i = 0; i < 5; i++)
+    {
+        vm.pushcclosure(L, reinterpret_cast<lua_CFunction>(luavm::At(dll, static_cast<uint32_t>(d.sites[i].code.rva))), 0);
+        vm.setfield(L, LUA_GLOBALSINDEX, names[i]);
+    }
+    vm.pushcclosure(L, Flip, 0);
+    vm.setfield(L, LUA_GLOBALSINDEX, "flip");
+    vm.pushcclosure(L, Where, 0);
+    vm.setfield(L, LUA_GLOBALSINDEX, "where");
+    vm.pushcclosure(L, Compile, 0);
+    vm.setfield(L, LUA_GLOBALSINDEX, "compile");
+    vm.newuserdata(L, 8);
+    vm.setfield(L, LUA_GLOBALSINDEX, "UD");
+    vm.pushlightuserdata(L, &g_own);
+    vm.setfield(L, LUA_GLOBALSINDEX, "LUD");
+    std::string out;
+    if (vm.loadbuffer(L, Script, strlen(Script), "=typechecks") != 0 || vm.pcall(L, 0, 1, 0) != 0) out = "error: ";
+    const char* text = vm.tolstring(L, -1, nullptr);
+    out += text ? text : "(no text)";
+    out += ", interface " + g_threads;
+    vm.close(L);
+    vm.close(elsewhere);
+    return out;
+}
+
+static bool KnownBuild(HMODULE dll, const luavm::TypeCheckDll& d)
+{
+    for (const luavm::TypeCheckSite& s : d.sites)
+        if (!enginepatch::MatchesBuild(reinterpret_cast<const unsigned char*>(dll), s.code)) return false;
+    return true;
+}
+
+// The script with the VM asking `known` which functions are type checks; false unless a call to each of the five
+// was recorded as its result.
+static std::string RunRecorded(const Vm& vm, HMODULE dll, const luavm::TypeCheckDll& d, void* vtable, GmodTypeCheckFn known, bool& all)
+{
+    memset(g_recorded, 0, sizeof g_recorded);
+    gmod_set_jitevent(CountRecorded);
+    gmod_set_typecheck(known);
+    std::string out = RunScript(vm, dll, d, vtable);
+    gmod_set_typecheck(nullptr);
+    gmod_set_jitevent(nullptr);
+    all = true;
+    for (const luavm::TypeCheckSite& s : d.sites) all = all && g_recorded[s.type] > 0;
+    return out;
+}
+
+// Before the swap: the stock VM with lua_shared's own methods against the new VM, calls made and calls recorded.
+static int Test(const Vm& stock, const Vm& fresh)
+{
+    int bad = 0;
+    auto expect = [&](bool ok, const wchar_t* dll, const char* what, const std::string& got)
+    {
+        if (ok) return;
+        bad++;
+        printf("  FAIL: %ls: %s%s%s\n", dll, what, got.empty() ? "" : ": ", got.c_str());
+    };
+    expect(luavm::IfaceKnown(g_stock), L"lua_shared.dll", "PushBool, IsType and SetState of its Lua interface are not the known build's", "");
+    for (const luavm::TypeCheckDll& d : luavm::TypeCheckDlls)
+    {
+        HMODULE dll = Map(d.name);
+        const bool known = dll && KnownBuild(dll, d);
+        expect(known, d.name, "its five type checks are not the known build's", "");
+        if (!known) continue;
+        const std::string reference = RunScript(stock, dll, d, luavm::At(g_stock, luavm::IfaceVtableRva));
+        expect(reference == Expected, d.name, "the stock VM gives", reference);
+        const std::string made = RunScript(fresh, dll, d, Methods());
+        expect(made == reference, d.name, "the new VM with every call made gives", made);
+        bool all;
+        const std::string recorded = RunRecorded(fresh, dll, d, Methods(), Mapped, all);
+        expect(recorded == reference, d.name, "the new VM with the calls recorded as their results gives", recorded);
+        expect(all, d.name, "not every one of the five had a call recorded as its result", "");
+    }
+    printf("type checks: %d failures over %zu game DLLs, each against the stock VM\n", bad, sizeof luavm::TypeCheckDlls / sizeof *luavm::TypeCheckDlls);
+    return bad;
+}
+
+// After the swap, with lua_shared's own methods on the new VM: the module's TypeCheck (luavm.h) names exactly the
+// five functions of each DLL, and with it the script gives what it gives with every call made.
+static int Swapped()
+{
+    int bad = 0;
+    auto expect = [&](bool ok, const wchar_t* dll, const char* what) { printf("  %s: %ls: %s\n", ok ? "ok" : "FAIL", dll, what); if (!ok) bad++; };
+    const Vm fresh = NewVm();
+    void* vtable = luavm::At(g_stock, luavm::IfaceVtableRva);
+    for (const luavm::TypeCheckDll& d : luavm::TypeCheckDlls)
+    {
+        HMODULE dll = Map(d.name);
+        if (!dll || !KnownBuild(dll, d)) { expect(false, d.name, "its five type checks are the known build's"); continue; }
+        lua_State* L = luaL_newstate();
+        Iface iface{ vtable, L };
+        void** slot = reinterpret_cast<void**>(reinterpret_cast<char*>(L) + luavm::StateIface);
+        *slot = &iface;
+        bool named = true, others = false;
+        GmodTypeCheck tc{};
+        for (const luavm::TypeCheckSite& s : d.sites)
+        {
+            uint8_t* f = luavm::At(dll, static_cast<uint32_t>(s.code.rva));
+            named = named && luavm::TypeCheck(L, reinterpret_cast<lua_CFunction>(f), &tc) && tc.type == s.type &&
+                    tc.iface == reinterpret_cast<void**>(luavm::At(dll, d.iface)) && tc.base == &iface && tc.state == &iface.state;
+            others = others || luavm::TypeCheck(L, reinterpret_cast<lua_CFunction>(f + 1), &tc);
+        }
+        others = others || luavm::TypeCheck(L, Flip, &tc);
+        iface.vtable = Methods();   // a state whose interface is not lua_shared's
+        others = others || luavm::TypeCheck(L, reinterpret_cast<lua_CFunction>(luavm::At(dll, static_cast<uint32_t>(d.sites[0].code.rva))), &tc);
+        *slot = nullptr;
+        lua_close(L);
+        expect(named, d.name, "TypeCheck names its five functions, with their type and interface");
+        expect(!others, d.name, "TypeCheck names no other function, and none in a state with another interface");
+        const std::string made = RunScript(fresh, dll, d, vtable);
+        expect(made == Expected, d.name, ("with every call made: " + made).c_str());
+        bool all;
+        const std::string recorded = RunRecorded(fresh, dll, d, vtable, luavm::TypeCheck, all);
+        expect(recorded == Expected, d.name, ("with the calls recorded as their results: " + recorded).c_str());
+        expect(all, d.name, "each of the five had a call recorded as its result");
+    }
+    return bad;
+}
 }
 
 // An access violation names its place in lua_shared, so a crash in GMod's code can be found.
@@ -348,6 +683,7 @@ static int EarlyChild()
     for (const char* c : Cases) { n++; same += Run(stock, c) == Run(fresh, c); }
     char line[96]; snprintf(line, sizeof line, "%d of %d cases through lua_shared's exports equal the new VM", same, n);
     expect(same == n, line);
+    bad += typechecks::Swapped();
     return bad ? 1 : 0;
 }
 
@@ -400,23 +736,26 @@ int wmain(int argc, wchar_t** argv)
     for (const char* c : JitCases)
     {
         LARGE_INTEGER f, t0, t1, t2;
+        uint32_t stockTraces = 0, freshTraces = 0;
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&t0);
-        std::string a = RunJit(stock, c);
+        std::string a = RunJit(stock, c, stockTraces);
         QueryPerformanceCounter(&t1);
-        std::string b = RunJit(fresh, c);
+        std::string b = RunJit(fresh, c, freshTraces);
         QueryPerformanceCounter(&t2);
         double ms1 = 1000.0 * (t1.QuadPart - t0.QuadPart) / f.QuadPart, ms2 = 1000.0 * (t2.QuadPart - t1.QuadPart) / f.QuadPart;
         bool failed = a.find("error") != std::string::npos || b.find("error") != std::string::npos;
         if (failed) diff++;
         std::string shown(c, c + 60);
-        printf("jit %s...\n   stock: %s traces, %.1f ms\n   new:   %s traces, %.1f ms (%.1fx)%s\n", shown.c_str(), a.c_str(), ms1,
-               b.c_str(), ms2, ms1 / ms2, failed ? "  FAILED" : "");
+        printf("jit %s...\n   stock: %u traces, %.1f ms\n   new:   %u traces, %.1f ms (%.1fx)%s\n", shown.c_str(), stockTraces, ms1,
+               freshTraces, ms2, ms1 / ms2, failed ? "  FAILED" : "");
+        if (failed) printf("   stock: %s\n   new:   %s\n", a.c_str(), b.c_str());
     }
     printf("vmdiff: %d of %d cases differ\n", diff, n);
     diff += pairsorder::Test(stock, fresh);
     diff += luaapitest::Test(g_stock);
     diff += stitchtest::Test();
+    diff += typechecks::Test(stock, fresh);
     diff += gcport::Test(g_stock);
     diff += gcstab::Test(g_stock);
     diff += gcworkertest::Test(200000);

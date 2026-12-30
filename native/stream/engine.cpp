@@ -17,9 +17,6 @@ constexpr int kWorkerCount = 4;
 constexpr int kMaxRunning = 32;
 constexpr size_t kBufferAlignment = 4096;       // unbuffered reads on 4K-sector disks
 constexpr DWORD kMaxSingleRead = 1u << 30;
-constexpr uint32_t kStatusCancelled = 0xC0000120;
-constexpr uint32_t kStatusEndOfFile = 0xC0000011;
-constexpr uint32_t kNtFacilityBit = 0x10000000;
 
 int64_t now() {
     LARGE_INTEGER counter;
@@ -49,14 +46,6 @@ private:
 HANDLE eventForBlockingRead() {
     thread_local const ThreadEvent event;
     return reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(event.get()) | 1);
-}
-
-DWORD errorOfResult(HRESULT result) {
-    if (SUCCEEDED(result)) return 0;
-    const uint32_t code = static_cast<uint32_t>(result);
-    if (code == (kStatusCancelled | kNtFacilityBit)) return ERROR_OPERATION_ABORTED;
-    if (code == (kStatusEndOfFile | kNtFacilityBit)) return ERROR_HANDLE_EOF;
-    return ERROR_READ_FAULT;
 }
 
 const G64Core* loadCore() {
@@ -114,15 +103,13 @@ void Request::release() {
 void* Engine::allocateBuffer(size_t bytes) { return _aligned_malloc(bytes == 0 ? 1 : bytes, kBufferAlignment); }
 void Engine::freeBuffer(void* buffer) { _aligned_free(buffer); }
 
-File* Engine::openFile(const char* path) {
-    const HANDLE handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                      FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL, nullptr);
+File* Engine::openFile(const char* path, uint32_t shareMode) {
+    const HANDLE handle = CreateFileA(path, GENERIC_READ, shareMode, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return nullptr;
     Engine& engine = get();
     LARGE_INTEGER size;
     // A null port would make CreateIoCompletionPort create a new one for this file, whose completions no worker sees.
-    // Files read through the IoRing are not attached: the ring reports their reads itself.
-    const bool attached = engine.ring_ != nullptr || (engine.port_ && CreateIoCompletionPort(handle, engine.port_, 0, 0) == engine.port_);
+    const bool attached = engine.port_ && CreateIoCompletionPort(handle, engine.port_, 0, 0) == engine.port_;
     if (!attached || !GetFileSizeEx(handle, &size)) {
         CloseHandle(handle);
         return nullptr;
@@ -167,14 +154,7 @@ Engine& Engine::get() {
     return *instance;
 }
 
-Engine::Engine() : port_(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)), core_(loadCore()) {
-    wchar_t wanted[16] = {};
-    if (GetEnvironmentVariableW(L"G64_STREAM_BACKEND", wanted, 16) && wcscmp(wanted, L"ioring") == 0) {
-        ring_ = RingBackend::create(port_);
-        if (ring_) backend_ = G64_STREAM_BACKEND_IORING;
-        else if (core_) core_->Log("stream: IoRing is not available, reading with overlapped I/O\n");
-    }
-}
+Engine::Engine() : port_(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)), core_(loadCore()) {}
 
 // The workers live for the rest of the process and run this DLL's code whenever a packet arrives, so the DLL is
 // pinned: a FreeLibrary by the host must not unmap it under them.
@@ -193,9 +173,7 @@ void Engine::workerLoop() {
         OVERLAPPED* overlapped = nullptr;
         const BOOL succeeded = GetQueuedCompletionStatus(engine.port_, &bytes, &key, &overlapped, INFINITE);
         if (overlapped) {
-            Request& request = *static_cast<Request*>(overlapped);
-            if (key & kRingKeyFlag) engine.completeRead(request, bytes, errorOfResult(static_cast<HRESULT>(static_cast<uint32_t>(key))));
-            else engine.completeRead(request, succeeded ? bytes : 0, succeeded ? 0 : GetLastError());
+            engine.completeRead(*static_cast<Request*>(overlapped), succeeded ? bytes : 0, succeeded ? 0 : GetLastError());
         } else if (key) {
             engine.startNext();
         } else if (!succeeded) {
@@ -337,8 +315,6 @@ void Engine::issueRead(Request& request) {
     uint32_t peak = readsPeak_.load(std::memory_order_relaxed);
     while (inFlight > peak && !readsPeak_.compare_exchange_weak(peak, inFlight, std::memory_order_relaxed)) {
     }
-    if (ring_) return ring_->read(request.readFile_->handle, destination, static_cast<uint32_t>(request.readLength_), request.readOffset_, &request);
-
     request.Internal = request.InternalHigh = 0;
     request.Offset = static_cast<DWORD>(request.readOffset_);
     request.OffsetHigh = static_cast<DWORD>(request.readOffset_ >> 32);
@@ -411,7 +387,7 @@ int Engine::prepare(Request& request, bool& needsRead) {
             request.readFile_ = request.ownedFile_;
         } else {
             if (!source.osPath) return G64_STREAM_NOT_FOUND;
-            request.ownedFile_ = openFile(source.osPath);
+            request.ownedFile_ = openFile(source.osPath, kShareAll);
             if (!request.ownedFile_) return G64_STREAM_NOT_FOUND;
             request.readFile_ = request.ownedFile_;
         }
@@ -529,7 +505,7 @@ void Engine::cancel(Request& request) {
         return;
     }
     request.abortRequested_.store(true);
-    if (!ring_ && request.status_.load() == G64_STREAM_RUNNING && request.readFile_) CancelIoEx(request.readFile_->handle, &request);
+    if (request.status_.load() == G64_STREAM_RUNNING && request.readFile_) CancelIoEx(request.readFile_->handle, &request);
 }
 
 void Engine::setPriority(Request& request, G64Priority cls, int rank) {
@@ -599,7 +575,7 @@ void Engine::resume(void* group) {
 void Engine::stats(G64StreamStats& out) {
     out = {};
     out.size = sizeof out;
-    out.backend = backend_;
+    out.backend = G64_STREAM_BACKEND_OVERLAPPED;
     out.submitted = submitted_.load();
     out.finished = finished_.load();
     out.aborted = aborted_.load();

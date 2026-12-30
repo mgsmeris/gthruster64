@@ -75,6 +75,7 @@ for (const w of document.querySelectorAll('.wrap')) {
         b.Append($"<h1>{E(info.GetValueOrDefault("map", "?"))}</h1><div class=\"meta\">{E(Name(a))} · gThruster64 {E(info.GetValueOrDefault("version", "?"))} · {E(info.GetValueOrDefault("cpu", ""))}")
          .Append($"<br>{F(a.Seconds / 60, "F1")} minutes: play {F(a.PlaySeconds / 60, "F1")}, loading {F(a.LoadingSeconds / 60, "F1")}, menu open {F(a.MenuSeconds / 60, "F1")}, window not in focus {F(a.UnfocusedSeconds / 60, "F1")}. Every figure below is of play only.");
         if (!a.File.Ended) b.Append("<br>The file was cut off: the game ended without closing it. All up to the last seconds is here.");
+        if (a.PartLine() is string part) b.Append($"<br>{E(part)}.");
         b.Append("</div>");
         if (a.MissingLines() is { Count: > 0 } missing)
             Panel(b, "Missing or empty in this recording", "What was not recorded is no zero: the figures below say so where they need it.", () =>
@@ -120,7 +121,9 @@ for (const w of document.querySelectorAll('.wrap')) {
         if (a.Markers.Count > 0) Panel(b, "Markers (F9)", "The five seconds before each.", () => Markers(b, a));
         Panel(b, "Session", "", () =>
         {
-            b.Append($"<p class=\"hint\">Recording cost {E(a.OverheadLine())}, on the game thread; {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope.</p>");
+            b.Append($"<p class=\"hint\">Recording cost {E(a.OverheadLine())}; {F(double.TryParse(info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0, "F1")} ns per scope.");
+            if (a.StopsMeasured) b.Append($" For its stacks the game thread was stopped {a.GameStops} times, {F(a.GameStoppedMs, "F1")} ms in all, {F(a.GameLongestStopMs * 1000, "F0")} us at the longest.");
+            b.Append("</p>");
             b.Append("<details><summary>Options in use</summary><table>");
             foreach (var (k, v) in info.OrderBy(k => k.Key, StringComparer.Ordinal)) b.Append($"<tr><td>{E(k)}</td><td>{E(v)}</td></tr>");
             b.Append("</table></details>");
@@ -273,6 +276,9 @@ for (const w of document.querySelectorAll('.wrap')) {
             }
         }
         Write(-1);
+        if (a.File.GameThreads.TryGetValue(s.Data.Number, out var game))
+            t.AppendLine($"game thread: stopped {game.Stops} times for its stacks, {game.StoppedMs:F2} ms in all, {game.LongestStopMs:F3} ms at the longest; " +
+                         $"of the {game.WatchedMs:F1} ms from its first stack to its last it had a processor for {game.RanMs:F1} ms");
         foreach (var thread in s.Data.Threads)
             foreach (var (stack, samples) in thread.Stacks.OrderByDescending(x => x.Samples).Take(MostStacks))
             {

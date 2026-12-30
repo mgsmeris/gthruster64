@@ -23,6 +23,10 @@
 
 namespace sr {
 
+// What a test's main() returns when it left out its comparisons with the game's files although nothing said the game may be missing
+// (no --no-game on its command line): neither a pass (0) nor a failed check (1). The line that names what was left out has SKIPPED in it.
+constexpr int kExitComparisonSkipped = 3;
+
 class StockStudioRender {
 public:
     static constexpr uint64_t kPreferredBase = 0x180000000ull;

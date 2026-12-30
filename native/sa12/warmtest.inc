@@ -245,7 +245,11 @@ static void WarmupTests(const std::string& bin)
     WarmResult one = session("on");
     Check(clean(one) && one.pixels == off.pixels, "first session with the warm-up: the same pixels");
     Check(one.after.worstFrameMs < 4.0, "a frame waits about 2 ms at most for pipelines workers are making");
+    // what a game killed while it wrote the library leaves: the file it was writing, beside the complete one
+    const std::string complete = library(), unfinished = complete + ".1.tmp";
+    if (!complete.empty()) write(unfinished, { 1, 2, 3 });
     WarmResult two = session("on");
+    Check(!complete.empty() && GetFileAttributesA(unfinished.c_str()) == INVALID_FILE_ATTRIBUTES, "a library file a killed game left unfinished is removed by the next session");
     snprintf(d, sizeof d, "%llu recorded", (unsigned long long)two.before.recorded);
     Check(warmed(two) && two.before.recorded >= uint64_t(count), "second session: nothing made, compiled or skipped once the first frame is drawn", d);
     Check(two.after.loaded > 0 && two.after.made == 0 && two.compiled == 0, "second session: every pipeline comes from the saved library");

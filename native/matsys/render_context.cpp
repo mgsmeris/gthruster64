@@ -57,6 +57,7 @@ int orderOf(const Value& first, const Value& second) {
 }   // namespace
 
 RenderContext::~RenderContext() {
+    holdTexture(localCubemap_, nullptr);
     holdTexture(pacifier_, nullptr);
     for (ITexture*& buffer : nonInteractiveBuffers_) holdTexture(buffer, nullptr);
 }
@@ -117,6 +118,7 @@ void RenderContext::SetPIXMarker(unsigned long color, const char* name) { api_.S
 
 void RenderContext::Bind(IMaterial* material, void* proxyData) {
     Material* target = drawnMaterial(material);
+    currentProxy_ = proxyData;
     // Proxies change the material's variables for this bind, before the shader reads them in its dynamic pass.
     target->Precache();
     target->ensureProxies();
@@ -156,7 +158,7 @@ void RenderContext::copyDrawState(const RenderContext& from) {
     heightClipping_ = from.heightClipping_;
     heightClipMode_ = from.heightClipMode_;
     renderDepth_ = from.renderDepth_;
-    localCubemap_ = from.localCubemap_;
+    holdTexture(localCubemap_, from.localCubemap_);
     std::copy_n(from.depthRange_, 2, depthRange_);
     flashlightMode_ = from.flashlightMode_;
     fogMaxDensity_ = from.fogMaxDensity_;
@@ -220,8 +222,10 @@ void RenderContext::drawDynamic(const DynamicDraw& draw) {
 // Stock 0x34790: no cubemap, or one whose file failed, is the default one.
 ITexture* boundCubemap(TextureServices& textures, ITexture* texture) { return texture && textures.awaitHeader(texture) ? texture : MaterialVar::DefaultCubemap(); }
 
+// The shaders are handed the cubemap's handle, which is given back when nobody holds the texture: the context holds it for as long as
+// it is the one bound.
 void RenderContext::BindLocalCubemap(ITexture* texture) {
-    localCubemap_ = boundCubemap(textures_, texture);
+    holdTexture(localCubemap_, boundCubemap(textures_, texture));
     texture = localCubemap_;
     util_.setLocalCubemap(texture ? textures_.apiHandle(texture, 0, 0) : 0);
 }
@@ -230,7 +234,7 @@ void RenderContext::BindLightmapPage(int lightmapPageId) { lightmaps_.setCurrent
 void RenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* RenderContext::GetCurrentMaterial() { return immediate_.boundMaterial(); }
 int RenderContext::GetCurrentNumBones() const { return api_.GetCurrentNumBones(); }
-void* RenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
+void* RenderContext::GetCurrentProxy() { return currentProxy_; }
 void RenderContext::SetNumBoneWeights(int numBones) { api_.SetNumBoneWeights(numBones); }
 void RenderContext::LoadBoneMatrix(int boneIndex, const matrix3x4_t& matrix) { api_.LoadBoneMatrix(boneIndex, matrix.Base()); }
 

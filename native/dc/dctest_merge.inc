@@ -102,8 +102,8 @@ private:
 };
 
 std::vector<uint8_t> headerImage(const std::vector<uint8_t>& file, MdlHandle handle) {
-    std::vector<uint8_t> image;
-    if (file.empty() || buildStudioHeaderImage(file.data(), file.size(), handle, image) != HeaderError::None) image.clear();
+    std::vector<uint8_t> image = file;
+    if (buildStudioHeaderImage(image, handle) != HeaderError::None) image.clear();
     return image;
 }
 
@@ -353,14 +353,14 @@ void timePlayerModels(FileSystemHost& files) {
 
 class ModelFolder {
 public:
-    ModelFolder(const Options& options, StockSetup& stock) : root_(options.scratch / "made_models") {
+    ModelFolder(const Options& options, StockSetup& stock, const char* directory) : root_(options.scratch / directory) {
         std::error_code error;
         fs::remove_all(root_, error);
         fs::create_directories(root_ / "models" / "g64test");
         conform::vcall<void>(stock.files.object(), conform::M_AddSearchPath, root_.string().c_str(), "GAME", 0);
     }
-    void write(const std::string& name, const MadeModel& model) const {
-        const std::vector<uint8_t> bytes = ModelWriter(model).take();
+    void write(const std::string& name, const MadeModel& model) const { writeBytes(name, ModelWriter(model).take()); }
+    void writeBytes(const std::string& name, const std::vector<uint8_t>& bytes) const {
         std::ofstream(root_ / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     }
     void remove(const std::string& name) const { fs::remove(root_ / name); }
@@ -493,7 +493,7 @@ void test(const Options& options, StockSetup& stock, int& counter) {
     compareMadeUpModels();
     compareGameModels(stock.files);
     timePlayerModels(stock.files);
-    const ModelFolder folder(options, stock);
+    const ModelFolder folder(options, stock, "made_models");
     testTreeOnDisk(options, stock, folder, counter);
     section("material names on their way to the material system");
     testMaterialQueue(options, stock, folder, counter);

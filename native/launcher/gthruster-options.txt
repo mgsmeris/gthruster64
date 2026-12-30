@@ -1,8 +1,11 @@
 # gThruster64 feature switches: key=1 on, key=0 off. The launcher's Settings button edits them.
 # If the launcher finds a game build it was not tested on, every feature is off for that start.
 
-# Performance: each one verified in game (docs/engine-study.md, docs/luajit-swap.md)
+# Performance: each one verified in game
 lua_vm=1
+# lookup_cache is for the game's own file system. texture_lowres, render_thread and material_cache are for its materialsystem.dll and
+# model_staging for its studiorender.dll: they do nothing with mod_filesystem, mod_materialsystem or mod_studiorender on. With
+# mod_filesystem on, our file system does the lookups itself (fs_lookup_cache)
 lookup_cache=1
 large_block_allocator=1
 texture_lowres=1
@@ -10,20 +13,20 @@ model_staging=1
 render_thread=1
 worker_pool=1
 threaded_bones=1
-# pose_buffers: each thread keeps its own scratch arrays for bone setup, instead of all threads sharing three lists. Same bones in the offline test, not tested in game
-pose_buffers=1
 light_cache=1
-# translucency_proxies: with our materialsystem.dll, the engine's question whether an entity is translucent runs its materials' proxies without binding each material
+# translucency_proxies: with mod_materialsystem=1, the engine's question whether an entity is translucent runs its materials' proxies without binding each material
 translucency_proxies=1
 # voxel_bitmap: the engine's spatial partition keeps a bit per cell, so boxes and rays (traces, triggers, entity searches) pass over empty cells at once; same results in the same order
 voxel_bitmap=1
 
 # Not measured in game yet
+# pose_buffers: each thread keeps its own scratch arrays for bone setup, instead of all threads sharing three lists. Same bones in the offline test, not tested in game
+pose_buffers=1
 physics_isqrt=1
 ents_getall=1
 trace_results=1
 # lua_c_calls: the helpers the game's own C functions read Lua arguments and table fields with, return entities with, and
-# Vector.__index and surface.DrawPoly: same results, errors and order, fewer steps (docs/lua-c-functions.md). Proved offline against the shipped functions
+# Vector.__index and surface.DrawPoly: same results, errors and order, fewer steps. Proved offline against the shipped functions
 lua_c_calls=1
 light_styles=1
 # light_marks: the surfaces each dynamic light reaches are searched in a copy of the map laid out for it, not in the engine's structures.
@@ -31,21 +34,26 @@ light_styles=1
 light_marks=1
 # full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
 full_batches=1
-# prop_pass: the loop over static props drops the hidden ones first and looks up each model and its lighting once
+# prop_pass: with mod_studiorender=1, the loop over static props drops the hidden ones first and looks up each model and its lighting once
 prop_pass=1
 disp_shadows=1
 # with disp_shadows and mod_materialsystem: a terrain shadow's finished vertices are copied by the render thread only, not also by the
-# game thread (docs/skybox-coverage.md). The bytes drawn are the same. In game, city spot: 0.25 to 0.07 ms a frame
+# game thread. The bytes drawn are the same. In game, city spot: 0.25 to 0.07 ms a frame
 disp_shadows_kept=1
 material_cache=1
 # vgui_glyph_lookup: text drawing finds each character's width and glyph in the font caches with an inline tree search
 # (vguimatsurface.dll, same results). Tested offline only
 vgui_glyph_lookup=0
 # vgui_font_cache: when an addon makes a font, the game throws all drawn text away. The characters' pixels are kept (32 MB at most),
-# so Windows does not draw them again. Same pixels in the offline test, not tested in game
+# so Windows does not draw them again. Same pixels in the offline test. At work in a session of
+# 29 Dec 2026: 2,703 characters in 30 s came from kept pixels, 1,584 were drawn by Windows
 vgui_font_cache=1
-# packet_...: functions the client runs for every update packet or every entity that enters the view, same results
-# (docs/long-frames.md). Proved offline against the shipped functions, not tested in game:
+# vgui_font_ahead: with vgui_font_cache. The first text in a font is drawn by Windows in the frame that shows it. For fonts whose file
+# has no hinting programs (many addon fonts, none of Windows' own), another thread draws ASCII and the other characters the game has
+# shown before the font is shown (32 MB at most). Off until it has been seen at work in the game
+vgui_font_ahead=0
+# packet_...: functions the client runs for every update packet or every entity that enters the view, same results.
+# Proved offline against the shipped functions, not tested in game:
 # packet_delta_merge: an entity's baseline and the changes to it are joined in long runs, not property by property
 # packet_weapon_fields: a scripted weapon's fields (models, clips, ammunition) are read from its Lua table in fewer steps
 # packet_interp_time: the interpolation time is worked out without the CRT's number parser
@@ -61,33 +69,40 @@ packet_baseline_blocks=0
 # shipped functions' results in the offline test, not tested in game
 client_value_history=1
 client_nearest_player=1
-# jit_coverage: with lua_vm=1, more GMod Lua compiled (docs/luajit-swap.md, "JIT coverage"); tested offline
+# jit_coverage: with lua_vm=1, more GMod Lua compiled; tested offline
 jit_coverage=1
-# lua_pairs_order: with lua_vm=1, pairs() gives string keys in the order of the game's own Lua VM, the same in every start (docs/luajit-swap.md, "The order of pairs()")
+# lua_pairs_order: with lua_vm=1, pairs() gives string keys in the order of the game's own Lua VM, the same in every start
 lua_pairs_order=1
-# gc_udata_move: with lua_vm=1, userdata that cannot need a finalizer stay off the collector's finalizer walk (docs/lua-stability-plan.md, step 1)
+# jit_type_checks: with lua_vm=1, compiled Lua takes the answer of isstring, isnumber, istable, isfunction and isbool from the value's
+# type instead of calling the game. Off until its offline tests have passed and it has been seen at work in the game
+jit_type_checks=0
+# jit_limits: LuaJIT may compile more and longer pieces of a script and keep more machine code, and a garbage collection cycle starts
+# when the Lua heap has doubled; in the game's own Lua VM and in ours
+jit_limits=1
+# gc_udata_move: userdata that cannot need a finalizer stay off the collector's finalizer walk: by our VM itself with lua_vm=1, in the
+# game's own VM by moving them to its other list
 gc_udata_move=1
-# gc_pacing: with lua_vm=1, the collector works in small steps with a time limit per step and per frame (docs/lua-stability-plan.md, step 2)
+# gc_pacing: with lua_vm=1, the collector works in small steps with a time limit per step and per frame
 gc_pacing=1
-# engine_load: the map load as a graph on worker threads (docs/engine-load.md); the BSP lumps are read and unpacked ahead and answered from memory. Not tested in game
+# engine_load: the map load as a graph on worker threads; the BSP lumps are read and unpacked ahead and answered from memory. Not tested in game
 engine_load=0
-# load_frames: with loading_responsive=1, the loading screen is drawn as normal frames (about every 50 to 100 ms), the window's messages are taken, and the long loops of the map load (static props, collision displacements, cubemaps) draw between their items (docs/engine-load.md 2.5). Not tested in game
+# load_frames: with loading_responsive=1, the loading screen is drawn as normal frames (about every 50 to 100 ms), the window's messages are taken, and the long loops of the map load (static props, collision displacements, cubemaps) draw between their items. Not tested in game
 load_frames=0
-# prop_lighting_threads: while a map loads, the ambient sample rays of each static prop's lighting (about half of the "PrecacheLighting" step) are traced on pool threads; the engine's own code then uses those results, so the lighting is the same (docs/engine-load.md). Not tested in game
+# prop_lighting_threads: while a map loads, the ambient sample rays of each static prop's lighting (about half of the "PrecacheLighting" step) are traced on pool threads; the engine's own code then uses those results, so the lighting is the same. Not tested in game
 prop_lighting_threads=0
 # prop_lighting_once: the engine lights every static prop during the load and again in the first frame in the map; props whose light did not change in between keep the first result (proprelight.h). Not measured in game yet
 prop_lighting_once=1
-# gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter (docs/lua-stability-plan.md, step 3)
+# gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter
 gc_worker=0
-# engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook (docs/engine-frame.md)
+# engine_frame: our own CEngine::Frame (limiter wait as a scheduled wait, collector turns as jobs in it, render-thread pacing); replaces gc_worker's sleep hook
 engine_frame=0
-# render_wait_idle: with engine_frame=1, the game thread's wait for the render thread (CMaterialSystem::EndFrame) runs the idle work too. Off by default: that wait can run queued pool jobs on the game thread (docs/engine-frame.md, section 5)
+# render_wait_idle: with engine_frame=1, the game thread's wait for the render thread (CMaterialSystem::EndFrame) runs the idle work too. Off by default: that wait can run queued pool jobs on the game thread
 render_wait_idle=0
 # render_queue_idle: with engine_frame=1, the wait when a frame queued too much for the render thread ("Render queue too large, flushing!", materialsystem 1C820) runs the idle work too. Off by default for the same reason as render_wait_idle
 render_queue_idle=0
-# async_server_idle: with engine_frame=1, the wait for the listen server's frame job (_Host_RunFrame, "WaitForAsyncServer") runs the idle work too. Not proved Lua-safe, keep 0: the collector steps only the client state, but the engine's wait can run the server frame and other queued pool jobs on the game thread meanwhile, and nothing proves those never touch the client state (docs/engine-frame.md, section 12)
+# async_server_idle: with engine_frame=1, the wait for the listen server's frame job (_Host_RunFrame, "WaitForAsyncServer") runs the idle work too. Not proved Lua-safe, keep 0: the collector steps only the client state, but the engine's wait can run the server frame and other queued pool jobs on the game thread meanwhile, and nothing proves those never touch the client state
 async_server_idle=0
-# pass_jobs: the client's bone passes (threaded bones, shadow bones) run as jobs of the shared scheduler instead of the engine's thread pool (docs/engine-frame.md)
+# pass_jobs: the client's bone passes (threaded bones, shadow bones) run as jobs of the shared scheduler instead of the engine's thread pool
 pass_jobs=0
 # bone_pass_threads: with pass_jobs=1 and our datacache.dll, a bone pass uses up to eight threads instead of four. The box corners that IK traces read come from memory of each thread then. Not measured in game
 bone_pass_threads=1
@@ -95,28 +110,37 @@ bone_pass_threads=1
 particle_jobs=1
 async_models=0
 # map and server loads: loading screen redrawn between load steps; files read ahead from the list of the map's last load
+# (loading_readahead, with the game's own file system only; with mod_filesystem on, ours reads in the background by itself)
 loading_responsive=1
 loading_readahead=1
-# lua_files_ahead: with mod_filesystem=1 and loading_responsive=1 (or loading_bar=1), the server's Lua files in garrysmod/cache/lua are read on other threads while the map loads, so the game finds them in memory after it. Not tested in game
+# lua_files_ahead: with mod_filesystem=1 and loading_responsive=1 (or loading_bar=1), the server's Lua files in garrysmod/cache/lua are read on other threads while the map loads, so the game finds them in memory after it.
+# At work in a session of 29 Dec 2026: 4,170 files read ahead, all of them used
 lua_files_ahead=1
 # the loading bar moves with the time each step took on the last load of the map, never backwards
 loading_bar=1
 # the compressed files inside a map are unpacked once, ahead of time on other threads, instead of on every read
+# (pack_cache, with the game's own file system only; with mod_filesystem on, ours keeps them unpacked and unpacks ahead by itself)
 pack_cache=1
+# fs_lookup_cache: with mod_filesystem=1, our file system remembers which names are missing from the game's folders, so a lookup does
+# not ask Windows once per folder. Folders the game has looked into cannot be renamed or deleted by other programs while the game runs;
+# folders of loose addons (addons\<name>) are left alone, and files can be changed as always
+fs_lookup_cache=1
 # PNG and JPG files that scripts turn into materials are scaled with AVX2 on several threads, same pixels
 image_resize=1
 # the spawn menu: model icons load over several frames instead of all in the first, their files read ahead on other threads; adding and
 # removing icons in long lists no longer searches the whole list each time
 spawn_menu=1
 # workshop_progress: while a server's Workshop addons download, the progress shown is asked for on a thread of its own, so frames do not
-# wait for Steam's answer. Not tested in game
+# wait for Steam's answer. At work in a session of 29 Dec 2026
 workshop_progress=1
-# a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing (docs/bone-setup-design.md)
+# a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing
 ik_lock_check=1
 # an addon mount (game.MountGMA) drops the cached model data only of the entities that use a model it reloads, instead of
 # walking every entity for each model in the addon and dropping the data of all animating ones. Not tested in game
 model_refresh=0
-# the engine profiler, which the hitch report reads, records with our own code instead of tier0's
+# fast_profiler: the engine profiler, which the hitch report reads, records with our own code instead of tier0's. The profiler runs
+# only when fast_profiler, session_recording, texture_lowres, or gc_pacing with lua_vm is on; with all of them off there is no hitch
+# report and the overlay has no frame times
 fast_profiler=1
 # every stay on a map or server is recorded for the performance report: sessions\*.g64s, up to 1 GB, the oldest deleted first; the report beside
 # it is written when the game ends. F9 marks a moment that felt bad (the game still gets the key). No player names, IDs, chat or server address, and nothing is sent anywhere
@@ -130,22 +154,22 @@ shaderapi_warmup=1
 # with shaderapi_d3d12: textures share large blocks of graphics memory instead of each getting its own (faster loading)
 shaderapi_texture_heaps=1
 # with shaderapi_d3d12 and mod_studiorender: opaque static props of the same model and material drawn together as one instanced
-# draw instead of one draw each (docs/instanced-props.md). Not tested in game
+# draw instead of one draw each. Not tested in game
 shaderapi_instanced_props=0
-# with shaderapi_d3d12 and mod_studiorender: static props hidden behind the world in the last frames' main view are not drawn
-# (docs/hiz-occlusion.md). Not tested in game
+# with shaderapi_d3d12 and mod_studiorender: static props hidden behind the world in the last frames' main view are not drawn.
+# Not tested in game
 shaderapi_occluded_props=0
 # with shaderapi_d3d12 and mod_studiorender: the same for static props and animated models, tested against the world of the frame
-# itself on worker threads, so also while the player moves (docs/software-occlusion.md). Where hardly anything is hidden it rests by itself.
-# Not tested in game
+# itself on worker threads, so also while the player moves. Where hardly anything is hidden it rests by itself.
+# On a roleplay server in 0.2.83 and 0.2.84: 5 to 52 % of what was tested was hidden, for 0.2 to 1.1 ms of worker time a view; picture not checked
 shaderapi_software_occlusion=1
-# with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame (docs/skybox-coverage.md).
+# with shaderapi_d3d12: the 3D skybox is not shaded where the map's own walls cover it in the same frame.
 # In game (RTX 3060, 2560x1440, rp_paralake_city_v6): 0.4 ms of GPU time less a frame of 3.4 in a street, 0.2 to 0.3 with much open sky.
 # A frame that waits for the processor gets no shorter. The picture stayed the same there and on gm_construct, with SMAA and without; another
 # graphics card could leave single wrong pixels of the skybox along walls, if it places a wall's edges differently without its pixel shader
 gfx_sky_coverage=1
-# with shaderapi_d3d12, image quality (docs/shaderapi-d3d12.md, "Image quality"); anisotropic filtering is the game's own
-# Filtering Mode setting. A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
+# with shaderapi_d3d12, image quality; anisotropic filtering is the game's own Filtering Mode setting.
+# A finer mip level for textures that have mips (-0.5 where they are filtered anisotropically, -0.25 otherwise)
 gfx_mip_bias=0
 # edges of the scene smoothed (SMAA-style pass over the finished picture, before the interface is drawn)
 gfx_aa=0
@@ -164,10 +188,10 @@ gfx_reversed_z=0
 # render distance, set in the game's Advanced video options: 0 the map's own, 1 to 5 at least 8,000 / 12,000 / 16,000 / 24,000 /
 # 32,000 units, 6 as far as the map reaches. Above 0 static props and entities no longer fade out by distance (the map's fog and
 # visibility stay); with mod_studiorender far static props take lower LODs, those under a pixel are skipped and their decals and
-# shadows go under 4 pixels (docs/far-view.md)
+# shadows go under 4 pixels
 gfx_view_distance=0
 # with gfx_view_distance above 0, shaderapi_d3d12 and mod_studiorender: static props under about 28 pixels are drawn as pictures of
-# themselves, many in one draw call (docs/impostors.md). Not tested in game
+# themselves, many in one draw call. Not tested in game
 gfx_far_impostors=0
 # resolution of the 3D scene in per cent of the window's width and height, 50 to 100, set in the game's Advanced video options:
 # the scene is drawn smaller and upscaled with sharp edges, the interface keeps the full resolution. 100 is off. With MSAA the
@@ -193,11 +217,5 @@ mod_datacache=0
 diag_jit=0
 diag_file_opens=0
 shadow_stats=0
-# long_frame_stacks: with engine_frame=1, the stacks of the game thread, the render thread and the draw workers in every frame over 12 ms go to the log
+# long_frame_stacks: with engine_frame=1 or the engine's profiler running (fast_profiler=1), the stacks of the game thread, the render thread and the draw workers in every frame over 12 ms go to the log
 long_frame_stacks=0
-d3d9_census=0
-
-# Direct3D 9 calls translated to Direct3D 12: replaced by shaderapi_d3d12
-render_d3d12=0
-render_d3d12_thread=0
-render_d3d12_lists=0

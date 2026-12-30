@@ -452,7 +452,7 @@ private:
     std::string error_;
 };
 
-// A file system module with the game's content mounted as GAME, through the main interface of VFileSystem022.
+// A file system module with the game's content mounted as GAME, GMod's own as MOD too, through the main interface of VFileSystem022.
 class FileSystemHost {
 public:
     bool load(const std::string& dllPath) {
@@ -464,13 +464,19 @@ public:
         return true;
     }
 
-    // The content the corpus models come from: the GMod folder and the Source engine VPKs.
+    // The content the corpus models come from: the GMod folder and the Source engine VPKs. GMod's own pack and folder are MOD as
+    // well, each before its GAME entry and the pack first, as the game mounts them: the shader files are read under that ID.
     void mountGameContent() {
         const std::string root = kGameDir;
+        const auto mount = [&](const char* path, const char* pathId) {
+            conform::vcall<void>(main_, conform::M_AddSearchPath, (root + "\\" + path).c_str(), pathId, 1);
+        };
+        mount("garrysmod\\garrysmod_dir.vpk", "MOD");
         for (const char* vpk : {"garrysmod\\garrysmod_dir.vpk", "sourceengine\\content_hl2_dir.vpk", "sourceengine\\hl2_misc_dir.vpk",
                                 "sourceengine\\content_cstrike_dir.vpk"})
-            conform::vcall<void>(main_, conform::M_AddSearchPath, (root + "\\" + vpk).c_str(), "GAME", 1);
-        conform::vcall<void>(main_, conform::M_AddSearchPath, (root + "\\garrysmod").c_str(), "GAME", 1);
+            mount(vpk, "GAME");
+        mount("garrysmod", "MOD");
+        mount("garrysmod", "GAME");
     }
 
     // The bytes of a game file, or empty when it is not there.

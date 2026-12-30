@@ -303,6 +303,14 @@ void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, i
     }
 }
 
+// How many meshes the body's models have: no fewer than forEachShownMesh visits.
+size_t shownMeshCount(const HardwareModel& model, int body) {
+    size_t count = 0;
+    for (size_t part = 0; part < model.body.bodyParts.size(); ++part)
+        if (const ModelSpan* span = model.body.selectModel(part, body)) count += span->numMeshes;
+    return count;
+}
+
 }   // namespace
 
 void recordDraw(DrawRequest& request, SubStream& stream) {
@@ -543,6 +551,13 @@ void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& mode
                  args.colorMeshes ? args.colorMeshes->lightmap : nullptr, out ? &out->glints : nullptr};
     void *boundMesh = nullptr, *bound = nullptr;
     own.bound = &boundMesh;
+    // Room for a bind per shown mesh at once: grown mesh by mesh, each step would copy the list into a new piece of the caller's buffer
+    // and leave the old one unused.
+    if (out) {
+        const size_t meshes = shownMeshCount(model, args.body);
+        out->binds.reserve(meshes);
+        out->meshIds.reserve(meshes);
+    }
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
         if (!gone || ran) ran = walkMeshes(block, model, geometry, args, own);   // else it would change nothing
@@ -563,8 +578,10 @@ void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& mode
     };
     if (decals) {
         if (args.passes & kPassDecals) goThroughDecals();
-        if (out)
+        if (out) {
+            out->decalBinds.reserve(decals->shown.size());
             for (const ShownDecal& decal : decals->shown) out->decalBinds.push_back(decal.material ? front_.prepareBind(decal.material, nullptr, false) : BindToken{});
+        }
     }
     if (args.passes & kPassShadows)
         for (auto i = flashlights; i > 0; --i) goThrough();
@@ -574,12 +591,16 @@ void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& mode
     return bound;
 }
 
-void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args) {
+void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args, DrawResults* results) {
     const HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
     if (!model || args.hardware->numLods == 0) return;
     float metric = 0;
     const float sphere = args.lod == kLodComputed ? front_.pixelWidthOfSphere(args.origin, 0.5f) : 0.0f;
     const int lod = resolveDrawLod(*args.hardware, args.lod, sphere, &metric);
+    if (results) {
+        results->lodUsed = lod;
+        results->lodMetric = metric;
+    }
     if (!model->lodGeometry[static_cast<size_t>(lod)].groups.empty())
         if (void* bound = prepare(block, *model, lod, args, nullptr); bound && args.leavesBound) front_.leaveBound(bound);
 }
@@ -733,6 +754,8 @@ void StudioDrawer::unload(StudioHardwareData* hardware, RetireList* retired) {
     HardwareModel* model = hardwareModelOf(hardware);
     if (!model) return;
     *hardware = StudioHardwareData{};
+    // At the call, as stock's UnloadModel: frames in flight bind by token, and the material system ends them before it frees a material.
+    model->releaseMaterials();
     retired->retire(std::unique_ptr<HardwareModel>(model), model->lastUseFrame);
 }
 

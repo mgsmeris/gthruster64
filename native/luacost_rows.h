@@ -49,6 +49,7 @@ struct Row
     uint64_t worstNs;       // the longest single call
     uint64_t interpretedNs; // part of exclusiveNs that ran in the interpreter; sampled rows of Lua code only
     uint64_t allocBytes;    // memory its own code asked for, sampled
+    bool namedByPlace;      // CFunction: no name of it was found, and `name` is the module and the offset of its code
 };
 
 constexpr uint32_t MaxRows = 8192;
@@ -57,6 +58,10 @@ constexpr uint32_t MaxRows = 8192;
 bool Start();
 void Stop();
 bool On();
+
+// While resting no samples are asked for, so the timer leaves the game thread and the other
+// processors alone. For the time nobody takes the rows (the menu). Exact times and counts go on.
+void Rest(bool resting);
 
 // At the end of every frame: closes the frame whose rows FrameRows returns.
 void EndFrame();

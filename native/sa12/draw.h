@@ -194,7 +194,7 @@ public:
     // caches: shaders by combo and options, input layouts, pipeline states (all keyed by 64-bit hashes)
     struct ShaderSlot { uint64_t k1 = ~0ull, k2 = ~0ull; const Compiled* c = nullptr; };
     std::vector<ShaderSlot> shaderCache = std::vector<ShaderSlot>(8192);
-    struct Layout { D3D12_INPUT_ELEMENT_DESC il[32]; int nil = 0; uint32_t uintIn = 0, sintIn = 0; uint64_t hash = 0; };
+    struct Layout { D3D12_INPUT_ELEMENT_DESC il[32]; int nil = 0; uint32_t uintIn = 0, sintIn = 0; uint64_t hash = 0; bool readsVertexId = false; };
     std::unordered_map<uint64_t, std::unique_ptr<Layout>> layouts;
     struct Pso { ComPtr<ID3D12PipelineState> p; uint32_t epoch = 0; };
     std::unordered_map<uint64_t, Pso> psos;
@@ -212,7 +212,8 @@ public:
     D3D12_VIEWPORT lastVp{}; D3D12_RECT lastSc{}; UINT lastRef = ~0u;
     D3D12_VERTEX_BUFFER_VIEW lastVb[5]{};
     // the vertex ID stream (CMeshMgr's vertex ID buffer): float 0 .. VertexIds - 1, for vertex
-    // shaders that read POSITION2 (hardware morphing) from a mesh without it
+    // shaders that read POSITION2 (hardware morphing) from a mesh without it. Stream 4 of every draw;
+    // only a layout that reads it (Layout::readsVertexId) has it moved to the draw's vertices.
     static constexpr UINT VertexIds = 65536;
     ComPtr<ID3D12Resource> vertexIdBuffer;
     D3D12_VERTEX_BUFFER_VIEW vertexIdView{}; D3D12_INDEX_BUFFER_VIEW lastIb{}; D3D12_PRIMITIVE_TOPOLOGY lastTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -272,12 +273,13 @@ public:
     uint64_t verifyChecked = 0, verifyBad = 0;
     // counters
     uint64_t draws = 0, prims = 0, psoMade = 0, skipped = 0, depthOnly = 0, cbReused = 0, cbUploads = 0;
-    enum SkipReason { SkipNoShaders, SkipFfNotCompiled, SkipVsMissing, SkipPsMissing, SkipNoPsColour, SkipPipeline, SkipNoMesh, SkipReasons };
+    enum SkipReason { SkipNoShaders, SkipFfNotCompiled, SkipVsMissing, SkipPsMissing, SkipNoPsColour, SkipPipeline, SkipNoMesh, SkipVertexIds, SkipReasons };
     uint64_t skippedBy[SkipReasons] = {};
     static const char* SkipName(int r)
     {
         static const char* const n[] = { "no shaders and no fixed-function setup", "fixed-function shaders not compiled", "vertex shader combo missing",
-            "pixel shader combo missing", "no pixel shader, colour writes or alpha test on", "pipeline not made", "mesh has no buffers" };
+            "pixel shader combo missing", "no pixel shader, colour writes or alpha test on", "pipeline not made", "mesh has no buffers",
+            "vertex IDs past the ID buffer" };
         return r >= 0 && r < SkipReasons ? n[r] : "?";
     }
     // render-thread timing (ProfNow ticks, proftime.h), reported every 10 s by Present
@@ -709,7 +711,7 @@ public:
                     d.Format = DeclFormat(el[i].type); d.InputSlot = el[i].stream; d.AlignedByteOffset = el[i].offset;
                     break;
                 }
-            if (d.InputSlot == 3 && in.usage == 0 && in.index == 2) { d.InputSlot = 4; d.Format = DXGI_FORMAT_R32_FLOAT; }   // the vertex ID
+            if (d.InputSlot == 3 && in.usage == 0 && in.index == 2) { d.InputSlot = VertexIdSlot; d.Format = DXGI_FORMAT_R32_FLOAT; L->readsVertexId = true; }
             else if (d.InputSlot == 3) d.Format = uintIn ? DXGI_FORMAT_R32G32B32A32_UINT : sintIn ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
             L->il[L->nil++] = d;
             h = Mix(h, (uint64_t(d.InputSlot) << 56) ^ (uint64_t(d.Format) << 40) ^ (uint64_t(d.AlignedByteOffset) << 16) ^ (uint64_t(in.usage) << 8) ^ d.SemanticIndex);
@@ -804,8 +806,7 @@ public:
         if (!(vm->flexMesh && vm->flexMesh->Vertices(vb[2]) && OffsetView(vb[2], vm->flexOffset + base * INT64(vb[2].StrideInBytes)))) vb[2] = { zeroVa, 256, 0 };
         if (Stopped()) return;   // another thread's dynamic colour or flex mesh: the slice is not kept
         vb[3] = { zeroVa, 256, 0 };
-        vb[4] = vertexIdView;
-        if (!OffsetView(vb[4], (base - mesh->DrawVertexIdBase()) * INT64(vb[4].StrideInBytes))) { Skip(SkipNoMesh, names, s, st.vsIndex, st.psIndex); return; }
+        vb[VertexIdSlot] = vertexIdView;
 
         // shaders and input layout
         const Compiled *vs = nullptr, *ps = nullptr;
@@ -862,6 +863,15 @@ public:
                     if (!ps || ps->code.empty()) { Skip(SkipPsMissing, names, s, st.vsIndex, st.psIndex); return; }
                 }
             }
+        }
+
+        // A vertex shader that reads the vertex ID (hardware morphing) gets ID 0 at the vertex its range numbers from. A morphed range numbers
+        // from its own base vertex, so its stream stays inside the ID buffer wherever the range lies in the mesh. No other shader reads the
+        // stream, and theirs stays at its start: a range that begins past the ID buffer's length is drawn like any other.
+        if (L->readsVertexId && !OffsetView(vb[VertexIdSlot], (base - mesh->DrawVertexIdBase()) * INT64(vb[VertexIdSlot].StrideInBytes)))
+        {
+            Skip(SkipVertexIds, names, s, st.vsIndex, st.psIndex);
+            return;
         }
 
         D3D12_PRIMITIVE_TOPOLOGY topo = Topology(mesh->type);
@@ -1062,8 +1072,8 @@ public:
     }
 
 private:
-    // vertex streams (VertexSpec, BuildLayout): 1 the static lighting colours, 3 zeros for inputs the mesh lacks
-    static constexpr UINT StaticColorSlot = 1, ZeroSlot = 3, ColorVertexBytes = 4;
+    // vertex streams (VertexSpec, BuildLayout): 1 the static lighting colours, 3 zeros for inputs the mesh lacks, 4 the vertex IDs
+    static constexpr UINT StaticColorSlot = 1, ZeroSlot = 3, VertexIdSlot = 4, ColorVertexBytes = 4;
     static constexpr uint32_t NoNextHeld = ~0u;
     struct HeldDraw
     {

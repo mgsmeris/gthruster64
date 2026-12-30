@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <thread>
 #include <vector>
@@ -310,6 +311,51 @@ void testSync() {
     check(executor.commands == 1001, "drain executes everything recorded");
     queue.runSync(&runSyncRead, &argument);
     check(queue.stats().gameWaits >= 1, "synchronous calls are counted as waits");
+}
+
+// What the hook before a publication posts (the wait for the texture copies a frame's small updates were left with) runs on the
+// executor before the commands recorded so far, and before a synchronous call.
+struct PublishHook {
+    RenderQueue* queue = nullptr;
+    int calls = 0;                 // game thread
+    std::mutex mutex;
+    std::vector<uint64_t> seen;    // the commands that had run when each posted call ran
+};
+
+void runHookPosted(void* executor, void* argument) {
+    auto* posted = static_cast<PublishHook*>(argument);
+    std::lock_guard<std::mutex> lock(posted->mutex);
+    posted->seen.push_back(static_cast<Executor*>(executor)->commands.load());
+}
+
+void testBeforePublish() {
+    for (const bool threaded : {false, true}) {
+        PublishHook hook;
+        Executor executor;
+        RenderQueue queue({&executor, 2, threaded});
+        hook.queue = &queue;
+        queue.setBeforePublish([](void* context) {
+            auto* called = static_cast<PublishHook*>(context);
+            ++called->calls;
+            called->queue->post(&runHookPosted, called);
+        }, &hook);
+        record(queue, 1);
+        record(queue, 2);
+        queue.endFrame();                          // one call: nothing has run
+        record(queue, 3);
+        queue.drain();                             // one for the drain, one for its buffer: two commands have run
+        queue.drain();                             // nothing recorded: the drain's call alone
+        record(queue, 4);
+        SyncArgument argument;
+        queue.runSync(&runSyncRead, &argument);    // one for the call, one for its buffer: three commands have run
+        queue.setBeforePublish(nullptr, nullptr);
+        record(queue, 5);
+        queue.drain();
+        std::lock_guard<std::mutex> lock(hook.mutex);
+        check(hook.calls == 6, "the hook runs before every publication, and at the start of a drain and of a synchronous call");
+        check(hook.seen == std::vector<uint64_t>{0, 2, 2, 3, 3, 3}, "what the hook posts runs before the commands recorded before the publication");
+        check(executor.commands == 5, "the commands all ran");
+    }
 }
 
 struct IdleRuntime final : MaterialShaderRuntime {
@@ -681,6 +727,7 @@ int main() {
     testLifetimes();
     testHeldForFrame();
     testSync();
+    testBeforePublish();
     testReplacedStates();
     testShutdownWithFramesInFlight();
     testStress();

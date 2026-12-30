@@ -598,6 +598,42 @@ int main(int argc, char** argv) {
         system->CacheUsedMaterials();
     }
 
+    std::printf("unused materials\n");
+    {
+        // Stock's UncacheUnusedMaterials uncaches every material nobody holds and drops its variables; its argument only says whether
+        // the shader states of the others are made again. A material somebody holds stays loaded.
+        g64ms::IMaterial* heldTint = system->FindMaterial("g64test/tint1", "Other textures", true, nullptr);
+        g64ms::IMaterial* freeTint = system->FindMaterial("g64test/tint2", "Other textures", true, nullptr);
+        const auto* freeInternal = static_cast<const g64ms::IMaterialInternal*>(freeTint);
+        heldTint->IncrementReferenceCount();
+        for (const bool recompute : {false, true}) {
+            heldTint->IsTranslucent();
+            freeTint->IsTranslucent();
+            const bool loaded = heldTint->IsPrecached() && freeTint->IsPrecached() && freeInternal->GetReferenceCount() == 0;
+            system->UncacheUnusedMaterials(recompute);
+            check(loaded && heldTint->IsPrecached(), "UncacheUnusedMaterials leaves a material somebody holds loaded", recompute ? "states made again" : "states kept");
+            check(loaded && !freeTint->IsPrecached() && !freeInternal->IsPrecachedVars(), "and drops the variables of one nobody holds", recompute ? "states made again" : "states kept");
+        }
+        bool found = false;
+        const g64ms::IMaterialVar* colour = freeTint->FindVar("$color", &found, false);
+        check(found && colour->type() == g64ms::MATERIAL_VAR_TYPE_VECTOR && !freeTint->IsErrorMaterial(), "which reads its file again at its next use");
+        heldTint->DecrementReferenceCount();
+
+        // Stock's Bind keeps the proxy data for GetCurrentProxy, which the game's studiorender reads to bind an eye's material again.
+        system->BeginFrame(0.015f);
+        g64ms::IMatRenderContext* ctx = system->GetRenderContext();
+        ctx->BeginRender();
+        int entity = 0;
+        ctx->Bind(heldTint, &entity);
+        const bool kept = ctx->GetCurrentProxy() == &entity;
+        ctx->Bind(heldTint, nullptr);
+        check(kept && ctx->GetCurrentProxy() == nullptr, "GetCurrentProxy gives the proxy data of the last Bind");
+        ctx->EndRender();
+        system->EndFrame();
+        system->SwapBuffers();
+        system->Flush(true);
+    }
+
     std::printf("KeyValues materials\n");
     {
         // The tree the way client.dll builds one for CreateMaterial: shader name as the root, keys under it.

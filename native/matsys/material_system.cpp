@@ -632,7 +632,11 @@ void MaterialSystem::RemoveReleaseFunc(MaterialBufferReleaseFunc_t func) { std::
 void MaterialSystem::AddRestoreFunc(MaterialBufferRestoreFunc_t func) { restoreFuncs_.push_back(func); }
 void MaterialSystem::RemoveRestoreFunc(MaterialBufferRestoreFunc_t func) { std::erase(restoreFuncs_, func); }
 void MaterialSystem::ResetTempHWMemory(bool) {}
-void MaterialSystem::CompactMemory() { if (live()) live()->textures().releaseUnusedHandles(); }
+void MaterialSystem::CompactMemory() {
+    if (!live()) return;
+    waitForRenderQueue();   // the handles are the render thread's while it draws
+    live()->textures().releaseUnusedHandles();
+}
 
 // ---- SystemTailHost
 

@@ -250,7 +250,7 @@ bool StudioServices::holdsDrawState(void* handle, const float* color, float alph
 }
 
 void StudioServices::setLightmap(void* handle, void* texture) {
-    writeLightmap(*materialOf(handle), static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().load(name, sr::kLightmapGroup, 0); });
+    writeLightmap(*materialOf(handle), static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().find(name, sr::kLightmapGroup, 0); });
 }
 
 // One look at a material that has it all, as nearly every mesh of a pass over static props finds it.

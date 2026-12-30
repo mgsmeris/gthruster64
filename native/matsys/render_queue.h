@@ -98,6 +98,9 @@ public:
     // A recorder that hands commands to the render thread later than it reserves their place (the studio drawer's slots)
     // completes them here, or the render thread would wait for them while the game thread waits for the render thread.
     void setBeforeWait(void (*fn)(void* context), void* context) { beforeWait_ = fn; beforeWaitContext_ = context; }
+    // Game thread: `fn(context)` runs before a buffer is handed to the executor, and at the start of drain and runSync. What it does
+    // is done before any command recorded so far runs: uploads that were left to be submitted together are submitted here.
+    void setBeforePublish(void (*fn)(void* context), void* context) { beforePublish_ = fn; beforePublishContext_ = context; }
 
     // Counts the buffers published so far: an object the game thread keeps alive for a buffer is stamped with it, so one
     // keepalive per buffer is enough however often the buffer uses the object.
@@ -173,6 +176,8 @@ private:
     bool inlineExecuting_ = false;          // game thread, inline mode: a job is running
     void (*beforeWait_)(void*) = nullptr;   // game thread
     void* beforeWaitContext_ = nullptr;
+    void (*beforePublish_)(void*) = nullptr;   // game thread
+    void* beforePublishContext_ = nullptr;
 };
 
 }   // namespace g64ms

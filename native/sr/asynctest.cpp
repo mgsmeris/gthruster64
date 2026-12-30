@@ -1,8 +1,10 @@
 // Offline test of the asynchronous model build (model_build.h) on the real model corpus:
-//   equality   the async build publishes the same hardware data as the synchronous finishModel
+//   equality   the async build publishes the same hardware data as the synchronous finishModel, and the model has its copy of the .vtx
 //   spawn      200 models requested in one frame, workers and residency delayed: every frame's finish work stays within its
 //              budget, nothing becomes Ready before its files were read, every model ends Ready
 //   cancel     builds cancelled at every point leave no geometry behind
+//   holds      a build keeps a reference on every material it has resolved, the published model one per material and loaded LOD; a
+//              cancelled build and an unloaded model hold none. Every other part ends without a reference left as well
 //   failure    a truncated file fails the build with a reason
 //   missing    a model whose materials are all errors reports each missing path once per directory (063100)
 //   lifetime   through G64StudioRender001: the counter and the files are unmapped the moment a build is Ready, Failed or cancelled, while
@@ -61,6 +63,8 @@ public:
         return inner.findMaterial(path);
     }
     void reportMissing(const char* path, const char* prefix) override { inner.reportMissing(path, prefix); }
+    void retain(void* material) override { inner.retain(material); }
+    void release(void* material) override { inner.release(material); }
     fake::FakeMaterialSource inner;
 };
 
@@ -147,7 +151,7 @@ void testEquality(const std::vector<std::pair<std::string, Files>>& models) {
         FinishResult syncResult;
         const bool built = status == BuildStatus::Ready && prepareModel(mdl, vvd, vtx, BuildOptions{}, &data, &problem) &&
                            finishModel(mdl, std::move(data), materials, syncGeometry, &syncData, &syncResult, &problem);
-        if (!built || !sameHardwareData(asyncData, syncData) || result.headerFlagsToSet != syncResult.headerFlagsToSet) {
+        if (!built || !sameHardwareData(asyncData, syncData) || result.headerFlagsToSet != syncResult.headerFlagsToSet || hardwareModelOf(&asyncData)->optimizedData != *files.vtx) {
             ++differences;
             if (differences < 5) printf("  %s differs (%s)\n", path.c_str(), error.c_str());
         }
@@ -155,8 +159,57 @@ void testEquality(const std::vector<std::pair<std::string, Files>>& models) {
         unloadModel(&syncData);
     }
     printf("  %zu differences, %zu finish calls, geometry left %zu\n", differences, finishCalls, asyncGeometry.live());
-    check(differences == 0, "async and sync hardware data are equal");
+    check(differences == 0, "async and sync hardware data are equal, and the async model's copy of the .vtx is the file");
     check(asyncGeometry.live() == 0 && asyncGeometry.badReleases == 0, "every geometry released once");
+    check(materials.held == 0 && materials.badReleases == 0, "equality: every material reference given back once");
+}
+
+// One material resolved per call (no budget left after it), so the build is seen between two of them.
+void testMaterialHolds(const std::vector<std::pair<std::string, Files>>& models) {
+    constexpr size_t kBuilds = 40;
+    ThreadPool pool(2, 0);
+    fake::FakeMaterialSource materials;
+    fake::FakeGeometryService geometry;
+    ModelBuildService service(pool, materials, geometry);
+    size_t builds = 0, cancelled = 0, wrongInFlight = 0, wrongCancelled = 0, wrongPublished = 0, wrongUnloaded = 0;
+    for (size_t at = 0; at < models.size() && builds < kBuilds; ++at) {
+        const Files& files = models[at].second;
+        MdlView mdl;
+        std::string error;
+        if (!mdl.open(files.mdl->data(), files.mdl->size(), &error) || mdl.header().numTextures < 2) continue;
+        auto build = service.prepare(inputsOf(files));
+        pool.drain();
+        StudioHardwareData data{};
+        FinishResult result;
+        BuildStatus status = service.finish(*build, &data, std::chrono::nanoseconds(0), &result, &error);
+        if (status == BuildStatus::Failed) continue;
+        wrongInFlight += status != BuildStatus::Pending || materials.held != 1;
+        if (builds++ % 2 == 0) {
+            service.cancel(*build);
+            service.cancel(*build);
+            wrongCancelled += materials.held != 0;
+            ++cancelled;
+            continue;
+        }
+        while (status == BuildStatus::Pending) {
+            status = service.finish(*build, &data, kNoBudget, &result, &error);
+            if (status == BuildStatus::Pending) pool.drain();
+        }
+        if (status != BuildStatus::Ready) {
+            wrongPublished += materials.held != 0;
+            continue;
+        }
+        wrongPublished += materials.held != sr::test::materialHoldsOf(data);
+        unloadModel(&data);
+        wrongUnloaded += materials.held != 0;
+    }
+    printf("material holds: %zu builds stopped after their first material, %zu of them cancelled; wrong counts: %zu in flight, %zu cancelled, %zu published, %zu unloaded\n", builds,
+           cancelled, wrongInFlight, wrongCancelled, wrongPublished, wrongUnloaded);
+    check(builds > 4 && wrongInFlight == 0, "a build holds the material it resolved while it waits for the next frame");
+    check(wrongCancelled == 0, "a cancelled build holds no material, also when it is cancelled twice");
+    check(wrongPublished == 0, "a published model holds one reference per material and loaded LOD, and its build none");
+    check(wrongUnloaded == 0 && materials.badReleases == 0, "an unloaded model holds no material, and nothing was released twice");
+    check(geometry.live() == 0 && geometry.badReleases == 0, "material holds: geometry released once");
 }
 
 void testSpawn(const std::vector<std::pair<std::string, Files>>& models) {
@@ -218,6 +271,7 @@ void testSpawn(const std::vector<std::pair<std::string, Files>>& models) {
     for (Request& request : requests) unloadModel(&request.data);
     pool.drain();
     check(geometry.inner.live() == 0 && geometry.inner.badReleases == 0, "spawn: geometry released once");
+    check(materials.inner.held == 0 && materials.inner.badReleases == 0, "spawn: every material reference given back once");
 }
 
 void testCancel(const std::vector<std::pair<std::string, Files>>& models) {
@@ -250,6 +304,7 @@ void testCancel(const std::vector<std::pair<std::string, Files>>& models) {
     pool.drain();
     printf("cancel: %zu cancelled at random points, %zu finished first, geometry left %zu\n", cancelled, finished, geometry.inner.live());
     check(geometry.inner.live() == 0 && geometry.inner.badReleases == 0, "cancel leaves no geometry and releases nothing twice");
+    check(materials.inner.held == 0 && materials.inner.badReleases == 0, "cancel leaves no material reference and gives none back twice");
 }
 
 void testFailure(const std::vector<std::pair<std::string, Files>>& models) {
@@ -367,6 +422,7 @@ void testLifetime(const std::vector<std::pair<std::string, Files>>& models) {
            geometry.inner.live());
     check(ready > 0 && failed > 0 && cancelled > 0 && early == 0, "no job of a build is left when it ends");
     check(geometry.inner.live() == 0 && geometry.inner.badReleases == 0, "lifetime: geometry released once");
+    check(materials.inner.held == 0 && materials.inner.badReleases == 0, "lifetime: every material reference given back once, also by the builds a disconnect ends");
 }
 
 void testLoadingMaterials(const std::vector<std::pair<std::string, Files>>& models) {
@@ -433,6 +489,7 @@ void testLoadingMaterials(const std::vector<std::pair<std::string, Files>>& mode
     check(early == 0, "a build whose materials are being loaded stays Pending and waits for none");
     check(oneByOne == 0, "the materials of a model are loaded side by side");
     check(differences == 0, "the model, its header and the complaints are those of a build that waits");
+    check(materials.held == 0 && materials.badReleases == 0, "loading materials: every material reference given back once");
 }
 
 }   // namespace
@@ -454,6 +511,7 @@ int main(int argc, char** argv) {
     if (models.empty()) return 1;
 
     testEquality(models);
+    testMaterialHolds(models);
     testSpawn(models);
     testCancel(models);
     testFailure(models);

@@ -2,9 +2,9 @@
 rem Builds obj\g64shaders.dll: lists the shader combos, compiles them with DXC into a pack, embeds the pack as a resource.
 rem Builds obj\g64shaderstest.exe when called with "test".
 setlocal
-call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0..\vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
-set DXC=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe
+set "DXC=%WindowsSdkVerBinPath%x64\dxc.exe"
 if not exist obj mkdir obj
 set SRC=g64shaders.cpp shader_catalog.cpp shader_sprite.cpp shader_decal_modulate.cpp shader_sky.cpp shader_spritecard.cpp shader_world_two_texture.cpp shader_water.cpp shader_refract.cpp shader_eyes.cpp shader_eye_refract.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp shader_generic_skin.cpp
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ tools\listcombos.cpp shader_catalog.cpp shader_sprite.cpp shader_decal_modulate.cpp shader_sky.cpp shader_spritecard.cpp shader_world_two_texture.cpp shader_water.cpp shader_refract.cpp shader_eyes.cpp shader_eye_refract.cpp shader_lightmapped.cpp shader_generic.cpp shader_generic_bump.cpp shader_generic_skin.cpp /Feobj\listcombos.exe || exit /b 1

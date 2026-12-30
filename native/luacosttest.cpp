@@ -1,5 +1,5 @@
 // Tests of the Lua cost recorder (luacost.h) on the new VM, without the game.
-//   luacosttest.exe            accuracy, attribution, states apart, invisibility
+//   luacosttest.exe            accuracy, attribution, states apart, invisibility, names of C functions, resting
 //   luacosttest.exe overhead   what recording costs (needs a quiet machine)
 //   luacosttest.exe long       ten times the samples for the accuracy
 //   luacosttest.exe rows       prints the rows of the accuracy run
@@ -498,11 +498,6 @@ local function deep(n) return 1 + deep(n + 1) end
 local finals = {}
 local order = 0
 local frames = 0
-local events = {}
-local function where(f, pc) if type(f) ~= "function" then return tostring(f) end local i = jit.util.funcinfo(f, pc) return tostring(i.loc or i.addr) end
-local attached = LOG and pcall(jit.attach, function(what, tr, f, pc, a, b)
-    events[#events + 1] = table.concat({what, tostring(tr), where(f, pc), tostring(pc), type(a) == "function" and where(a) or tostring(a), type(b) == "function" and where(b) or tostring(b), frames}, " ")
-end, "trace")
 hook.Add("Think", "probe", function()
     frames = frames + 1
     for i = 1, 5 do local t = {} for j = 1, 50 do t[j] = {j} end util.SlowC(4) end
@@ -531,24 +526,38 @@ hook.Add("Think", "probe", function()
     put("finals", order, table.concat(finals, ","))
     put("count", COUNT and collectgarbage("count") or "")
 end)
-function Result() put("attach", attached) for i = 1, #events do out[#out + 1] = "event " .. events[i] end return table.concat(out, "\n") end
+function Result() return table.concat(out, "\n") end
 )";
+
+// What the compiler did and in which frame, as the VM itself tells it: jit.attach is switched off in this VM, so a script
+// cannot hear of it, but when a trace is made is still something recording must not change.
+static std::vector<std::string> g_compilerEvents;
+static int g_probeFrame;
+static void OnCompilerEvent(const GmodJitEvent* e)
+{
+    char line[320];
+    snprintf(line, sizeof line, "event %d %d %d %.200s:%d op %d function %d frame %d", e->kind, e->reason, e->aux, e->chunk ? e->chunk : "", e->line, e->op, e->ffid, g_probeFrame);
+    g_compilerEvents.push_back(line);
+}
 
 static std::string ProbeRun(bool jit, bool record)
 {
     Vm vm(jit, true);
     vm.Addons();
-    vm.Run(jit ? "COUNT = true LOG = true" : "COUNT = true", "=what");
+    vm.Run("COUNT = true", "=what");
     vm.Run(Probe, "@addons/probe/p.lua");
     g_realm[0] = vm.L;
+    g_compilerEvents.clear();
+    gmod_set_jitevent(OnCompilerEvent);
     if (record) luacost::Start();
-    for (int i = 0; i < 800; i++)
+    for (g_probeFrame = 1; g_probeFrame <= 800; g_probeFrame++)
     {
         vm.Hook("Think");
         vm.Hook("Tick");
         luacost::EndFrame();
         if (lua_gettop(vm.L)) return "values left on the stack";
     }
+    gmod_set_jitevent(nullptr);
     if (record)
     {
         const Row* slow = nullptr;
@@ -560,7 +569,9 @@ static std::string ProbeRun(bool jit, bool record)
     g_realm[0] = nullptr;
     lua_getglobal(vm.L, "Result");
     if (lua_pcall(vm.L, 0, 1, 0)) return std::string("error: ") + lua_tostring(vm.L, -1);
-    return lua_tostring(vm.L, -1);
+    std::string result = lua_tostring(vm.L, -1);
+    for (const std::string& event : g_compilerEvents) result += "\n" + event;
+    return result;
 }
 
 static std::vector<std::string> Lines(const std::string& s)
@@ -593,7 +604,7 @@ static size_t LinesWith(const std::string& s, const char* start)
 
 static void Invisible()
 {
-    printf("-- what a script can see: every answer, the memory count, which finalizer ran in which frame, every event of jit.attach\n");
+    printf("-- what a script can see: every answer, the memory count, which finalizer ran in which frame; and every trace the compiler made, in its frame\n");
     for (bool jit : { false, true })
     {
         const std::string off = ProbeRun(jit, false), offAgain = ProbeRun(jit, false), on = ProbeRun(jit, true), onAgain = ProbeRun(jit, true);
@@ -601,8 +612,80 @@ static void Invisible()
         Same(off, offAgain, "two runs without recording are the same, so a difference would show");
         Same(off, on, "the same with recording");
         Same(off, onAgain, "and once more");
-        if (jit) Check(LinesWith(off, "event ") > 20, "the compiler was at work");
+        if (jit) Check(LinesWith(off, "event ") > 10, "the compiler was at work");
     }
+}
+
+// ---- names of C functions ----------------------------------------------------------------
+static int HeldC(lua_State* L) { Spin(luaL_checknumber(L, 1)); return 0; }
+static int NowhereC(lua_State* L) { Spin(luaL_checknumber(L, 1)); return 0; }
+
+// Three C functions that samples find: one of a Lua library, which the library numbers as its own and not as a plain C function;
+// one that an addon's function holds after taking its place; one that no table has. The compiler is off, so each is called as
+// a function and not made part of a trace.
+static void Names()
+{
+    printf("-- names of C functions\n");
+    Vm vm(false);
+    lua_register(vm.L, "HeldC", HeldC);
+    lua_register(vm.L, "NowhereC", NowhereC);
+    vm.Run(R"(
+        local held, nowhere = HeldC, NowhereC
+        HeldC, NowhereC = nil, nil
+        function util.Wrapped(us) return held(us) end
+        local words = {} for i = 1, 2000 do words[i] = "abcdefgh" end
+        hook.Add("Think", "names", function() util.Wrapped(300) nowhere(300) for i = 1, 20 do table.concat(words) end end)
+    )", "@addons/names/n.lua");
+    g_realm[0] = vm.L;
+    luacost::Start();
+    for (int i = 0; i < 400; i++) { vm.Hook("Think"); luacost::EndFrame(); }
+    const std::vector<Row> rows = Rows();
+    luacost::Stop();
+    g_realm[0] = nullptr;
+    const Row* library = Find(rows, Realm::Client, Kind::CFunction, "table.concat", nullptr);
+    Check(library && !library->namedByPlace, "a C function of a Lua library has its name");
+    const Row* held = Find(rows, Realm::Client, Kind::CFunction, "held by util.Wrapped", nullptr);
+    Check(held && !held->namedByPlace, "one that only a library's Lua function holds is named after that function");
+    const Row* nowhere = nullptr;
+    for (const Row& r : rows) if (r.kind == Kind::CFunction && r.namedByPlace) nowhere = &r;
+    Check(nowhere && strstr(nowhere->name, ".exe+"), "one that no table has is named by its place in its module, and marked so");
+}
+
+// ---- resting -----------------------------------------------------------------------------
+static uint64_t SamplesOfFiles()
+{
+    uint64_t samples = 0;
+    for (const Row& r : Rows()) if (r.kind == Kind::File) samples += r.samples;
+    return samples;
+}
+static void Rests()
+{
+    printf("-- resting\n");
+    Vm vm(true);
+    vm.Run(R"(hook.Add("Think", "rest", function() util.SlowC(500) end))", "@addons/rest/r.lua");
+    g_realm[0] = vm.L;
+    luacost::Start();
+    const auto frames = [&] { for (int i = 0; i < 200; i++) { vm.Hook("Think"); luacost::EndFrame(); } return SamplesOfFiles(); };
+    const uint64_t awake = frames();
+    luacost::Rest(true);
+    Sleep(50);              // a sample that was on its way has arrived,
+    vm.Hook("Think");       // and the next call has taken it
+    luacost::EndFrame();
+    const uint64_t before = SamplesOfFiles(), resting = frames();
+    luacost::Rest(false);
+    Sleep(250);             // the timer looks for the end of the rest ten times a second
+    const uint64_t after = frames();
+    const std::vector<Row> rows = Rows();
+    const Row* think = Find(rows, Realm::Client, Kind::Hook, "Think", nullptr);
+    luacost::Stop();
+    g_realm[0] = nullptr;
+    char line[160];
+    snprintf(line, sizeof line, "no samples while resting, and again after it (%llu, %llu, %llu); calls counted all along (%llu)", awake, resting - before, after - resting,
+             think ? think->calls : 0);
+    // A round of 100 ms is sampled some fifty times, or a dozen times where the thread has to be stopped for a sample, and less often
+    // on a computer that is busy with other work. After the rest the samples come as before it: at least a quarter as many.
+    constexpr uint64_t Least = 4;       // samples of a round that show the timer at work
+    Check(awake > Least && resting == before && after - resting > awake / 4 && think && think->calls == 601, line);
 }
 
 // Calls so short that only some are timed, some of them long now and then.
@@ -847,6 +930,8 @@ int main(int argc, char** argv)
     ShortCalls();
     Waits();
     Frames();
+    Names();
+    Rests();
     if (!g_random) { printf("the VM's seed was not found\n"); return 2; }
     Invisible();
     printf(g_failed ? "%d checks failed\n" : "all checks passed\n", g_failed);

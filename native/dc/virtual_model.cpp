@@ -371,7 +371,7 @@ void VirtualModel::Merge::appendModels(int group) {
     }
     for (const IncludedModel& include : valid) {
         // A model that includes itself, directly or through its includes, would be merged without end (the SDK
-        // recurses until the stack is gone). Its reference stays taken; references only count.
+        // recurses until the stack is gone). Its reference stays taken: the models of such a ring are not unloaded by Release.
         if (std::find(mergePath.begin(), mergePath.end(), include.handle) != mergePath.end()) continue;
         const int child = static_cast<int>(groups.size());
         addGroup(include);

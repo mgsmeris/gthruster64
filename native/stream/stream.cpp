@@ -10,7 +10,8 @@ using g64stream::Request;
 Request& asRequest(G64StreamRequest* request) { return *reinterpret_cast<Request*>(request); }
 const File& asFile(const G64StreamFile* file) { return *reinterpret_cast<const File*>(file); }
 
-G64StreamFile* openFile(const char* path) { return reinterpret_cast<G64StreamFile*>(Engine::openFile(path)); }
+G64StreamFile* openFile(const char* path) { return reinterpret_cast<G64StreamFile*>(Engine::openFile(path, g64stream::kShareAll)); }
+G64StreamFile* openFileShared(const char* path, uint32_t shareMode) { return reinterpret_cast<G64StreamFile*>(Engine::openFile(path, shareMode)); }
 void addRefFile(G64StreamFile* file) { Engine::addRefFile(reinterpret_cast<File*>(file)); }
 void releaseFile(G64StreamFile* file) { Engine::releaseFile(reinterpret_cast<File*>(file)); }
 uint64_t fileSize(const G64StreamFile* file) { return asFile(file).size; }
@@ -57,6 +58,7 @@ const G64Stream kTable = {
     waitAll, cancelAll, suspend, resume,
     allocBuffer, freeBuffer,
     getStats,
+    openFileShared,
 };
 
 }   // namespace

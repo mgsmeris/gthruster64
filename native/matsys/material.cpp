@@ -927,12 +927,34 @@ void Material::Uncache(bool preserveVars) {
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
         declared_.store(Declared::Unknown, std::memory_order_release);
         closeBlockPool();
-        vars_.clear();
+        discardVars();
         knownVarsFound_ = 0;
         paramPointers_.clear();
         precachedVars_ = false;
+        // Stock reads the .vmt whenever it makes the variables (0x112A4), so a file that was edited, or that another mounted
+        // addon now provides, counts from the next use on. A material made from a tree has no file: it keeps the tree.
+        if (!manual_) {
+            dropReplacement();   // built from the file as it was read before
+            source_.reset();
+            textNodes_.clear();
+            shaderSection_ = VmtDoc::kNone;
+            shaderSectionNew_ = false;
+            unread_ = true;
+            failed_ = false;
+        }
     }
     precached_ = false;
+}
+
+// The variables give back what they hold here, in their order: that decides which textures and materials are still held, and the
+// thread that asked sees it at once. What is left of them is memory. A material has a few hundred blocks of it and the allocator's
+// lock is one the load jobs take all the time, so a worker frees them.
+void Material::discardVars() {
+    if (vars_.empty()) return;
+    for (const std::unique_ptr<MaterialVar>& var : vars_) var->dropKept();
+    auto* discarded = new std::vector<std::unique_ptr<MaterialVar>>(std::move(vars_));
+    vars_.clear();
+    dict_.loader().runDetached([](void* vars) { delete static_cast<std::vector<std::unique_ptr<MaterialVar>>*>(vars); }, discarded);
 }
 
 void Material::buildReplacement(uint32_t generation) {
@@ -1118,6 +1140,10 @@ void Material::DrawMesh(VertexCompressionType_t compression) {
 
 bool Material::PrecacheVars(KeyValues*, KeyValues*, void*, int) {
     settle();
+    if (unread_) {
+        const LoadingScope scope(this);
+        return readVars() && precachedVars_;
+    }
     if (!source_) return false;
     shaderOverride_.clear();   // the chain of fallback shaders starts again
     precachedVars_ = buildVars();

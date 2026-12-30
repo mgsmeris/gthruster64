@@ -49,6 +49,7 @@ sealed class SessionFile
         }
         /// <summary>A column this file does not have reads as zeros, so older files stay readable.</summary>
         public uint this[string column, int row] => columns.TryGetValue(column, out var c) ? c[row] : 0;
+        public bool Has(string column) => columns.ContainsKey(column);
         public double Ms(string column, int row) => this[column, row] / TimeUnitsPerMs;
     }
 
@@ -59,6 +60,8 @@ sealed class SessionFile
     public sealed record Scope(int Parent, byte Stage, string Name, uint Calls, double Ms);
     public sealed record ThreadStacks(byte Kind, int Samples, List<(uint Stack, int Samples)> Stacks);
     public sealed record SlowFrame(uint Number, double Ms, double SuspendedMs, bool Whole, List<Scope> Scopes, List<ThreadStacks> Threads, List<(uint Row, LuaCells Cells)> Lua);
+    /// <summary>The game thread while a slow frame was sampled: how often and how long the sampler stopped it for a stack, and of the time from its first stack in the frame to its last, how much of it the thread had a processor.</summary>
+    public sealed record GameThread(int Stops, double StoppedMs, double LongestStopMs, double WatchedMs, double RanMs);
     public enum EventKind : byte { Marker = 1, State = 2, Note = 3 }
     public sealed record Event(uint Time, EventKind Kind, string Text);
     public sealed record GpuPasses(uint Time, uint Frames, List<(string Name, double Ms)> Passes);
@@ -81,6 +84,8 @@ sealed class SessionFile
     public readonly Dictionary<uint, LuaRow> LuaRows = new();
     public readonly List<LuaSecond> LuaSeconds = new();
     public readonly List<SlowFrame> SlowFrames = new();
+    /// <summary>By the slow frame's number; recordings made before the stops were timed have none.</summary>
+    public readonly Dictionary<uint, GameThread> GameThreads = new();
     public readonly List<Event> Events = new();
     public readonly List<GpuPasses> Gpu = new();
     /// <summary>By name, as they were at the end of the file. Empty in files from before there were any.</summary>
@@ -91,7 +96,7 @@ sealed class SessionFile
     const uint FileMagic = 0x53343647, BlockMagic = 0x42343647, Version = 1;
     const int FileHeaderSize = 16, BlockHeaderSize = 20, MaxBlock = 256 << 20;
     const ushort FlagCompressed = 1;
-    enum BlockType : ushort { Info = 1, Columns, Rows, Names, Stacks, Modules, LuaRows, LuaSecond, SlowFrame, Event, GpuPasses, End, Sources, Moments }
+    enum BlockType : ushort { Info = 1, Columns, Rows, Names, Stacks, Modules, LuaRows, LuaSecond, SlowFrame, Event, GpuPasses, End, Sources, Moments, GameThread }
 
     public static SessionFile Read(string path)
     {
@@ -209,6 +214,12 @@ sealed class SessionFile
             case BlockType.Moments:
                 while (!p.AtEnd) Moments.Add(new Moment(p.U32(), p.U8(), Name(p.U32()), p.U32()));
                 break;
+            case BlockType.GameThread:
+            {
+                uint number = p.U32();
+                GameThreads[number] = new GameThread((int)p.U32(), p.U32() / TimeUnitsPerMs, p.U32() / TimeUnitsPerMs, p.U32() / TimeUnitsPerMs, p.U32() / TimeUnitsPerMs);
+                break;
+            }
         }
     }
 

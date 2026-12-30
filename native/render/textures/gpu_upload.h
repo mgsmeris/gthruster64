@@ -8,6 +8,7 @@
 #include "gpu_texture.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -33,6 +34,10 @@ public:
     // it in `sourceFormat`) into the texture's format and queues its copy. Large images go in
     // bands of rows. False when the ring cannot hold even one row band or the device is gone.
     bool uploadImage(GpuTexture& texture, uint32_t mip, uint32_t slice, ImageFormat sourceFormat, const uint8_t* source);
+    // The same for one rectangle of the mip, which lies inside it: `source` is still the whole mip. For a texture without depth
+    // in a format stored pixel by pixel; false otherwise, and where the ring cannot hold the rectangle.
+    bool uploadRegion(GpuTexture& texture, uint32_t mip, uint32_t slice, ImageFormat sourceFormat, const uint8_t* source, uint32_t x,
+                      uint32_t y, uint32_t width, uint32_t height);
 
     // Submits every queued copy; returns the fence value that completes when they have run.
     uint64_t flush();
@@ -40,6 +45,9 @@ public:
     bool isComplete(uint64_t value) const { return fence_->GetCompletedValue() >= value; }
     uint64_t lastSubmitted() const { return lastSubmitted_.load(std::memory_order_acquire); }
     void waitFor(uint64_t value);
+    // The same for at most `limit`: the copy queue runs a submission after every one before it, and a thread that draws is
+    // better off going on without a small copy than standing behind a ring of streamed mips. True when the copies have run.
+    bool waitFor(uint64_t value, std::chrono::steady_clock::duration limit);
     void waitIdle() { waitFor(flush()); }
 
     uint64_t uploadedBytes() const { return uploadedBytes_.load(std::memory_order_relaxed); }

@@ -220,7 +220,7 @@ bool MaterialSystem::OverrideConfig(const MaterialSystem_Config_t& requested, bo
         live()->textures().setPicmip(config.skipMipLevels);
         live()->textures().setFiltering(config.ForceTrilinear(), config.m_nForceAnisotropicLevel);
         api_->SetAnisotropicLevel(config.m_nForceAnisotropicLevel);
-        ReloadTextures();
+        live()->textures().releaseUnusedHandles();   // the files are not read again here: setPicmip reads those the detail changes
     }
     if (forceUpdate || rebuildAtOnce) {
         UncacheAllMaterials();

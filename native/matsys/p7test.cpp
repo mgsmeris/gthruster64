@@ -165,8 +165,6 @@ struct FakeConsoleHost final : ConsoleHost {
     void dumpTextures() override { log += "[dumptextures]"; }
     bool hdrEnabled() override { return hdr; }
     int hwMorphMemoryBytes() override { return morphBytes; }
-    void resetTextureLodOverrides() override { log += "[lodreset]"; }
-    void saveTextureLodOverrides() override { log += "[lodsave]"; }
 };
 
 struct CensusRow {
@@ -403,7 +401,7 @@ void testConsole(const std::string& censusPath) {
     CHECK(host.log == "[reloadtexture wall]");
     host.log.clear();
     dispatch(command("mat_texture_list_txlod_sync"), {"mat_texture_list_txlod_sync", "save"});
-    CHECK(host.log.find("[lodsave]") != std::string::npos && host.log.find("save : completed.") != std::string::npos);
+    CHECK(host.log == "mat_texture_list_txlod_sync save : texture LOD overrides are not supported.\n");
     host.log.clear();
     dispatch(command("mat_texture_list_txlod_sync"), {"mat_texture_list_txlod_sync"});
     CHECK(host.log.rfind("Usage:\n  mat_texture_list_txlod_sync reset", 0) == 0);

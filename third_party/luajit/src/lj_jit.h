@@ -90,8 +90,15 @@
 #define JIT_F_OPT_FMA		(JIT_F_OPT << 10)
 
 /* Optimizations names for -O. Must match the order above. */
+#if LUAJIT_GMOD
+/* gthruster64: the names GMod's jit.opt and jit.status know (beta3's, lua_shared
+** 92708): no "fma", so jit.opt.start("fma") is the same error as there. */
+#define JIT_F_OPTSTRING	\
+  "\4fold\3cse\3dce\3fwd\3dse\6narrow\4loop\3abc\4sink\4fuse"
+#else
 #define JIT_F_OPTSTRING	\
   "\4fold\3cse\3dce\3fwd\3dse\6narrow\4loop\3abc\4sink\4fuse\3fma"
+#endif
 
 /* Optimization levels set a fixed combination of flags. */
 #define JIT_F_OPT_0	0

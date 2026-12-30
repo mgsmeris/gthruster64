@@ -1,7 +1,7 @@
 @echo off
 rem Builds materialsystem.dll (obj\matsystem\materialsystem.dll): the thin front with the stock name and exports, which forwards to g64render.dll
 rem (build-render.cmd, built first). Needs sdk2013 beside the repository. With "test" it also builds and runs obj\matsystemtest.exe in the three render
-rem modes; "testexe" only builds it. The test loads the front, which loads obj\g64render.dll from its parent folder.
+rem modes; "testexe" only builds it and the programs beside it. The test loads the front, which loads obj\g64render.dll from its parent folder.
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"

@@ -107,7 +107,17 @@ bool RenderBackend::attachDevice() {
     queueConfig.threaded = mode_ == RenderMode::QueuedThreaded;
     queue_ = std::make_unique<RenderQueue>(queueConfig);
 
-    if (mode_ != RenderMode::Immediate) lightmapSystem_->setQueue(queue_.get());
+    if (mode_ != RenderMode::Immediate) {
+        lightmapSystem_->setQueue(queue_.get());
+        // The small texture updates of a frame (a character's rectangle in a page of text) are submitted together, before the
+        // commands recorded after them reach the executor, and the executor waits for the copies before it runs any of those.
+        stack_->collectUploadSubmissions();
+        queue_->setBeforePublish([](void* self) {
+            auto& backend = *static_cast<RenderBackend*>(self);
+            if (!backend.stack_->submitCollectedUploads()) return;
+            backend.queue_->post([](void*, void* stack) { static_cast<TextureStack*>(stack)->awaitCollectedUploads(); }, backend.stack_.get());
+        }, this);
+    }
 
     int width = 0, height = 0;
     parts.device.GetBackBufferDimensions(width, height);
@@ -131,8 +141,16 @@ void RenderBackend::beginFrame(float frameTime) {
     if (!hasDevice()) return;
     toneMapping_->setFrameTime(frameTime);
     stack_->beginFrame();
+    if (stack_->takeHandlesToRelease()) releaseRemovedTextureHandles();
     if (mode_ == RenderMode::Immediate) render_->beginFrame();
     else queued_->recordBeginFrame();
+}
+
+// A removed texture is freed once the renderer has given its shader API handles back. The thread that binds does that: the render
+// thread between two buffers, where no draw of its own or of a parallel run reads the handles.
+void RenderBackend::releaseRemovedTextureHandles() {
+    if (mode_ == RenderMode::Immediate) stack_->releaseRemovedHandles();
+    else queue_->post([](void*, void* stack) { static_cast<TextureStack*>(stack)->releaseRemovedHandles(); }, stack_.get());
 }
 
 void RenderBackend::endFrame() {

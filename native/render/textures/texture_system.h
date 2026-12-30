@@ -35,10 +35,12 @@ public:
     ~TextureSystem();
 
     // ---- creating textures (game thread). Every one returns the texture with one reference.
-    // `name` is the path under materials/ without the extension; the same normalised name gives the same texture.
+    // `name` is the path under materials/ without the extension; the same normalised name gives the same texture, until that one
+    // is removed, or was only read ahead when files are mounted (noteMount): the name's file is then read anew. Any thread.
     Texture* loadFile(std::string_view name, std::string_view group);
     // Says what is wrong with the texture's file once its header is read. For a texture that is used, not one only read ahead.
     void tellMessages(Texture& texture) { tellMessages(texture, Used); }
+    // The texture the name gives now, null when there is none or it was removed.
     Texture* findLoaded(std::string_view name) const;
     Texture* createProcedural(std::string_view name, std::string_view group, uint32_t width, uint32_t height, ImageFormat format,
                               uint32_t flags);
@@ -51,6 +53,16 @@ public:
 
     void release(Texture* texture);                       // drops one reference; the texture stays until swept or removed
     void removeIfUnreferenced(Texture* texture);          // the DeleteIfUnreferenced rule
+    // Removes every texture nobody holds, as stock does when materials have been unloaded (0x57100). A removed texture is freed by a
+    // later frame, once its jobs have ended, the GPU is past the frames that drew with it and the renderer has given its handles back.
+    void removeUnused();
+    // The files a name gives may be other ones from now on (the game mounted or unmounted content).
+    void noteMount() { mountGeneration_.fetch_add(1, std::memory_order_relaxed); }
+    // True once after a texture was removed that the renderer still has handles of: the thread that binds is to give those of
+    // the removed textures back (Texture::removed, Texture::bindingReleased).
+    bool takeHandlesToRelease() {
+        return handlesToRelease_.load(std::memory_order_relaxed) && handlesToRelease_.exchange(false, std::memory_order_acq_rel);
+    }
     // Recreates the render targets whose size follows the back buffer.
     void onBackBufferResized(int width, int height);
 
@@ -67,6 +79,9 @@ public:
     // A new texture detail. Every loaded file texture whose first mip it changes is read again into a replacement, in the
     // background, while the texture keeps drawing what it holds; applyReplacements puts them in place.
     void setPicmip(int picmip);
+    // Reads the file of every loaded file texture `wanted` picks again, one that failed too, in the way setPicmip does: the texture
+    // draws what it holds until applyReplacements. The number picked.
+    size_t reread(const std::function<bool(const Texture&)>& wanted);
     // True when replacements were started and every one of them has finished streaming (game thread).
     bool replacementsReady() const;
     // Swaps each finished replacement into the texture it was read for. No thread may read the textures meanwhile: the caller
@@ -76,6 +91,15 @@ public:
     // Applies what was uploaded to `texture` so far, before the next frame does it, and waits for the copies that still run. The caller
     // holds the texture.
     void finishUploads(Texture& texture);
+    // Set once, before the first upload, by a renderer that calls submitCollected before it hands any draw to the thread that
+    // executes it, and has that thread call awaitCollected before it runs the draw: Texture::flushUploadsCollected then leaves
+    // its copies for that call. A draw recorded after an upload finds the copies on the GPU, or the wait has reached its limit.
+    void collectSubmissions() { collectsSubmissions_ = true; }
+    // Submits the collected copies; false when there were none, which is nearly free. True also for the first call after
+    // finishUploads submitted them in its place: they are still to be waited for. Any thread.
+    bool submitCollected();
+    // Returns once the copies of every submitCollected so far are on the GPU, or the wait has reached its limit. Any thread.
+    void awaitCollected();
     // Waits until no chain is running and every upload has been applied (tests, shutdown).
     bool waitForIdle(uint32_t timeoutMs);
 
@@ -123,6 +147,9 @@ private:
     std::function<void(gmod::ITexture*)> targetClear_;
     bool createStandIns();
     Texture* adopt(std::unique_ptr<Texture> texture);
+    // The texture the name gives now, with a reference more; null as findLoaded.
+    Texture* holdLoaded(std::string_view name);
+    void markDead(Texture& texture);
     void startChain(Texture& texture);
     void submitStep(Texture& texture, Step step, int mip);
     static void runJob(void* context);
@@ -136,6 +163,7 @@ private:
     void addPublication(Texture& texture, uint32_t firstMip, uint64_t fence);
     // Starts a replacement for every loaded file texture whose picmip or HDR type is no longer the current one (game thread).
     void rereadStale(const char* reason);
+    void startReplacement(Texture& target);
     // Whether the texture's half float pixels were read for another HDR type than the current one.
     bool staleHdr(const Texture& texture) const;
     uint32_t chooseBaseMip(const VtfInfo& info) const;
@@ -151,6 +179,8 @@ private:
     TextureSystemConfig config_;
     std::atomic<uint64_t> frame_{0};
     std::atomic<uint32_t> deadCount_{0};   // textures marked dead and not yet removed: the sweep runs only while there are any
+    std::atomic<bool> handlesToRelease_{false};   // a dead texture waits for the renderer's handles of it
+    std::atomic<uint32_t> mountGeneration_{1};    // counts noteMount
     std::atomic<bool> loading_{false};
     std::atomic<int> picmip_{0};
     bool frameIntegerHdr_ = false;         // game thread: the HDR type the last frame saw
@@ -163,6 +193,11 @@ private:
 
     std::mutex publicationMutex_;
     std::vector<Publication> publications_;
+    bool collectsSubmissions_ = false;
+    std::vector<Texture*> collected_;          // under publicationMutex_: textures whose copies wait for submitCollected
+    std::atomic<bool> hasCollected_{false};
+    std::atomic<uint64_t> collectedFence_{0};  // the uploader's fence value of the last submitCollected that had copies
+    std::atomic<bool> collectedUnawaited_{false};   // finishUploads submitted collected copies; the next submitCollected says so
     std::mutex deferredMutex_;
     std::vector<Deferred> deferred_;
     std::atomic<uint64_t> frameBytes_{0};

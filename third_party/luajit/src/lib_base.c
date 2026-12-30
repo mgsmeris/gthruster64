@@ -364,6 +364,8 @@ LJLIB_ASM_(xpcall)		LJLIB_REC(.)
 
 /* -- Base library: load Lua code ----------------------------------------- */
 
+/* gthruster64: stock luaopen_base (35D90) has no file or string loaders. */
+#if !LUAJIT_GMOD
 static int load_aux(lua_State *L, int status, int envarg)
 {
   if (status == LUA_OK) {
@@ -460,6 +462,7 @@ LJLIB_CF(dofile)
   lua_call(L, 0, LUA_MULTRET);
   return (int)(L->top - L->base) - 1;
 }
+#endif
 
 /* -- Base library: GC control -------------------------------------------- */
 
@@ -722,14 +725,6 @@ LUALIB_API int luaopen_base(lua_State *L)
   lua_pushliteral(L, LUA_VERSION);  /* top-3. */
   newproxy_weaktable(L);  /* top-2. */
   LJ_LIB_REG(L, "_G", base);
-#if LUAJIT_GMOD
-  /* gthruster64: stock luaopen_base (35D90) has no file or string loaders. */
-  {
-    static const char *const drop[] = { "dofile", "load", "loadfile", "loadstring", NULL };
-    const char *const *k;
-    for (k = drop; *k; k++) { lua_pushnil(L); lua_setfield(L, -2, *k); }
-  }
-#endif
   LJ_LIB_REG(L, LUA_COLIBNAME, coroutine);
   return 2;
 }

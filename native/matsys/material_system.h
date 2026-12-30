@@ -114,6 +114,10 @@ private:
     ShaderDeviceInfo_t deviceInfo(const MaterialSystem_Config_t& config) const;
     RenderMode renderMode() const;
     void forEachMaterial(void (*action)(Material&, void*), void* context);
+    // The end of both uncache calls: the textures nobody holds are removed (TextureStack::removeUnused).
+    void removeUnusedTextures();
+    // mat_reloadtexture: the loaded textures whose name contains `substring` are read again from their files.
+    void reloadTexturesNamed(const char* substring);
 
     CreateInterfaceFn appFactory_ = nullptr;
     CreateInterfaceFn fileSystemFactory_ = nullptr;

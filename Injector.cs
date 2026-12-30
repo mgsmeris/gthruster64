@@ -40,7 +40,7 @@ static class Injector
         GcSites.Write(AppContext.BaseDirectory);
         var dll = BuildCopy();
         if (IsLoaded(p, dll)) { Console.WriteLine("in-game module: this build is already loaded"); return true; }
-        var h = OpenProcess(0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0400, false, p.Id);
+        var h = OpenProcess(0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0400 | 0x00100000 /* SYNCHRONIZE */, false, p.Id);
         if (h == IntPtr.Zero) { Console.WriteLine($"in-game module: OpenProcess failed ({Marshal.GetLastWin32Error()})"); return false; }
         try
         {
@@ -55,20 +55,26 @@ static class Injector
     static bool LoadInto(IntPtr h, string dll)
     {
         var path = Encoding.Unicode.GetBytes(dll + "\0");
+        var mem = VirtualAllocEx(h, IntPtr.Zero, (IntPtr)path.Length, 0x3000, 0x04);
+        if (mem == IntPtr.Zero || !WriteProcessMemory(h, mem, path, (IntPtr)path.Length, out _)) return false;
+        var loadLib = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW");
+        var t = CreateRemoteThread(h, IntPtr.Zero, IntPtr.Zero, loadLib, mem, 0, out _);
+        if (t == IntPtr.Zero) { Console.WriteLine($"in-game module: CreateRemoteThread failed ({Marshal.GetLastWin32Error()})"); return false; }
+        // In a process started suspended this thread also runs the loader's process initialisation (the exe's
+        // imports) before LoadLibraryW. It reads the path, so it is waited for as long as the process lives.
+        const uint Timeout = 0x102, ThreadEnded = 1;
+        IntPtr[] ends = [h, t];
+        var ended = WaitForMultipleObjects(ends.Length, ends, false, 30000);
+        if (ended == Timeout)
         {
-            var mem = VirtualAllocEx(h, IntPtr.Zero, (IntPtr)path.Length, 0x3000, 0x04);
-            if (mem == IntPtr.Zero || !WriteProcessMemory(h, mem, path, (IntPtr)path.Length, out _)) return false;
-            var loadLib = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW");
-            var t = CreateRemoteThread(h, IntPtr.Zero, IntPtr.Zero, loadLib, mem, 0, out _);
-            if (t == IntPtr.Zero) { Console.WriteLine($"in-game module: CreateRemoteThread failed ({Marshal.GetLastWin32Error()})"); return false; }
-            // in a process started suspended this thread also runs the loader's process
-            // initialisation (the exe's imports) before LoadLibraryW
-            WaitForSingleObject(t, 30000);
-            GetExitCodeThread(t, out var code);
-            CloseHandle(t);
-            VirtualFreeEx(h, mem, IntPtr.Zero, 0x8000);
-            return code != 0; // the low 32 bits of the HMODULE
+            Console.WriteLine("in-game module: still loading after 30 s, waiting for it");
+            ended = WaitForMultipleObjects(ends.Length, ends, false, -1);
         }
+        uint code = 0; // the low 32 bits of the HMODULE
+        bool loaded = ended == ThreadEnded && GetExitCodeThread(t, out code) && code != 0;
+        CloseHandle(t);
+        VirtualFreeEx(h, mem, IntPtr.Zero, 0x8000);
+        return loaded;
     }
 
     /// <summary>Folder of the Garry's Mod install: Steam's library folders, then the default.</summary>
@@ -94,7 +100,10 @@ static class Injector
     }
 
     /// <summary>
-    /// Starts the game with the module loaded before any game code runs: the process is
+    /// Starts the game with the module loaded before any game code runs. A release does it
+    /// through the launcher beside it, which checks the files and the game build (safe mode). The
+    /// developer folder, where build.cmd puts a launcher too, has no list of tested builds: that
+    /// launcher would start every game in safe mode, so the tool starts the game itself. The process is
     /// created suspended, the module is loaded into it, then its main thread starts. This is
     /// what lua_vm=1 needs (the VM swap goes in when lua_shared.dll loads, before GMod creates
     /// a Lua state). Steam must be running; steam_appid.txt in the game folder keeps the game
@@ -106,6 +115,9 @@ static class Injector
         if (!File.Exists(DllPath)) { Console.WriteLine($"in-game module: {DllPath} not built"); return 2; }
         var dir = GameDir();
         if (dir == null) { Console.WriteLine("Garry's Mod (gmod_win64.exe) not found in the Steam library folders."); return 2; }
+        var launcher = Path.Combine(AppContext.BaseDirectory, "gthruster64-launcher.exe");
+        if (File.Exists(launcher) && File.Exists(Path.Combine(AppContext.BaseDirectory, "tested-builds.txt")))
+            return LaunchThroughLauncher(launcher, Path.Combine(dir, "gmod_win64.exe"), gameArgs);
         GcSites.Write(AppContext.BaseDirectory);
         var dll = BuildCopy();
         var exe = Path.Combine(dir, "gmod_win64.exe");
@@ -123,6 +135,17 @@ static class Injector
             return ok ? 0 : 2;
         }
         finally { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+
+    static int LaunchThroughLauncher(string launcher, string exe, IEnumerable<string> gameArgs)
+    {
+        var start = new ProcessStartInfo(launcher) { UseShellExecute = false, WorkingDirectory = AppContext.BaseDirectory };
+        start.ArgumentList.Add(exe);
+        foreach (var a in gameArgs) start.ArgumentList.Add(a);
+        start.Environment["GT64_LAUNCH"] = "on"; // no window and no overlay
+        using var started = Process.Start(start);
+        Console.WriteLine("the launcher starts Garry's Mod with the in-game module (logs: launcher.log, gthruster64-dll.log)");
+        return 0;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -157,7 +180,7 @@ static class Injector
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateRemoteThread(IntPtr h, IntPtr attr, IntPtr stack, IntPtr start, IntPtr param, int flags, out int tid);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr mod, string name);
-    [DllImport("kernel32.dll")] static extern int WaitForSingleObject(IntPtr h, int ms);
+    [DllImport("kernel32.dll")] static extern uint WaitForMultipleObjects(int count, IntPtr[] handles, bool all, int ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeThread(IntPtr h, out uint code);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
 }

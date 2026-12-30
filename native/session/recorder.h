@@ -68,6 +68,7 @@ struct LuaSource
     uint32_t (*frameRows)(luacost::Row* out, uint32_t capacity);
     uint32_t (*snapshot)(luacost::Row* out, uint32_t capacity, bool resetWorst);
     uint32_t (*generation)();
+    void (*rest)(bool resting);     // game thread: no session can take its samples for now (the menu), or it can again; may be null
 };
 
 struct RenderSource
@@ -86,7 +87,8 @@ struct Settings
     LuaSource lua{};                // all null: no Lua rows
     bool (*inFront)() = nullptr;    // worker: whether the game's window has the focus
     // Sampler: up to `capacity` return addresses of a thread, innermost first, stopping it only while its stack is copied.
-    int (*stackOf)(void* thread, uint64_t* out, int capacity) = nullptr;
+    // `stoppedTicks`: how long it stood still, from before it was suspended until after it was resumed.
+    int (*stackOf)(void* thread, uint64_t* out, int capacity, uint64_t* stoppedTicks) = nullptr;
     void (*log)(const char* fmt, ...) = nullptr;
     uint64_t folderLimit = 1ull << 30;
 };
@@ -138,10 +140,12 @@ void SetRenderer(Recorder& r, const RenderSource& source);
 void Mark(Recorder& r);
 // Any thread, also from an exception handler: writes what there is soon, for a game that may be about to end.
 void HurryUp(Recorder& r);
-// How long the sampler has held the game's threads so far, __rdtsc ticks. Any thread.
+// How long the sampler has kept the game thread stopped so far, __rdtsc ticks. Any thread.
 uint64_t StoppedTicks(const Recorder& r);
 // Whether a file is open. Any thread.
 bool Recording(const Recorder& r);
+// Whether a file could not be made or written: nothing more is recorded for this start of the game. Any thread.
+bool Failed(const Recorder& r);
 // DLL_PROCESS_DETACH at process exit, when every other thread is gone: writes the rest, unless the worker was stopped in the middle.
 void FinishAtExit(Recorder& r);
 }

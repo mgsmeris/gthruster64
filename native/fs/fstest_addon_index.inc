@@ -573,6 +573,7 @@ void compareMounts(const SubsystemContext& context, const AddonObjectView& ours)
     printf("  %zu workshop packs read (%zu refused by the stock whitelist)\n", real, realRefused);
     expectEqual(realDifferent, size_t{0}, "Index: the workshop packs of the game folder are accepted and refused as the stock whitelist says");
 
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(folder, ignored);
 }

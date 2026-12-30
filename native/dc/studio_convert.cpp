@@ -124,9 +124,9 @@ void convertFlexData(std::vector<uint8_t>& image) {
 
 }   // namespace
 
-HeaderError buildStudioHeaderImage(const uint8_t* file, size_t fileSize, MdlHandle handle, std::vector<uint8_t>& image) {
+HeaderError buildStudioHeaderImage(std::vector<uint8_t>& image, MdlHandle handle) {
+    const size_t fileSize = image.size();
     if (fileSize < hdr::Size) return HeaderError::Truncated;
-    image.assign(file, file + fileSize);
     if (ByteView(image.data(), image.size()).u32(hdr::Id) != kStudioId) return HeaderError::NotAStudioFile;
 
     if (get32(image, hdr::Studiohdr2Index) == 0) {

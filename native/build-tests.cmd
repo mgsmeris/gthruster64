@@ -1,14 +1,19 @@
 @echo off
-rem Builds the offline tests: obj\selftest.exe, obj\d3dtest.exe, obj\shadertest.exe, obj\shadereq.exe, obj\d12test.exe, obj\sa12test.exe, obj\sa12dlltest.exe (needs build.cmd's obj\sa12\shaderapidx9.dll), obj\vcstest.exe, obj\launchertest.exe, obj\telemetrytest.exe, obj\profilertest.exe, obj\allocbench.exe, obj\coretest.exe, obj\engineframetest.exe, obj\posebufferstest.exe, obj\packetstest.exe, obj\lightmarkstest.exe, obj\weaponfieldstest.exe, obj\entitywalktest.exe, obj\farviewtest.exe, obj\videooptionstest.exe, obj\loadtest.exe, obj\redirecttest.exe, obj\propambienttest.exe, obj\memstattest.exe, obj\spawnmenutest.exe, obj\steamprogresstest.exe, obj\fontcachetest.exe, obj\propdrawtest.exe, obj\proprelighttest.exe and obj\luaccalltest.exe.
+rem Builds the offline tests into obj; run-tests.cmd runs them. Run build.cmd first: the tests load its DLLs.
+rem   build-tests.cmd          all of them, those of the DLLs' own build scripts included
+rem   build-tests.cmd nogame   without the scripts whose tests need the game (the GitHub build)
+if not "%~1"=="" if /i not "%~1"=="nogame" (echo usage: build-tests.cmd [nogame]& exit /b 1)
 setlocal
 call "%~dp0vcenv.cmd" || exit /b 1
 cd /d "%~dp0"
 if not exist obj mkdir obj
+call "%~dp0build-luajit.cmd" || exit /b 1
+call "%~dp0gen-tested-builds.cmd" || exit /b 1
+rem run-tests.cmd compares the programs and the sources with the time of this file: a build that stopped half way does not count
+>obj\tests.stamp echo build-tests.cmd || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /MT /Foobj\ selftest.cpp /Feobj\selftest.exe || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d3dtest.cpp /Feobj\d3dtest.exe user32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadertest.cpp /Feobj\shadertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ shadereq.cpp /Feobj\shadereq.exe || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ d12test.cpp /Feobj\d12test.exe || exit /b 1
 set SDK=..\sdk2013\mp\src
 set SA=/nologo /O2 /EHsc /std:c++17 /W3 /wd4267 /MT /DNDEBUG /DWIN32 /D_WIN32 /DPLATFORM_64BITS /DCOMPILER_MSVC /DCOMPILER_MSVC64 /D_WINDOWS /Isa12\gmod /Isdkfix /I%SDK%\public /I%SDK%\public\tier0 /I%SDK%\public\tier1 /I%SDK%\common /I%SDK%\materialsystem
 cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %SDK%\utils\lzma\C\LzmaDec.c >nul || exit /b 1
@@ -43,10 +48,16 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ fontcachetest.cpp /Fe
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\proprelighttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessiontest.cpp session\recorder.cpp /Feobj\sessiontest.exe advapi32.lib user32.lib || exit /b 1
 rem luaccalltest and weaponfieldstest run on GMod's Lua VM and, with "newvm", on ours
-call "%~dp0build-luajit.cmd" || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ luaccalltest.cpp obj\luajit\src\lua51.lib /Feobj\luaccalltest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\weaponfieldstest.cpp obj\luajit\src\lua51.lib /Feobj\weaponfieldstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\luasessiontest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\luasessiontest.exe advapi32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\costtest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\costtest.exe advapi32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessionexample.cpp session\recorder.cpp /Feobj\sessionexample.exe advapi32.lib || exit /b 1
+rem the tests with a build script of their own
+for %%s in (conform msconform stream queue) do call "%~dp0build-%%s.cmd" testexe || (echo build-%%s.cmd failed & exit /b 1)
+if /i "%~1"=="nogame" goto tests_built
+for %%s in (fs dc sr draw matsystem matsys matsys-p7 lightmap matstream) do call "%~dp0build-%%s.cmd" testexe || (echo build-%%s.cmd failed & exit /b 1)
+for %%s in (textures vmdiff gcassert jitcov luacost) do call "%~dp0build-%%s.cmd" || (echo build-%%s.cmd failed & exit /b 1)
+:tests_built
 echo built tests
+exit /b 0

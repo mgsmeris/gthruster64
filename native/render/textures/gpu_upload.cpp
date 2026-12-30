@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace g64tex {
 namespace {
@@ -151,6 +152,16 @@ void GpuUploader::waitFor(uint64_t value) {
     if (fence_->GetCompletedValue() < value) fence_->SetEventOnCompletion(value, nullptr);   // a removed device completes everything
 }
 
+// Asks the fence again and again: a timed wait for its event ends on a tick of the system timer, which can be many times the limit.
+bool GpuUploader::waitFor(uint64_t value, std::chrono::steady_clock::duration limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!isComplete(value)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
 bool GpuUploader::copyBand(GpuTexture& texture, uint32_t mip, uint32_t slice, ImageFormat sourceFormat, const uint8_t* source,
                            uint32_t startRow, uint32_t rows, uint32_t startSlice, uint32_t slices) {
     const GpuTextureDesc& desc = texture.desc();
@@ -208,6 +219,40 @@ bool GpuUploader::uploadImage(GpuTexture& texture, uint32_t mip, uint32_t slice,
     const uint32_t perBand = static_cast<uint32_t>(std::min<uint64_t>(blockRows, bandLimit / pitch));
     for (uint32_t row = 0; row < blockRows; row += perBand)
         if (!copyBand(texture, mip, slice, sourceFormat, source, row, std::min(perBand, blockRows - row), 0, 1)) return false;
+    return true;
+}
+
+bool GpuUploader::uploadRegion(GpuTexture& texture, uint32_t mip, uint32_t slice, ImageFormat sourceFormat, const uint8_t* source, uint32_t x,
+                               uint32_t y, uint32_t width, uint32_t height) {
+    const GpuTextureDesc& desc = texture.desc();
+    const GpuFormat& plan = desc.format;
+    if (plan.blockSize != 1 || desc.depth > 1) return false;
+    const uint64_t pitch = alignUp(GpuRowBytes(plan, width), kRowPitchAlignment);
+    const size_t sourcePixelBytes = GetFormatInfo(sourceFormat)->bytes;
+    const size_t sourceRowBytes = size_t{MipDimension(desc.width, mip)} * sourcePixelBytes;
+
+    Reservation reservation;
+    if (!reserve(pitch * height, reservation)) return false;
+    // Row by row: the rows of the rectangle are a whole mip's row apart in the source.
+    for (uint32_t row = 0; row < height; row++)
+        ConvertToGpu(sourceFormat, plan, source + (size_t{y} + row) * sourceRowBytes + size_t{x} * sourcePixelBytes, width, 1, 1,
+                     reservation.cpu + row * pitch, static_cast<size_t>(pitch), static_cast<size_t>(pitch));
+
+    PendingCopy copy;
+    copy.destination = texture.resource();
+    copy.subresource = texture.subresource(mip, slice);
+    copy.x = x;
+    copy.y = y;
+    copy.z = 0;
+    copy.source.Offset = reservation.offset;
+    copy.source.Footprint.Format = plan.resource;
+    copy.source.Footprint.Width = width;
+    copy.source.Footprint.Height = height;
+    copy.source.Footprint.Depth = 1;
+    copy.source.Footprint.RowPitch = static_cast<UINT>(pitch);
+    copy.reservationStart = reservation.virtualStart;
+    queueCopy(std::move(copy));
+    uploadedBytes_.fetch_add(pitch * height, std::memory_order_relaxed);
     return true;
 }
 

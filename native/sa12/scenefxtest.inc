@@ -260,6 +260,68 @@ static void SceneEffectTriggerTests(IShaderAPI* api, IShaderDevice* dev, Setup s
     Check(errs == 0, "D3D12 validation layer: no errors with the scene passes in the draw path", d);
 }
 
+extern "C" void Sa12WorldBegins(bool mainWorld);
+extern "C" bool Sa12SceneEndPending();
+
+// A script's two-dimensional draw inside the main view (cam.Start2D in a hook after the opaque pass) is not the interface: the scene
+// goes on to the end of the view model's pass, which narrows the depth range and restores it. A main view without that pass ends its
+// scene when the frame is presented, and the view after it ends at its first two-dimensional draw. Called once a viewport has been set
+// (the tests of the render scale set one): it is put back at the end.
+template<class Setup, class Draw>
+static void MainViewSceneEndTests(IShaderAPI* api, IShaderDevice* dev, Setup setup, Draw draw)
+{
+    printf("scene effects: two-dimensional draws inside the main view\n");
+    char d[200], first[300];
+    int keepW = 0, keepH = 0; dev->GetBackBufferDimensions(keepW, keepH);
+    ShaderViewport_t keepViewport; api->GetViewports(&keepViewport, 1);
+    uint64_t occlusion = 0, tonemap = 0; bool readable = false, hdr = false;
+    auto passes = [&] { Sa12SceneEffectStats(&occlusion, &tonemap, &readable, &hdr); return occlusion; };
+    auto sceneView = [&] { api->MatrixMode(MATERIAL_PROJECTION); api->LoadIdentity(); api->PerspectiveX(75, 800.0 / 600, 7, 28378); api->MatrixMode(MATERIAL_VIEW); api->LoadIdentity(); };
+    auto depthRange = [&](float zFar) { ShaderViewport_t v; v.Init(0, 0, 1024, 768, 0.0f, zFar); api->SetViewports(1, &v); };
+    SetQuality(false, false, false, true, false, true);
+    ResizeBackBuffer(api, dev, 1024, 768);
+    depthRange(1.0f);
+
+    // A frame: the main view's world, the script's draw, more of the scene, the view model's pass or none, then the interface.
+    // The passes run so far in the frame: after the script's draw, after the interface's, and once the frame is presented.
+    // pending: whether the scene's end was reported as due with the next interface draw, after the script's draw and after the view.
+    struct Ends { uint64_t atScript, atInterface, atPresent; bool pendingInside, pendingAfterView; };
+    auto frame = [&](bool viewModelPass)
+    {
+        const uint64_t start = passes();
+        Ends e;
+        setup(); sceneView(); Sa12WorldBegins(true); draw();
+        setup(); draw();
+        e.atScript = passes() - start;
+        e.pendingInside = Sa12SceneEndPending();
+        sceneView(); draw();
+        if (viewModelPass) { depthRange(0.1f); depthRange(1.0f); }
+        e.pendingAfterView = Sa12SceneEndPending();
+        setup(); draw();
+        e.atInterface = passes() - start;
+        dev->Present();
+        e.atPresent = passes() - start;
+        return e;
+    };
+    auto text = [&](const Ends& e) { snprintf(d, sizeof d, "%llu, %llu, %llu passes", (unsigned long long)e.atScript, (unsigned long long)e.atInterface, (unsigned long long)e.atPresent); return d; };
+    Ends e = frame(true);
+    Check(e.atScript == 0 && e.atInterface == 1 && e.atPresent == 1, "a two-dimensional draw inside the main view does not end the scene; the interface after the view model's pass does", text(e));
+    Check(!e.pendingInside && e.pendingAfterView && !Sa12SceneEndPending(), "the scene's end is due once the main view is over, not inside it and not after it has come");
+    e = frame(false);
+    Check(e.atScript == 0 && e.atInterface == 0 && e.atPresent == 1, "a main view without the view model's pass ends its scene when the frame is presented", text(e));
+    e = frame(true);
+    Check(e.atScript == 1 && e.atInterface == 1 && e.atPresent == 1, "  and the view after it ends at its first two-dimensional draw", text(e));
+    e = frame(true);
+    Check(e.atScript == 0 && e.atInterface == 1 && e.atPresent == 1, "  until a view had the pass again", text(e));
+
+    SetQuality(false, false, false);
+    ResizeBackBuffer(api, dev, keepW, keepH);
+    api->SetViewports(1, &keepViewport);
+    int errs = Sa12DebugErrors(first, sizeof first);
+    snprintf(d, sizeof d, "%d messages%s%s", errs, errs > 0 ? ": " : "", errs > 0 ? first : "");
+    Check(errs == 0, "D3D12 validation layer: no errors with two-dimensional draws inside the main view", d);
+}
+
 // gfx_soft_shadows in the translator: a pixel shader with a depth-compare sampler gets the filter only when
 // the option is on, and its cache key differs only then.
 static void SoftShadowTranslationTests()

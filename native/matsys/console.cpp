@@ -80,6 +80,7 @@ MaterialConsole::MaterialConsole(ConsoleHost& host) : host_(host) {
         spec.max = row.max;
         spec.changeCallback = changeCallbackFor(row.onChange);
         conVars_.push_back(std::make_unique<ConVar>(spec));
+        byName_.emplace(conVars_.back()->GetName(), conVars_.back().get());
     }
     for (const CommandRow& row : kCommandRows) {
         handlers_.push_back(std::make_unique<CommandHandler>(*this, row.action));
@@ -138,9 +139,8 @@ void MaterialConsole::unregisterAll() {
 }
 
 ConVar* MaterialConsole::find(std::string_view name) const {
-    for (const auto& var : conVars_)
-        if (name == var->GetName()) return var.get();
-    return nullptr;
+    const auto found = byName_.find(name);
+    return found == byName_.end() ? nullptr : found->second;
 }
 
 void MaterialConsole::say(const char* format, ...) {
@@ -211,17 +211,13 @@ void MaterialConsole::runTextureLodSync(const CCommandLayout& command) {
         say(kUsageTextureLodSync);
         return;
     }
+    // Stock resets or saves the run-time LOD overrides of the texture list. There are none here (ITexture::ForceLODOverride is not
+    // served), so neither is done, and the answer says so.
     const char* subcommand = command.argv[1];
-    say("mat_texture_list_txlod_sync %s...\n", subcommand);
-    if (equalsIgnoreCase(subcommand, "reset")) {
-        host_.resetTextureLodOverrides();
-        say("mat_texture_list_txlod_sync reset : completed.\n");
-    } else if (equalsIgnoreCase(subcommand, "save")) {
-        host_.saveTextureLodOverrides();
-        say("mat_texture_list_txlod_sync save : completed.\n");
-    } else {
+    if (equalsIgnoreCase(subcommand, "reset") || equalsIgnoreCase(subcommand, "save"))
+        say("mat_texture_list_txlod_sync %s : texture LOD overrides are not supported.\n", subcommand);
+    else
         say(kUsageTextureLodSync);
-    }
 }
 
 // ---- dxsupport
@@ -247,6 +243,7 @@ void MaterialConsole::applyDxSupport(std::span<const DxSupportEntry> entries, bo
             spec.defaultValue = ownedStrings_.back().c_str();
             conVars_.push_back(std::make_unique<ConVar>(spec));
             var = conVars_.back().get();
+            byName_.emplace(var->GetName(), var);
             registerOne(var);
         }
         static_cast<IConVar*>(var)->SetValue(value.c_str());

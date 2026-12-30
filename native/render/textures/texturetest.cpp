@@ -1223,6 +1223,93 @@ void testMissingFile(Gpu& gpu) {
     std::printf("  both refused; the error stand-in is shown; a repeated name is shared\n");
 }
 
+// Stock destroys the textures nobody holds when it has unloaded materials, and reads a file again at the next use of its name.
+// A texture somebody holds stays what it is, also when files are mounted, until it is told to read its file again.
+void testLifetime(Gpu& gpu) {
+    std::printf("\n[K] removed, mounted and read again\n");
+    struct Gone final : Texture::Front {
+        bool gone = false;
+        void textureDestroyed() override { gone = true; }
+    } heldGone, unheldGone;
+    Rig rig(gpu);
+    SyntheticSpec spec;
+    spec.width = spec.height = 32;
+    spec.seed = 61;
+    const Synthetic first = buildSynthetic(spec);
+    spec.seed = 62;
+    const Synthetic second = buildSynthetic(spec);
+    for (const char* name : {"materials/life/held.vtf", "materials/life/unheld.vtf", "materials/life/kept.vtf"}) rig.memory.add(name, first.file);
+    if (!rig.start(rig.memory)) { check(false, "start"); return; }
+    TextureSystem& system = *rig.system;
+    constexpr int kFramesToFree = 8;   // more than a removed texture waits for the GPU's frames
+    const auto runFrames = [&](int count) {
+        uint64_t frame = system.frame();
+        for (int i = 0; i < count; i++) system.beginFrame(++frame);
+    };
+    Tally tally;
+
+    Texture* held = system.loadFile("life/held", "Textures");
+    Texture* unheld = system.loadFile("life/unheld", "Textures");
+    Texture* kept = system.loadFile("life/kept", "Textures");
+    check(settle(system, {held, unheld, kept}, 10000), "did not settle");
+    held->adoptFront(&heldGone);
+    unheld->adoptFront(&unheldGone);
+    system.release(unheld);
+    system.release(kept);
+    Texture* same = system.loadFile("life/unheld", "Textures");
+    check(same == unheld, "a name gave another texture though nothing was removed or mounted");
+    system.release(same);
+
+    // removed: gone from the names at once, freed some frames later, and never taken back
+    system.removeUnused();
+    check(unheld->removed() && kept->removed() && !held->removed(), "removeUnused did not remove just the textures nobody holds");
+    check(system.findLoaded("life/unheld") == nullptr && system.findLoaded("life/held") == held, "the names do not follow the removal");
+    Texture* anew = system.loadFile("life/unheld", "Textures");
+    check(anew != unheld, "a removed texture was taken back");
+    kept->addRef();   // through a pointer somebody kept without a reference
+    runFrames(kFramesToFree);
+    check(unheldGone.gone && !heldGone.gone, "the removed texture was not freed, or the held one was");
+    check(!kept->removed() && system.findLoaded("life/kept") == kept && kept->state() == TextureState::Full, "a removed texture that got a reference did not stay");
+    check(settle(system, {anew}, 10000) && anew->state() == TextureState::Full && system.findLoaded("life/unheld") == anew, "the name of a removed texture did not read its file again");
+    verifyTexture(gpu, *anew, expectFromSynthetic(first, spec), tally, "read anew");
+
+    // mounted: a failed texture nobody holds is read anew at its next use, a held one stays
+    Texture* missing = system.loadFile("life/late", "Textures");
+    Texture* heldMissing = system.loadFile("life/later", "Textures");
+    check(settle(system, {missing, heldMissing}, 10000) && missing->state() == TextureState::Failed && heldMissing->state() == TextureState::Failed, "a missing file did not fail");
+    system.release(missing);
+    rig.memory.add("materials/life/late.vtf", second.file);
+    rig.memory.add("materials/life/later.vtf", second.file);
+    Texture* stillMissing = system.loadFile("life/late", "Textures");
+    check(stillMissing == missing, "a failed texture was read again though nothing was mounted");
+    system.release(stillMissing);
+    system.noteMount();
+    Texture* mounted = system.loadFile("life/late", "Textures");
+    Texture* heldSame = system.loadFile("life/later", "Textures");
+    check(mounted != missing && heldSame == heldMissing, "a mount did not replace just the texture nobody holds");
+    system.release(heldSame);
+    check(settle(system, {mounted}, 10000) && mounted->state() == TextureState::Full, "the file that came with the mount was not read");
+    verifyTexture(gpu, *mounted, expectFromSynthetic(second, spec), tally, "after the mount");
+
+    // read again: a held texture takes its file as it is now, one that failed too
+    rig.memory.add("materials/life/held.vtf", second.file);
+    const size_t picked = system.reread([&](const Texture& texture) { return &texture == held || &texture == heldMissing; });
+    check(picked == 2 && held->state() == TextureState::Full && heldMissing->state() == TextureState::Failed, "reread picked %llu textures, or changed one before its file was read",
+          static_cast<unsigned long long>(picked));
+    for (int i = 0; i < 5000 && !system.replacementsReady(); i++) {
+        runFrames(1);
+        Sleep(1);
+    }
+    check(system.replacementsReady(), "the files were not read again");
+    system.applyReplacements();
+    check(heldMissing->state() == TextureState::Full, "a failed texture stayed failed when its file was read again");
+    verifyTexture(gpu, *held, expectFromSynthetic(second, spec), tally, "read again");
+    verifyTexture(gpu, *heldMissing, expectFromSynthetic(second, spec), tally, "failed, then read again");
+    check(system.reread([](const Texture&) { return false; }) == 0, "reread picked a texture nobody asked for");
+    std::printf("  removed textures go and are read anew, held ones stay; a mount and a reread take the files as they are; %llu mips verified\n",
+                static_cast<unsigned long long>(tally.mips));
+}
+
 // The slots of ITexture, read from the vtable by index as client.dll's compiled calls do.
 template <class R, class... A>
 R callSlot(void* object, int slot, A... args) {
@@ -1397,9 +1484,89 @@ void testProceduralAndRenderTargets(Gpu& gpu) {
         const uint8_t* inside = raw.data() + (210u * 1024 + 110) * 4;
         const uint8_t* outside = raw.data() + (10u * 1024 + 10) * 4;
         check(inside[2] == 77 && outside[2] == kRuns - 1, "sub-rect: inside phase %d, outside phase %d", inside[2], outside[2]);
+        // every pixel of the rectangle and none beside it
+        const auto phaseAt = [&](int x, int y) { return raw[(static_cast<size_t>(y) * 1024 + static_cast<size_t>(x)) * 4 + 2]; };
+        bool edges = raw.size() == 1024u * 1024u * 4u;
+        for (int x = 100; x < 150 && edges; x++) edges = phaseAt(x, 200) == 77 && phaseAt(x, 239) == 77 && phaseAt(x, 199) == kRuns - 1 && phaseAt(x, 240) == kRuns - 1;
+        for (int y = 200; y < 240 && edges; y++) edges = phaseAt(100, y) == 77 && phaseAt(149, y) == 77 && phaseAt(99, y) == kRuns - 1 && phaseAt(150, y) == kRuns - 1;
+        check(edges, "sub-rect: the rectangle is not where it was asked for");
+        if (edges) {
+            const uint8_t* last = raw.data() + (239u * 1024 + 149) * 4;
+            check(last[0] == static_cast<uint8_t>(149 + 77) && last[1] == 239, "sub-rect: the last pixel holds %d,%d", last[0], last[1]);
+        }
     }
     front->SetTextureRegenerator(nullptr);
     check(gradient.released, "replacing a regenerator did not release it");
+
+    // a page of characters: the first rectangle takes the whole image along, the ones after it go up alone
+    if (Texture* page = system.createProcedural("page", "Procedural", 256, 256, ImageFormat::Bgra8888, VtfFlag::NoMip)) {
+        TextureFront* pageFront = TextureFront::of(system, page);
+        Gradient glyphs;
+        glyphs.phase = 9;
+        pageFront->SetTextureRegenerator(&glyphs);
+        const uint64_t before = rig.uploader.uploadedBytes();
+        gmod::Rect first = {16, 16, 8, 8};
+        pageFront->Download(&first, 0);
+        const uint64_t firstBytes = rig.uploader.uploadedBytes() - before;
+        gmod::Rect second = {32, 48, 8, 12};
+        pageFront->Download(&second, 0);
+        const uint64_t secondBytes = rig.uploader.uploadedBytes() - before - firstBytes;
+        check(firstBytes >= 256u * 256u * 4u && secondBytes > 0 && secondBytes <= 12u * 256u, "a page's first rectangle uploaded %llu bytes, its second %llu",
+              static_cast<unsigned long long>(firstBytes), static_cast<unsigned long long>(secondBytes));
+        rig.uploader.waitIdle();
+        system.pump();
+        std::vector<uint8_t> raw;
+        const bool read = readback(gpu, *page->view().gpu, 0, 0, raw) && raw.size() == 256u * 256u * 4u;
+        check(read && raw[(20u * 256 + 20) * 4 + 2] == 9 && raw[(59u * 256 + 39) * 4 + 2] == 9 && raw[(59u * 256 + 39) * 4 + 1] == 59 && raw[(60u * 256 + 39) * 4 + 2] == 0,
+              "a page's rectangles are not on the GPU");
+        pageFront->SetTextureRegenerator(nullptr);
+    } else {
+        check(false, "createProcedural of a page");
+    }
+
+    // collected submissions: the rectangles of a frame wait for one submission, and the texture counts as busy until then
+    {
+        Rig collecting(gpu);
+        if (!collecting.start(none)) { check(false, "start of the collecting system"); return; }
+        collecting.system->collectSubmissions();
+        Texture* page = collecting.system->createProcedural("page", "Procedural", 256, 256, ImageFormat::Bgra8888, VtfFlag::NoMip);
+        Texture* other = collecting.system->createProcedural("other", "Procedural", 64, 64, ImageFormat::Bgra8888, VtfFlag::NoMip);
+        check(page && other, "createProcedural in the collecting system");
+        if (!page || !other) return;
+        TextureFront* pageFront = TextureFront::of(*collecting.system, page);
+        Gradient glyphs;
+        glyphs.phase = 5;
+        pageFront->SetTextureRegenerator(&glyphs);
+        pageFront->Download(nullptr, 0);   // the whole image is submitted at once
+        check(collecting.system->waitForIdle(5000), "the whole image was not applied");
+        const uint64_t submitted = collecting.uploader.lastSubmitted();
+        glyphs.phase = 6;
+        for (int i = 0; i < 20; i++) {
+            gmod::Rect rect = {i * 10, 100, 8, 8};
+            pageFront->Download(&rect, 0);
+        }
+        check(collecting.uploader.lastSubmitted() == submitted, "20 rectangles were submitted one by one");
+        check(!other->swapContents(*page), "a texture with collected copies was swapped");
+        const bool hadCopies = collecting.system->submitCollected();
+        check(hadCopies && collecting.uploader.lastSubmitted() == submitted + 1, "the collected rectangles took %llu submissions",
+              static_cast<unsigned long long>(collecting.uploader.lastSubmitted() - submitted));
+        check(!collecting.system->submitCollected() && collecting.uploader.lastSubmitted() == submitted + 1, "a second call with nothing collected submitted again");
+        collecting.system->awaitCollected();
+        check(collecting.system->waitForIdle(5000), "the collected copies were not applied");
+        std::vector<uint8_t> raw;
+        const bool read = readback(gpu, *page->view().gpu, 0, 0, raw) && raw.size() == 256u * 256u * 4u;
+        bool same = read;
+        for (int i = 0; i < 20 && same; i++) same = raw[(104u * 256 + static_cast<size_t>(i) * 10 + 4) * 4 + 2] == 6 && raw[(104u * 256 + static_cast<size_t>(i) * 10 + 9) * 4 + 2] == 5;
+        check(same, "the collected rectangles are not on the GPU");
+        // a wait for one texture's uploads takes the collected ones along
+        glyphs.phase = 7;
+        gmod::Rect rect = {0, 200, 8, 8};
+        pageFront->Download(&rect, 0);
+        collecting.system->finishUploads(*page);
+        check(readback(gpu, *page->view().gpu, 0, 0, raw) && raw.size() == 256u * 256u * 4u && raw[(204u * 256 + 4) * 4 + 2] == 7, "finishUploads left a collected rectangle behind");
+        check(page->swapContents(*other) && other->swapContents(*page), "a texture whose copies were applied could not be swapped");
+        pageFront->SetTextureRegenerator(nullptr);
+    }
 
     // a texture from bits, restored by Download
     std::vector<uint8_t> bits;
@@ -1546,7 +1713,7 @@ int main(int argc, char** argv) {
     core->LogOpen(L"obj\\texturetest-core.log");
     bool skipCorpus = false;
     std::string only;
-    for (int i = 1; i < argc; i++) { if (std::strcmp(argv[i], "--no-corpus") == 0) skipCorpus = true;
+    for (int i = 1; i < argc; i++) { if (std::strcmp(argv[i], "--no-corpus") == 0 || std::strcmp(argv[i], "--no-game") == 0) skipCorpus = true;
         else if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7; }
     std::printf("texturetest\n");
     Corpus corpus;
@@ -1557,10 +1724,13 @@ int main(int argc, char** argv) {
     if (wanted('C')) testRangedReads(corpus);
     if (wanted('E')) testMalformed();
 
+    int adaptersTried = 0, adaptersRun = 0;
     for (bool warp : {true, false}) {
-        if (only.find("gpu") == std::string::npos && !only.empty() && only.find_first_of("ADFGHI") == std::string::npos) break;
+        if (only.find("gpu") == std::string::npos && !only.empty() && only.find_first_of("ADFGHIJK") == std::string::npos) break;
+        ++adaptersTried;
         Gpu gpu;
         if (!createGpu(warp, gpu)) { std::printf("\n== %s adapter: not available\n", warp ? "WARP" : "hardware"); continue; }
+        ++adaptersRun;
         std::printf("\n== %s: %ls (debug layer %s)\n", warp ? "WARP" : "hardware", gpu.name.c_str(), gpu.debugLayer ? "on" : "off");
         if (wanted('A')) { testFronts(gpu); reportDebugMessages(gpu, "front tests"); }
         if (wanted('D')) { testSyntheticFormats(gpu); reportDebugMessages(gpu, "synthetic formats"); }
@@ -1568,10 +1738,24 @@ int main(int argc, char** argv) {
         if (wanted('G')) { testStreaming(gpu); reportDebugMessages(gpu, "streaming"); }
         if (wanted('I')) testMissingFile(gpu);
         if (wanted('J')) testIntegerHdr(gpu);
+        if (wanted('K')) { testLifetime(gpu); reportDebugMessages(gpu, "removal and rereads"); }
         if (wanted('H')) { testProceduralAndRenderTargets(gpu); reportDebugMessages(gpu, "render targets"); }
         if (warp && !only.empty() && only.find("hw") == std::string::npos) break;
     }
     core->LogFlush();
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
-    return g_failures ? 1 : 0;
+    // A run that left out what it is for must not pass for a full one: the sections over the game's files without the game, unless
+    // the caller asked for that, and the adapter sections without any adapter. One adapter of the two is enough, and the other is
+    // named as skipped.
+    constexpr int kExitSkipped = 3;
+    const bool corpusSkipped = !corpus.available && (wanted('B') || wanted('C') || (wanted('F') && adaptersRun > 0));
+    const bool noAdapter = adaptersTried > 0 && adaptersRun == 0;
+    if (corpusSkipped && skipCorpus) std::printf("the sections over the game's files were left out as asked: skipped\n");
+    if (adaptersRun > 0 && adaptersRun < adaptersTried) std::printf("%d of %d adapters ran, the sections of the other were skipped\n", adaptersRun, adaptersTried);
+    if (g_failures) return 1;
+    if ((corpusSkipped && !skipCorpus) || noAdapter) {
+        std::printf("%s: exit code %d\n", noAdapter ? "no graphics adapter was available" : "the game's files were not found", kExitSkipped);
+        return kExitSkipped;
+    }
+    return 0;
 }

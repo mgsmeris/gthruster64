@@ -214,7 +214,13 @@ static int debug_getupvalue(lua_State *L, int get)
 {
   int32_t n = lj_lib_checkint(L, 2);
   const char *name;
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's debug.getupvalue and setupvalue give nothing for a C or
+  ** built-in function (lua_shared 39856, 398E3), after both argument checks. */
+  if (!isluafunc(lj_lib_checkfunc(L, 1))) return 0;
+#else
   lj_lib_checkfunc(L, 1);
+#endif
   name = get ? lua_getupvalue(L, 1, n) : lua_setupvalue(L, 1, n);
   if (name) {
     lua_pushstring(L, name);
@@ -240,7 +246,13 @@ LJLIB_CF(debug_setupvalue)
 LJLIB_CF(debug_upvalueid)
 {
   GCfunc *fn = lj_lib_checkfunc(L, 1);
-  int32_t n = lj_lib_checkint(L, 2) - 1;
+  int32_t n;
+#if LUAJIT_GMOD
+  /* gthruster64: GMod's debug.upvalueid gives nothing for a C or built-in
+  ** function, before it looks at the index (lua_shared 3994A). */
+  if (!isluafunc(fn)) return 0;
+#endif
+  n = lj_lib_checkint(L, 2) - 1;
   if ((uint32_t)n >= fn->l.nupvalues)
     lj_err_arg(L, 2, LJ_ERR_IDXRNG);
   lua_pushlightuserdata(L, isluafunc(fn) ? (void *)gcref(fn->l.uvptr[n]) :

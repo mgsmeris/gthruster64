@@ -363,6 +363,46 @@ void testPrefetchBeforeMount(ShaderSystem& shaders) {
     }
 }
 
+// Stock reads the .vmt each time it makes a material's variables (0x112A4): a material that was uncached is what its file says at
+// its next use, and one that kept its variables is not read again.
+void testUncachedMaterialsReadAgain(ShaderSystem& shaders) {
+    std::printf("uncached materials\n");
+    const std::string path = "materials/made/plain.vmt", name = nameOfFile(path);
+    const std::string edited = "\"UnlitGeneric\"\n{\n\"$alpha\" \".25\"\n}\n";
+    const auto fresh = [&](const std::string& text) {
+        MemoryFiles files({{path, text}});
+        MaterialDict dict(files, shaders.catalog());
+        dict.setShaderRuntime(&shaders);
+        return described(dict.find(name, "Other textures", true));
+    };
+    const std::string before = fresh(madeMaterials().at(path)), after = fresh(edited);
+    for (const bool streaming : {false, true}) {
+        const std::string mode = streaming ? "loaded by the workers" : "loaded by the caller";
+        MemoryFiles files(madeMaterials());
+        MaterialDict dict(files, shaders.catalog());
+        if (streaming) dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&shaders);
+        Material* material = dict.find(name, "Other textures", true);
+        check(described(material) == before, "a material is what its file says", mode);
+        const int reads = files.reads(path);
+        files.replace(path, edited);
+        check(described(material) == before && files.reads(path) == reads, "a loaded material does not read its file again", mode);
+        material->Uncache(true);
+        check(described(material) == before && files.reads(path) == reads, "nor does one that was uncached with its variables kept", mode);
+        material->Uncache(false);
+        check(described(material) == after && files.reads(path) == reads + 1, "a material that was uncached reads its file again, once", mode);
+        files.replace(path, madeMaterials().at(path));
+        material->Refresh();
+        check(described(material) == before, "Refresh reads the file as it is then", mode);
+        bool found = false;
+        material->Uncache(false);
+        files.replace(path, edited);
+        g64ms::IMaterialVar* alpha = material->FindVar("$alpha", &found, false);
+        check(found && alpha && alpha->GetFloatValueInternal() == 0.25f, "a variable asked of an uncached material comes from the file as it is then", mode);
+        check(described(material) == after, "and the material that is then loaded is the file's", mode);
+    }
+}
+
 // Prefetches from two threads while the game thread finds, uncaches and destroys the same materials, and then closes the dictionary.
 void testPrefetchRaces(ShaderSystem& shaders) {
     constexpr int kCopies = 12, kSteps = 40000;
@@ -865,6 +905,7 @@ int main(int argc, char** argv) {
 
     testPrefetchedMaterials(shaders);
     testPrefetchBeforeMount(shaders);
+    testUncachedMaterialsReadAgain(shaders);
     testPrefetchRaces(shaders);
 
     stack->releaseUnusedHandles();

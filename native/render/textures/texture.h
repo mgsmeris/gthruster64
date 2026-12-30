@@ -102,7 +102,17 @@ public:
     bool markBound(uint64_t frame) { return lastBoundFrame_.exchange(frame, std::memory_order_relaxed) != frame; }
     // Whether the renderer has yet to be asked for its handles of this texture: true for the first asker, until they are given back.
     bool askBinding() { return !bindingAsked_.load(std::memory_order_relaxed) && !bindingAsked_.exchange(true, std::memory_order_relaxed); }
-    void bindingReleased() { bindingAsked_.store(false, std::memory_order_relaxed); }
+    // The renderer has handles of the texture from bindingMade until bindingReleased, both called by the thread that binds. They are
+    // no reference: a texture nobody holds is removed all the same, but it is freed only once they are given back.
+    void bindingMade() { bindingHeld_.store(true, std::memory_order_release); }
+    void bindingReleased() {
+        bindingAsked_.store(false, std::memory_order_relaxed);
+        bindingHeld_.store(false, std::memory_order_release);
+    }
+    bool hasBinding() const { return bindingHeld_.load(std::memory_order_acquire); }
+    // Marked for removal: nobody held it when it was asked to go, or when the unused textures were removed. A lookup by name
+    // does not find it any more.
+    bool removed() const { return dead_.load(std::memory_order_acquire); }
 
     // The thumbnail, bilinear as the game's samples it: color receives r, g, b in 0..1.
     // A texture without a thumbnail answers yellow (255, 255, 0), as the game's does.
@@ -118,8 +128,15 @@ public:
     // Copies mip `mip` of `frame`/`face` (in `format`, as the VTF stores it) to the GPU texture. Call
     // flushUploads() after the last one.
     bool uploadImage(uint32_t mip, uint32_t frame, uint32_t face, ImageFormat format, const uint8_t* bytes);
+    // A rectangle of a texture that is one image (no mips, one frame), which lies inside it; `bytes` is still the whole image.
+    // False before the whole image went up once, which defines the pixels around the rectangle, and where only a whole image
+    // can go up (GpuUploader::uploadRegion).
+    bool uploadRegion(ImageFormat format, const uint8_t* bytes, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
     // Submits the copies; the new contents become visible when the GPU has run them.
     void flushUploads();
+    // The same, but where the system collects submissions (TextureSystem::collectSubmissions) the copies wait for the next
+    // submitCollected: many small updates of a frame then cost one submission.
+    void flushUploadsCollected();
     // Bits given at creation (CreateTextureFromBits), kept so that Download() can restore them.
     const std::vector<uint8_t>& retainedBits() const { return retainedBits_; }
 
@@ -188,6 +205,7 @@ private:
     RenderTargetDesc renderTarget_;
     std::unique_ptr<ByteSource> source_;    // open while the streaming chain runs
     bool integerHdr_ = false;               // read while HDR was the integer kind: half float pixels are held at a sixteenth
+    uint32_t mountGeneration_ = 0;          // TextureSystem::mountGeneration_ when the file was opened
 
     std::atomic<TextureState> state_{TextureState::New};
     std::atomic<bool> headerReady_{false};
@@ -196,13 +214,16 @@ private:
     std::deque<Residency> residencyHistory_;   // residency_ points into it; entries live as long as the texture
     std::atomic<uint64_t> lastBoundFrame_{0};
     std::atomic<bool> bindingAsked_{false};
+    std::atomic<bool> bindingHeld_{false};
 
     G64Counter headerPending_ = {};
     std::atomic<int> pendingJobs_{0};
     std::atomic<int> pendingPublications_{0};
+    bool submissionCollected_ = false;      // under the system's publication mutex: listed for the next submitCollected
+    bool wholeUploaded_ = false;            // game thread: uploadImage gave the first image of the GPU texture it has now
     uint32_t nextMip_ = 0;                  // the next file mip the chain loads
     std::atomic<bool> dead_{false};         // removed from the system: jobs stop, the sweep deletes it
-    uint64_t deadFrame_ = 0;
+    std::atomic<uint64_t> deadFrame_{0};    // any thread that gives the last reference back may write it
     Job job_;
     std::atomic<Front*> front_{nullptr};
 };

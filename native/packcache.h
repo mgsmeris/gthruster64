@@ -14,7 +14,7 @@
 // An entry is found by the compressed bytes themselves (length and a 128-bit hash, seeded per
 // process), never by a name or an address, so a pack that was closed, replaced or rewritten
 // cannot return another file's contents. Only complete, successful results are kept.
-// Everything is freed when nothing was read for two minutes, or when another pack is opened.
+// Everything is freed each time nothing was read for two minutes, and when another pack is opened.
 #pragma once
 #include <windows.h>
 #include <intrin.h>
@@ -115,6 +115,7 @@ inline Table& Tab() { static Table& t = *new Table; return t; }        // in use
 struct Stats { std::atomic<uint64_t> hits, waits, misses, ahead, hitBytes, missTicks, hitTicks; };
 inline Stats g_stats;
 inline std::atomic<uint64_t> g_lastUse;              // GetTickCount64 of the last read
+inline std::atomic<uint64_t> g_idleMs{120000};       // nothing read for this long: the table is freed (the self test shortens it)
 
 inline void Clear()
 {
@@ -303,9 +304,16 @@ inline DWORD WINAPI Worker(LPVOID p)
         if (g_log && g_runId == r->id)
             g_log("pack cache: %.0f MB unpacked ahead in %llu ms (%zu compressed files in %s)", static_cast<double>(r->bytes) / 1048576.0,
                   static_cast<unsigned long long>(GetTickCount64() - r->start), r->jobs.size(), r->path.c_str());
-        // the last one stays to give the memory back
-        while (g_runId == r->id && GetTickCount64() - g_lastUse < 120000) Sleep(500);
-        if (g_runId == r->id) { Report(); Clear(); }
+        // The last one stays while this pack is the one being read and gives the memory back each time nothing was read for
+        // two minutes: files unpacked after that are kept again, and freed after the next two quiet minutes. The time of
+        // the last read is taken before the clock, so a read between the two cannot seem to lie in the future.
+        uint64_t freedAfter = 0;   // the last read before the table was freed
+        while (g_runId == r->id)
+        {
+            const uint64_t last = g_lastUse, now = GetTickCount64();
+            if (last != freedAfter && now > last && now - last >= g_idleMs) { Report(); Clear(); freedAfter = last; }
+            Sleep(500);
+        }
         delete r;
     }
     g_live--;

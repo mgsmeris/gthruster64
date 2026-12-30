@@ -6,6 +6,7 @@
 #include "obj/luajit/src/lj_gmodapi.h"
 #include <intrin.h>
 #include <algorithm>
+#include <atomic>
 
 namespace luacost
 {
@@ -102,6 +103,7 @@ struct RowData
     uint8_t lastAbort;
     Counting counting;               // CFunction only
     bool unnamed;                    // CFunction: gets its name at the end of the frame
+    bool namedByPlace;               // CFunction: no name was found, so it has its module and offset for one
     uint32_t mark;                   // the last sample that counted it
     uint64_t trialTicks;             // Counting::Trial
 };
@@ -261,6 +263,7 @@ struct State
 };
 State g_states[Realms];
 StateOfRealm g_stateOf = StateOfInterface;
+uint64_t g_namesReadMs;              // when the names of C functions were last read (ReadNames)
 
 void AddHookCall(State& s, uint32_t sid, int32_t line)
 {
@@ -295,6 +298,7 @@ Realm RealmOf(void* vm)
         if (!gmod_cost_attach(L)) break;
         g_states[i] = {};
         g_states[i].vm = vm;
+        g_namesReadMs = 0;           // its functions are others: the next one without a name has them read at once
         return static_cast<Realm>(i);
     }
     return Realm::Count;
@@ -307,7 +311,6 @@ constexpr uint32_t NameSlots = 32768;
 struct FunctionName { lua_CFunction f; const char* name; };
 FunctionName g_names[NameSlots];
 uint32_t g_nameCount;
-uint64_t g_namesReadMs;
 
 FunctionName& NameSlot(lua_CFunction f)
 {
@@ -361,6 +364,7 @@ void NameFunctions()
         if (!read && !NameSlot(f).f) { ReadNames(); read = true; }
         const char* name = NameSlot(f).name;
         r.name = name ? name : ModuleName(f);
+        r.namedByPlace = !name;
         r.unnamed = false;
         g_unnamed--;
     }
@@ -508,12 +512,19 @@ void OnSpan(void* vm, int what, uint64_t ticks, int done)
     Realm realm = RealmOf(vm);
     if (realm == Realm::Count) return;
     const bool collector = what == GMOD_COST_GC;
-    uint32_t row = FindRow(KeyOf(realm, collector ? Kind::Collector : Kind::Compiler, 0, 0), [&](RowData& r)
+    // the collector comes here with every step: its row is looked up once for as long as the rows stay
+    static struct { uint32_t generation, row; } known[Realms][2];
+    auto& k = known[static_cast<size_t>(realm)][collector];
+    if (k.generation != g_generation || k.row == NoRow)
     {
-        const char* name = collector ? "garbage collection" : "trace compiler";
-        r.name = Intern(name, strlen(name));
-    });
-    ChargeCall(row, ticks, ticks, ticks, done ? 1 : 0);
+        k.generation = g_generation;
+        k.row = FindRow(KeyOf(realm, collector ? Kind::Collector : Kind::Compiler, 0, 0), [&](RowData& r)
+        {
+            const char* name = collector ? "garbage collection" : "trace compiler";
+            r.name = Intern(name, strlen(name));
+        });
+    }
+    ChargeCall(k.row, ticks, ticks, ticks, done ? 1 : 0);
 }
 
 // One call of a counted C function. Counting costs about 30 ns, so cheap functions are left out.
@@ -736,6 +747,7 @@ bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
     if (gmod_cost_callid(L, nargs, &e.id))
     {
         const GmodCostId& id = e.id;
+        Kind kind = Kind::Hook;
         RowKey key;
         if (id.event)
         {
@@ -745,7 +757,7 @@ bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
         }
         else
         {
-            const Kind kind = id.udtype == TypePanel ? Kind::Panel : id.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
+            kind = id.udtype == TypePanel ? Kind::Panel : id.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
             key = KeyOf(realm, kind, id.line, id.cfunc ? reinterpret_cast<uint64_t>(id.cfunc) : id.sid);
         }
         RowSlot& known = SlotOf(key);
@@ -753,8 +765,10 @@ bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
         {
             e.row = known.next - 1;
             e.timing = &known;
-            const Kind kind = g_rows[e.row].kind;    // whether it is a timer's is not known from the site
+            // whether a call is a timer's is not known from the site, so the kinds that may be one get none
             if (known.usual && (kind == Kind::Hook || kind == Kind::Panel || kind == Kind::Entity)) LearnSite(L, nargs, e);
+            // the row's costs are written when the call ends: fetched now, they are there by then
+            _mm_prefetch(reinterpret_cast<const char*>(&g_now[e.row]), _MM_HINT_T0);
         }
         else e.row = NewRowOfCall(L, nargs, realm, key, id.event);
     }
@@ -831,7 +845,12 @@ bool OnGameThread() { return __readgsdword(0x48) == g_gameThread; }    // GetCur
 // Both take some microseconds before the game thread can be asked, longer than many functions run. So
 // nothing is decided before that: a look at the start would find the functions that follow a C function
 // too seldom.
-constexpr uint32_t IntervalUs = 2000, IntervalSuspendingUs = 8000;
+//
+// While the recorder rests (Rest) nothing is asked for: asking stops every processor of the game for
+// a moment, and nobody takes the samples then. The thread looks every RestingIntervalUs whether that
+// is over.
+constexpr uint32_t IntervalUs = 2000, IntervalSuspendingUs = 8000, RestingIntervalUs = 100000;
+std::atomic<bool> g_resting;
 using QueueUserAPC2Fn = BOOL(WINAPI*)(PAPCFUNC, HANDLE, ULONG_PTR, int);
 constexpr int ApcSpecialWithContext = 0x1 | 0x10000;    // QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | _CALLBACK_DATA_CONTEXT
 QueueUserAPC2Fn g_queueApc;
@@ -917,11 +936,13 @@ DWORD WINAPI TimerThread(void*)
     {
         // 0.5 to 1.5 intervals: a fixed one could fall in step with the frames
         random ^= random << 13; random ^= random >> 17; random ^= random << 5;
+        const bool resting = g_resting.load(std::memory_order_relaxed);
         LARGE_INTEGER due;
-        due.QuadPart = -10LL * (interval / 2 + random % interval);
+        due.QuadPart = -10LL * (resting ? RestingIntervalUs : interval / 2 + random % interval);
         SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
         if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) break;
-        if (gmod_cost_ctl.sending) continue;      // its time goes to the next
+        if (resting) { last = __rdtsc(); continue; }        // a rest is no pause of this thread that a sample would stand for
+        if (gmod_cost_ctl.sending) continue;                // its time goes to the next
         const uint64_t now = __rdtsc(), passed = now - last;
         last = now;
         usual = usual ? usual + (static_cast<int64_t>(passed) - static_cast<int64_t>(usual)) / 64 : passed;
@@ -960,6 +981,7 @@ Row Describe(uint32_t index, const Cost& c, double ns)
     out.realm = r.realm;
     out.counted = counted;
     out.lastAbort = r.lastAbort;
+    out.namedByPlace = r.namedByPlace;
     out.samples = c.samples;
     out.calls = counted ? c.calls : 0;
     out.inclusiveNs = toNs(c.inclusive);
@@ -1037,6 +1059,7 @@ bool Start()
     const GmodCostHooks hooks = { OnSample, OnSpan, OnCountedCall, OnClosed, OnAbort, OnEnded };
     gmod_cost_start(&hooks);
     g_on = true;
+    g_resting.store(false, std::memory_order_relaxed);
     g_frames = 0;
     if (g_route) g_route(true);
     LookAtStates();
@@ -1059,6 +1082,8 @@ void Stop()
 }
 
 bool On() { return g_on; }
+
+void Rest(bool resting) { g_resting.store(resting, std::memory_order_relaxed); }
 
 void EndFrame()
 {

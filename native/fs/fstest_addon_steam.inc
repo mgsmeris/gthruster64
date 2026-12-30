@@ -252,12 +252,12 @@ inline bool realFolderHoldsFilesTheTasksMove(const fs::path& install) {
 void compareAddonSteam(const SubsystemContext& context) {
     section("Addon workshop layer compared with the stock object (fake Steam)");
     if (realFolderHoldsFilesTheTasksMove(context.install)) {
-        printf("  skipped: the game folder holds addons the tasks would move or remove\n");
+        leaveOut(Needs::OptionalData, "the workshop tasks: the game folder holds addons they would move or remove");
         return;
     }
     const HMODULE steamModule = GetModuleHandleA("steam_api64.dll");
     if (!steamModule) {
-        printf("  skipped: steam_api64.dll is not loaded\n");
+        leaveOut(Needs::OptionalData, "the workshop tasks: steam_api64.dll is not loaded");
         return;
     }
 
@@ -438,7 +438,7 @@ void compareAddonSteam(const SubsystemContext& context) {
     for (const fs::directory_entry& entry : fs::directory_iterator(content, error))
         if (entry.path().filename().string().find("_legacy.bin") != std::string::npos) container = entry.path();
     if (container.empty()) {
-        printf("  skipped the legacy download: no installed legacy item in the workshop folder\n");
+        leaveOut(Needs::OptionalData, "the legacy download: no installed legacy item in the workshop folder");
     } else {
         world.items = {{777001, 7, "Legacy", 0, 4000, 1500000000, false}, {777002, 7, "Legacy", 0, 4000, 1500000000, false}};
         initialItems = world.items;
@@ -476,6 +476,7 @@ void compareAddonSteam(const SubsystemContext& context) {
         apis[index]->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "MOD");
         apis[index]->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
     }
+    closeCachedFolders();
     fs::remove_all(folder, error);
     steamWorld() = nullptr;
 }

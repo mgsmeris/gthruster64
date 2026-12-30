@@ -82,7 +82,7 @@ These are the biggest differences in the offline benchmarks, which run the origi
 
 ### Newer Lua VM
 
-Addons run on LuaJIT 2.1, which compiles loops over `pairs()` that the game's own version can only interpret. Memory cleanup is cut into steps of at most 0.25 ms, so it no longer shows up as a regular hitch.
+Addons run on LuaJIT 2.1, which compiles loops over `pairs()` that the game's own version can only interpret. Marking and sweeping memory run in steps of at most 0.25 ms. One step per collection cannot be cut; it took 2 to 5.5 ms in recorded sessions on a large server.
 
 </td>
 <td width="50%" valign="top">
@@ -204,7 +204,7 @@ To uninstall, close Steam and run `GarrysMod\gthruster64\uninstall.cmd`. It remo
 
 ### After a Garry's Mod update
 
-Each release is tied to the game version it was tested with. When the game changes, the launcher starts it in safe mode: every feature is off and the game runs normally until a matching release exists.
+Each release is tied to the game version it was tested with. When the game changes, the launcher starts it in safe mode until a matching release exists: nothing is installed in the game and the overlay stays closed. What remains is the log, with a line for each crash, freeze or fatal engine error.
 
 ## Settings
 
@@ -215,12 +215,12 @@ Press **Settings** in the launcher window. Every part has its own checkbox, and 
 | Setup | What to tick | For |
 |---|---|---|
 | **Recommended** | The defaults | Everyone. The game keeps its own renderer and DLLs |
-| **Everything** | Every box except **Reuse entity baselines** and **Extra log reports** | The setup in the charts above. Faster, but still has [open bugs](#known-problems) |
+| **Everything** | Every box except **Reuse entity baselines** and **Extra log reports** | Close to the setup in the charts above, which also had `shaderapi_occluded_props=1` and `shaderapi_instanced_props=1` in the options file and render distance step 1 in the video options. Faster, but still has [open bugs](#known-problems) |
 
 <details>
 <summary><b>All settings</b></summary>
 
-You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on and `0` is off. Changes apply at the next start. Settings marked † are new in 0.2.84: they pass the offline tests, but nobody has checked them in the game yet.
+You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on and `0` is off. Changes apply at the next start. Settings marked † are new in 0.2.84 or 0.2.85, and nobody has checked them in the game yet. Those of 0.2.84 pass the offline tests. Rows marked "file only" have no checkbox.
 
 **Lua**
 
@@ -229,6 +229,8 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | LuaJIT 2.1 | Runs Lua scripts on a newer LuaJIT | On | `lua_vm` |
 | Faster ents.GetAll and traces | Builds their result tables directly | On | `ents_getall`, `trace_results` |
 | Lighter script calls † | Polygons, traces and entity fields read in fewer steps | On | `lua_c_calls` |
+| Larger Lua compiler limits | More scripts stay compiled at once | On | `jit_limits`, `gc_udata_move` |
+| Type checks in compiled code † | Compiled Lua answers `isstring`, `istable` and three more itself; file only | Off | `jit_type_checks` |
 | Lua garbage collection thread | Second thread, needs LuaJIT 2.1 | Off | `gc_worker` |
 
 **Engine**
@@ -248,9 +250,10 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 
 | Setting | What it does | Default | Keys in the file |
 |---|---|:---:|---|
-| File caching | Maps you played load from memory | On | `lookup_cache`, `loading_readahead`, `pack_cache`, `lua_files_ahead` |
+| File caching | Maps you played load from memory. The first three keys work with the game's own file system only, the last with ours only | On | `lookup_cache`, `loading_readahead`, `pack_cache`, `lua_files_ahead` |
 | Smoother addon downloads † | No waiting for Steam during a download | On | `workshop_progress` |
-| Use our filesystem_stdio.dll | Our file system with background reads | Off | `mod_filesystem` |
+| Use our filesystem_stdio.dll | Our file system, with its own file caching and background reads | Off | `mod_filesystem` |
+| Faster file lookups † | Remembers which names are missing from a folder. Needs our filesystem_stdio.dll; other programs cannot rename or delete folders the game looked into while it runs, loose addons excepted; file only | On | `fs_lookup_cache` |
 | Use our datacache.dll | Needs the file system above | Off | `mod_datacache` |
 
 **Materials and textures**
@@ -262,6 +265,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Use our materialsystem.dll | Materials load on worker threads | Off | `mod_materialsystem` |
 | Faster text drawing | Font cache searches inline | Off | `vgui_glyph_lookup` |
 | Shorter freezes on new fonts † | Drawn text is kept when an addon makes a font | On | `vgui_font_cache` |
+| New fonts drawn ahead † | Text in addon fonts without hinting is drawn on another thread before it is shown | Off | `vgui_font_ahead` |
 | Smoother spawn menu | Model icons load over several frames | On | `spawn_menu` |
 
 **DirectX 12 renderer**
@@ -282,7 +286,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 
 | Setting | What it does | Default | Keys in the file |
 |---|---|:---:|---|
-| Faster model building | Less stutter when models spawn | On | `model_staging` |
+| Faster model building | Less stutter when models spawn; for the game's own studiorender.dll only | On | `model_staging` |
 | Face animation on the GPU | Flex on the graphics card; needs DirectX 12 | Off | `gfx_gpu_flex` |
 | Use our studiorender.dll | Needs our materialsystem.dll | Off | `mod_studiorender` |
 
@@ -290,9 +294,9 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 
 | Setting | What it does | Default | Keys in the file |
 |---|---|:---:|---|
-| Threaded animation | Bone setup on worker threads | On | `threaded_bones`, `pose_buffers` |
+| Threaded animation † | Bone setup on worker threads | On | `threaded_bones`, `pose_buffers` |
 | Lighter particle threading | Less waiting around the particle simulation | On | `particle_jobs` |
-| Faster animated materials | No draw state changes to see if a model is see-through | On | `translucency_proxies` |
+| Faster animated materials | No draw state changes to see if a model is see-through. Needs our materialsystem.dll; file only | On | `translucency_proxies` |
 | Faster traces and triggers | Searches for nearby entities skip empty space | On | `voxel_bitmap` |
 | Faster lighting | Lights out of view skipped, faster terrain shadows | On | `light_cache`, `light_styles`, `disp_shadows` |
 | Faster dynamic lights † | Their reach is searched in a compact copy of the map | On | `light_marks` |
@@ -302,7 +306,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Reuse entity baselines | Fewer allocations per server update | Off | `packet_baseline_blocks` |
 | Faster entity updates † | Less waiting for memory with many players and props | On | `client_value_history`, `client_nearest_player` |
 | Complete world and decals | Nothing left out in views with many surfaces | On | `full_batches` |
-| Faster static props | No work for props hidden behind buildings | On | `prop_pass` |
+| Faster static props | No work for props hidden behind buildings. Needs our studiorender.dll; file only | On | `prop_pass` |
 | Lighter addon mounts | Only models that changed are reloaded | Off | `model_refresh` |
 
 **Reports**
@@ -467,7 +471,7 @@ dotnet build gthruster64.csproj -c Release
 .\native\build.cmd
 ```
 
-Make a package in `release\`:
+Make a package in `release\`, once the tests below have passed:
 
 ```powershell
 .\native\package.cmd
@@ -483,23 +487,33 @@ Make a package in `release\`:
 
 Every package raises the number in [release-version.txt](release-version.txt). A push to `main` with a number that has no release yet makes GitHub [build and publish one](.github/workflows/release.yml), without debug files.
 
-`package.cmd` records the game installed on your PC as the tested version, which turns the features on for it. A copy goes to [native/tested-builds/](native/tested-builds/) and has to be committed, because GitHub builds with it.
+`package.cmd` stops unless the DLLs belong to the present sources and all tests passed with them. It records the game installed on your PC as the tested version, which turns the features on for it. After a Garry's Mod update it asks for `package.cmd newgame`. The copies in [native/tested-builds/](native/tested-builds/) have to be committed, because GitHub builds with them.
 
-The tests compare the game's own code with the rewrites and need Garry's Mod in the default Steam folder. The programs end up in `native\obj`.
+The tests compare the game's own code with the rewrites and need Garry's Mod in the default Steam folder. The programs end up in `native\obj`. Build everything first, then the tests, then run them:
+
+```powershell
+.\native\build.cmd
+```
 
 ```powershell
 .\native\build-tests.cmd
 ```
 
 ```powershell
-.\native\build-vmdiff.cmd
+.\native\run-tests.cmd
 ```
+
+`run-tests.cmd` prints PASS, FAIL or SKIPPED for each test and keeps each test's output in `native\obj\test-logs`. `run-tests.cmd selftest` runs one test.
+
+- `selftest` needs a list of call sites, which `bin\Release\net10.0-windows\gthruster64.exe gcsites` writes once.
+- `shadertest` and `shadereq` need `G64_SHADER_CORPUS` set to a folder made by `native\shadercorpus.py`. Without it they are skipped.
 
 | Test | Checks |
 |---|---|
 | `selftest` | Every engine patch: same results, clean removal, refusal on unknown code |
 | `vmdiff` | Our Lua VM against the game's |
 | `sa12test`, `drawtest` | The renderer, and parallel recording against one thread, pixel for pixel |
+| `srdrawtest` | Model drawing, inline against parallel recording |
 | `matsystemtest`, `srtest`, `fstest`, `dctest` | The engine DLLs through the game's own interfaces |
 
 </details>
@@ -518,6 +532,8 @@ The tests compare the game's own code with the rewrites and need Garry's Mod in 
 | [third_party/luajit/](third_party/luajit/) | LuaJIT 2.1 with the Garry's Mod changes |
 | [the repository root](gthruster64.csproj) | C# tool: overlay, benchmarks and reports |
 
+Comments in the code and in the options file name design notes under `docs/`. Those are working notes and are not part of the repository.
+
 </details>
 
 ### Contributing
@@ -528,7 +544,7 @@ Logs and measurements from other hardware and other servers help most. For code:
 
 - DirectX 12 and our DLLs are unfinished. If something looks wrong or crashes, turn off **DirectX 12** and the **Use our ... .dll** boxes first.
 - **Use our studiorender.dll** needs our material system. On its own, models are not drawn or the game closes.
-- With a very large interface on screen, hardly any draws go to the parallel workers.
+- Draws of the interface keep part of a frame off the parallel workers. In one session on a busy server, 19 to 36 % of the draws went to them.
 - The game has started itself again after closing a few times, without gThruster64. The cause is unknown.
 - Linux, macOS, the 32-bit game and dedicated servers are not supported.
 

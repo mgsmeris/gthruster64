@@ -60,6 +60,12 @@ public:
     void await(LoadTicket& ticket);
     // Takes back a job nobody has started, so that it never runs; waits for one that is running.
     void cancel(LoadTicket& ticket);
+    // Runs `function(context)` as a job nobody waits for, among the ahead-of-time work; on the calling thread without a core. The
+    // function may run after the caller's objects are gone: `context` is all it has.
+    void runDetached(LoadTicket::Function function, void* context) {
+        if (core_) core_->Submit(function, context, G64_STREAM, nullptr);
+        else function(context);
+    }
 
     // Holds every load job out of its function for as long as the lock is kept: returns once the running ones have ended, and
     // jobs that start meanwhile wait. For a change load jobs must not see half made: the texture library swapping a texture's

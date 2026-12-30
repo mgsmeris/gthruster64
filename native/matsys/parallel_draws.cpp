@@ -156,9 +156,13 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
     struct Stretch {
         bool begun = false;
         bool waiting = false;
+        bool sceneEndTaken = false;
         int cuts = 0;
     } stretch;
     size_t stretches = 0;
+    const auto drawsOf = [this](size_t from, size_t to) {
+        return std::accumulate(weights_.begin() + static_cast<ptrdiff_t>(from), weights_.begin() + static_cast<ptrdiff_t>(to), uint64_t{0});
+    };
     for (size_t i = 0; i < commands_.size();) {
         const int first = weightOf(commands_[i], true);
         if (first < 0) {
@@ -185,7 +189,22 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
                 stretch.waiting = wait > 0;
                 if (stretch.waiting) --wait;
             }
-            if (!stretch.waiting && stretch.cuts < kMaxCutsPerStretch) outcome = runParallel(i, end, draws);
+            if (!stretch.waiting && stretch.cuts < kMaxCutsPerStretch) {
+                // The scene's passes come with the next draw of the interface, and a run whose first slice holds that draw keeps
+                // nothing. The render thread takes the commands through the first one that draws itself and the run starts with
+                // the rest, weighed again. Once in a stretch: a first draw that is not the interface's leaves the passes pending.
+                if (!stretch.sceneEndTaken && Sa12SceneEndPending()) {
+                    stretch.sceneEndTaken = true;
+                    size_t taken = i;
+                    while (weights_[taken] == 0) ++taken;   // there is one: the stretch has draws
+                    ++taken;
+                    runSerial(i, taken, executor);
+                    tally(0, drawsOf(i, taken));
+                    i = taken;
+                    continue;
+                }
+                outcome = runParallel(i, end, draws);
+            }
         }
         if (outcome.result == RunResult::NotRun) {
             outcome.kept = i;
@@ -201,9 +220,6 @@ void ParallelDraws::execute(const FrameBuffer& buffer, void* executor) {
             if (outcome.result == RunResult::Cut) ++stretch.cuts;
         }
         runSerial(outcome.kept, outcome.resume, executor);
-        const auto drawsOf = [this](size_t from, size_t to) {
-            return std::accumulate(weights_.begin() + static_cast<ptrdiff_t>(from), weights_.begin() + static_cast<ptrdiff_t>(to), uint64_t{0});
-        };
         tally(drawsOf(i, outcome.kept), drawsOf(outcome.kept, outcome.resume));
         i = outcome.resume;
     }

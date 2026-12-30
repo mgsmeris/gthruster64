@@ -125,8 +125,8 @@ public:
     // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
     bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
     // Game thread, for a model that is not drawn because it cannot be seen: its materials get the modulation a draw would leave in them,
-    // and their proxies the calls.
-    void passUndrawn(const ContextBlock& block, const DrawArgs& args);
+    // and their proxies the calls. `results`, when given, takes the LOD the draw would have used.
+    void passUndrawn(const ContextBlock& block, const DrawArgs& args, DrawResults* results);
     // One of the client's meshes (slot 51), whose material counts as the model's first: the same, up to the bind, which is the caller's.
     // Null when nothing is bound for it.
     void* enterRenderMesh(const ContextBlock& block, const OverrideState& overrides, const DrawArgs& args, void* material);
@@ -137,7 +137,7 @@ public:
     // Game thread, once per frame after the render thread reported `completedFrame()`: releases the pins of finished frames.
     void releaseFinishedFrames(RetireList* retired);
 
-    // Takes the model out of use: it is freed when no frame still drawing it is in flight.
+    // Takes the model out of use and gives its material references back: it is freed when no frame still drawing it is in flight.
     void unload(StudioHardwareData* hardware, RetireList* retired);
 
     size_t draws() const { return draws_; }

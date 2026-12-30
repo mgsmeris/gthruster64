@@ -17,6 +17,10 @@ constexpr int kBoundGraceFrames = 3;        // a texture bound this recently is 
 constexpr size_t kKeepBufferBytes = 16u << 20;   // a worker's read buffer larger than this is dropped after use
 constexpr int kFileMipsFloorForBlocks = 4;
 constexpr std::chrono::microseconds kRetireTimePerFrame{1500};   // game thread time a frame spends freeing retired contents
+// How long the executor waits for a frame's collected copies. They are a few kilobytes, but the copy queue runs them after every
+// copy submitted before them, up to a full ring of streamed mips. Past the limit the draws go on: a rectangle that is not on the
+// GPU yet shows what the texture held before, for that frame.
+constexpr std::chrono::milliseconds kCollectedWaitLimit{2};
 
 std::vector<uint8_t>& readBuffer() {
     thread_local std::vector<uint8_t> buffer;
@@ -126,6 +130,8 @@ bool Texture::swapContents(Texture& other) {
     source_.swap(other.source_);
     std::swap(kind_, other.kind_);
     std::swap(integerHdr_, other.integerHdr_);
+    std::swap(mountGeneration_, other.mountGeneration_);
+    std::swap(wholeUploaded_, other.wholeUploaded_);
     residencyHistory_.swap(other.residencyHistory_);
     const Residency* mine = residency_.load();
     const Residency* theirs = other.residency_.load();
@@ -143,11 +149,35 @@ bool Texture::swapContents(Texture& other) {
 
 bool Texture::uploadImage(uint32_t mip, uint32_t frame, uint32_t face, ImageFormat format, const uint8_t* bytes) {
     if (frame >= frames_.size() || mip >= props_.mips) return false;
-    return system_.uploader().uploadImage(*frames_[frame], mip, face, format, bytes);
+    if (!system_.uploader().uploadImage(*frames_[frame], mip, face, format, bytes)) return false;
+    if (mip == 0 && frame == 0 && face == 0) wholeUploaded_ = true;
+    return true;
+}
+
+bool Texture::uploadRegion(ImageFormat format, const uint8_t* bytes, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+    if (!wholeUploaded_ || props_.mips != 1 || frames_.size() != 1) return false;
+    // `bytes` has the rows of the image as the texture's properties give it: the GPU texture must be that size.
+    const GpuTextureDesc& desc = frames_[0]->desc();
+    if (desc.width != props_.actualWidth || desc.height != props_.actualHeight) return false;
+    return system_.uploader().uploadRegion(*frames_[0], 0, 0, format, bytes, x, y, width, height);
 }
 
 void Texture::flushUploads() {
     system_.addPublication(*this, 0, system_.uploader().flush());
+}
+
+void Texture::flushUploadsCollected() {
+    if (!system_.collectsSubmissions_) {
+        flushUploads();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(system_.publicationMutex_);
+    if (submissionCollected_) return;
+    submissionCollected_ = true;
+    // Counted from now on, as a submitted upload is: the texture is neither freed nor swapped while its copies wait.
+    pendingPublications_.fetch_add(1);
+    system_.collected_.push_back(this);
+    system_.hasCollected_.store(true, std::memory_order_release);
 }
 
 // ============================================================ names
@@ -178,9 +208,18 @@ Texture* TextureSystem::loadFile(std::string_view name, std::string_view group) 
     std::lock_guard<std::mutex> lock(mutex_);
     if (const auto found = byName_.find(key); found != byName_.end()) {
         Texture* existing = found->second;
-        if (existing->dead_.exchange(false)) deadCount_.fetch_sub(1, std::memory_order_relaxed);
-        existing->addRef();
-        return existing;
+        // Stock destroys a texture nobody holds when it unloads materials, and reads the file at the next use: a removed texture is
+        // not taken back. Nor is one that was only read ahead, before files were mounted: the game never had it, and stock would
+        // read the file now. One the game was given stays as it is until it is removed, failed or not, as in stock.
+        const bool outdated = existing->kind_ == TextureKind::File && existing->refCount() == 0 && !existing->front() &&
+                              existing->mountGeneration_ != mountGeneration_.load(std::memory_order_relaxed);
+        if (!existing->dead_.load() && !outdated) {
+            existing->addRef();
+            return existing;
+        }
+        // An outdated one was read ahead and nobody can have it.
+        if (outdated) markDead(*existing);
+        byName_.erase(found);
     }
     auto texture = std::unique_ptr<Texture>(new Texture(*this, key, std::string(group), TextureKind::File));
     Texture* raw = texture.get();
@@ -202,11 +241,20 @@ void TextureSystem::tellMessages(Texture& texture, MessagesDue now) {
 Texture* TextureSystem::findLoaded(std::string_view name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = byName_.find(normalizeName(name));
-    return found == byName_.end() ? nullptr : found->second;
+    return found == byName_.end() || found->second->dead_.load() ? nullptr : found->second;
+}
+
+Texture* TextureSystem::holdLoaded(std::string_view name) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = byName_.find(normalizeName(name));
+    if (found == byName_.end() || found->second->dead_.load()) return nullptr;
+    found->second->addRef();
+    return found->second;
 }
 
 void TextureSystem::startChain(Texture& texture) {
     texture.integerHdr_ = integerHdrNow();
+    texture.mountGeneration_ = mountGeneration_.load(std::memory_order_relaxed);
     activeChains_.fetch_add(1);
     texture.pendingJobs_.fetch_add(1);
     texture.job_ = {this, &texture, StepHeader, 0};
@@ -481,8 +529,28 @@ void TextureSystem::pump() {
     if (!retired_.empty()) freeRetired();
 }
 
+bool TextureSystem::submitCollected() {
+    const bool unawaited = collectedUnawaited_.load(std::memory_order_relaxed) && collectedUnawaited_.exchange(false, std::memory_order_acq_rel);
+    if (!hasCollected_.load(std::memory_order_acquire)) return unawaited;
+    std::lock_guard<std::mutex> lock(publicationMutex_);
+    hasCollected_.store(false, std::memory_order_release);
+    if (collected_.empty()) return unawaited;
+    const uint64_t fence = uploader().flush();
+    for (Texture* texture : collected_) {
+        texture->submissionCollected_ = false;
+        publications_.push_back({texture, 0, fence});
+    }
+    collected_.clear();
+    collectedFence_.store(fence, std::memory_order_release);   // under the mutex: the values only grow
+    return true;
+}
+
+void TextureSystem::awaitCollected() { uploader().waitFor(collectedFence_.load(std::memory_order_acquire), kCollectedWaitLimit); }
+
 void TextureSystem::finishUploads(Texture& texture) {
     if (texture.pendingPublications_.load() == 0) return;
+    // The wait below is for this texture's copies only: the renderer still has to hear of the others' (submitCollected).
+    if (submitCollected()) collectedUnawaited_.store(true, std::memory_order_release);
     uint64_t last = 0;
     const auto isIts = [&](const auto& publication) { return publication.texture == &texture; };
     {
@@ -507,11 +575,34 @@ void TextureSystem::sweep() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < textures_.size();) {
         Texture& texture = *textures_[i];
-        const uint64_t bound = texture.lastBoundFrame_.load(std::memory_order_relaxed);
+        if (!texture.dead_.load()) {
+            i++;
+            continue;
+        }
         const bool idle = texture.pendingJobs_.load() == 0 && texture.pendingPublications_.load() == 0;
+        // A reference taken through a pointer somebody kept without one, where stock's texture would be gone under its holder: the
+        // texture stays for those who have the pointer. Its jobs have ended by then (a removed texture's chain is cut), so what
+        // they left unread of the file is read again, unless a replacement that is on its way brings the whole file anyway.
+        if (texture.refCount() > 0) {
+            if (idle) {
+                texture.dead_.store(false);
+                deadCount_.fetch_sub(1, std::memory_order_relaxed);
+                const TextureState state = texture.state();
+                const bool replaced = std::any_of(replacements_.begin(), replacements_.end(), [&](const Replacement& replacement) { return replacement.target == &texture; });
+                if (texture.kind_ == TextureKind::File && state != TextureState::Full && state != TextureState::Failed && !replaced) startReplacement(texture);
+            }
+            i++;
+            continue;
+        }
+        if (texture.hasBinding()) {
+            handlesToRelease_.store(true, std::memory_order_release);
+            i++;
+            continue;
+        }
+        const uint64_t bound = texture.lastBoundFrame_.load(std::memory_order_relaxed);
         // Draws recorded up to kBoundGraceFrames ago may still be executing on the GPU.
-        const bool unused = now >= texture.deadFrame_ + kBoundGraceFrames && (bound == 0 || now >= bound + kBoundGraceFrames);
-        if (!texture.dead_.load() || !idle || !unused) {
+        const bool unused = now >= texture.deadFrame_.load(std::memory_order_relaxed) + kBoundGraceFrames && (bound == 0 || now >= bound + kBoundGraceFrames);
+        if (!idle || !unused) {
             i++;
             continue;
         }
@@ -523,7 +614,10 @@ void TextureSystem::sweep() {
             break;
         }
         deadCount_.fetch_sub(1, std::memory_order_relaxed);
-        byName_.erase(texture.name_);
+        // The name may be another texture's by now: one read anew, or made under the same name.
+        if (const auto named = byName_.find(texture.name_); named != byName_.end() && named->second == &texture) byName_.erase(named);
+        // Unused for long enough already: freeRetired frees it at its pace, so that the textures of a whole map do not go in one frame.
+        retired_.push_back({std::move(textures_[i]), now - kBoundGraceFrames});
         textures_[i] = std::move(textures_.back());
         textures_.pop_back();
     }
@@ -531,13 +625,36 @@ void TextureSystem::sweep() {
 
 void TextureSystem::release(Texture* texture) {
     if (texture->release() > 0) return;
-    if (texture->headerReady() && (texture->props_.flags & VtfFlag::ImmediateCleanup)) removeIfUnreferenced(texture);
+    if (texture->headerReady() && (texture->props_.flags & VtfFlag::ImmediateCleanup)) markDead(*texture);
 }
 
 void TextureSystem::removeIfUnreferenced(Texture* texture) {
-    if (texture->refCount() > 0 || texture->dead_.load()) return;
-    texture->deadFrame_ = frame_.load(std::memory_order_relaxed);
-    if (!texture->dead_.exchange(true)) deadCount_.fetch_add(1, std::memory_order_relaxed);
+    if (texture->refCount() == 0) markDead(*texture);
+}
+
+void TextureSystem::markDead(Texture& texture) {
+    if (texture.dead_.load()) return;
+    texture.deadFrame_.store(frame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (texture.dead_.exchange(true)) return;
+    deadCount_.fetch_add(1, std::memory_order_relaxed);
+    if (texture.hasBinding()) handlesToRelease_.store(true, std::memory_order_release);
+}
+
+void TextureSystem::removeUnused() {
+    size_t removed = 0, kept = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const std::unique_ptr<Texture>& texture : textures_) {
+            if (texture->dead_.load()) continue;
+            if (texture->refCount() > 0) {
+                ++kept;
+                continue;
+            }
+            markDead(*texture);
+            ++removed;
+        }
+    }
+    if (removed != 0) log("textures: %zu textures nobody holds are removed, %zu stay", removed, kept);
 }
 
 // ============================================================ a new picmip or HDR type
@@ -565,13 +682,39 @@ void TextureSystem::rereadStale(const char* reason) {
     const uint64_t now = frame_.load(std::memory_order_relaxed);
     for (Replacement& replacement : replacements_) retired_.push_back({std::move(replacement.contents), now});
     replacements_.clear();
-    for (Texture* target : stale) {
-        auto contents = std::unique_ptr<Texture>(new Texture(*this, target->name_, target->group_, TextureKind::File));
-        contents->lastBoundFrame_.store(target->lastBoundFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        startChain(*contents);
-        replacements_.push_back({target, std::move(contents)});
-    }
+    for (Texture* target : stale) startReplacement(*target);
     if (!stale.empty()) log("textures: %s (picmip %d), %zu loaded textures are read again", reason, picmip_.load(std::memory_order_relaxed), stale.size());
+}
+
+void TextureSystem::startReplacement(Texture& target) {
+    auto contents = std::unique_ptr<Texture>(new Texture(*this, target.name_, target.group_, TextureKind::File));
+    contents->lastBoundFrame_.store(target.lastBoundFrame_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    startChain(*contents);
+    replacements_.push_back({&target, std::move(contents)});
+}
+
+size_t TextureSystem::reread(const std::function<bool(const Texture&)>& wanted) {
+    std::vector<Texture*> picked;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const std::unique_ptr<Texture>& texture : textures_) {
+            // One whose header is not read yet reads the file as it is now anyway.
+            if (texture->kind_ != TextureKind::File || !texture->headerReady() || texture->dead_.load()) continue;
+            if (wanted(*texture)) picked.push_back(texture.get());
+        }
+    }
+    const uint64_t now = frame_.load(std::memory_order_relaxed);
+    for (Texture* target : picked) {
+        // A replacement the texture still waits for is overtaken; those of other textures go on.
+        const auto earlier = std::find_if(replacements_.begin(), replacements_.end(), [&](const Replacement& replacement) { return replacement.target == target; });
+        if (earlier != replacements_.end()) {
+            retired_.push_back({std::move(earlier->contents), now});
+            replacements_.erase(earlier);
+        }
+        startReplacement(*target);
+    }
+    if (!picked.empty()) log("textures: %zu loaded textures are read again from their files", picked.size());
+    return picked.size();
 }
 
 // Every replacement is read, and at least one target can take its own now: applyReplacements (which waits for the render
@@ -637,6 +780,7 @@ bool TextureSystem::waitForIdle(uint32_t timeoutMs) {
     // Pumps without starting a frame: the frame number belongs to the game's frames, and the bound marks compare against it.
     for (;;) {
         resumeDeferred();
+        submitCollected();
         pump();
         bool publicationsDone;
         {

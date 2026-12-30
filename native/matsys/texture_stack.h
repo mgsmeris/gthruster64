@@ -74,7 +74,25 @@ public:
     bool settle(uint32_t timeoutMs);
     // Starts a new frame of streaming and applies finished uploads.
     void beginFrame();
+    // The shader API handles of the textures nobody holds are given back. With the render thread idle.
     void releaseUnusedHandles();
+    // releaseUnusedHandles, and those textures are removed, as stock destroys them when it has unloaded materials
+    // (TextureSystem::removeUnused): the next load of such a name reads its file. With the render thread idle.
+    void removeUnused();
+    // The game mounted or unmounted content: a name may give another file now (TextureSystem::noteMount).
+    void noteMount();
+    // Reads the loaded file textures whose name `wanted` picks again from their files (TextureSystem::reread). The number picked.
+    size_t reread(const std::function<bool(const std::string& name)>& wanted);
+    // True once after a texture was removed that still has shader API handles; releaseRemovedHandles then gives them back, on the
+    // thread that binds (TextureSystem::takeHandlesToRelease).
+    bool takeHandlesToRelease();
+    void releaseRemovedHandles();
+    // For a renderer that calls submitCollectedUploads before it hands recorded commands to the executor, and has the executor
+    // call awaitCollectedUploads before it runs them when that said true: the small updates of a texture wait for that call and
+    // go to the GPU together (TextureSystem::collectSubmissions). Once, before the first upload.
+    void collectUploadSubmissions();
+    bool submitCollectedUploads();
+    void awaitCollectedUploads();
 
     // The average colour of a file texture's smallest mip, as stored (0..1, sRGB-encoded for colour textures),
     // read straight from the file. False when the file is missing or cannot be decoded.

@@ -22,6 +22,9 @@
 // file has a checksum of its own; a file that does not match, or that the driver refuses, is
 // deleted and a new library started. Two snapshots that differ only in what a pipeline does not
 // hold (fog, sampler bits) share one pipeline here: they are keyed by shader bytecode and state.
+// The file is the library's whole content, so it is written seldom: when a map's background part
+// is done, each time LibrarySaveAfter more pipelines were stored in the map, and when the device
+// goes. It is written beside the old file and replaces it when complete.
 //
 // The moment: CMaterialSystem::BeginFrame reaches IShaderAPI::BeginFrame (slot 161) before
 // anything of a frame is drawn. There the engine is asked, through its own exported client
@@ -119,10 +122,11 @@ public:
         swprintf_s(card, L"pipelines-%04x-%04x-%08x-", adapter.vendor, adapter.device, adapter.subsys);
         swprintf_s(name, L"%s%llx-%u.%u.lib", card, (unsigned long long)adapter.driver, TranslatorVersion, WarmFormatVersion);
         path = dir + name;
-        // libraries of this card for another driver or converter version are of no use any more
+        // libraries of this card for another driver or converter version are of no use any more, nor is a file a killed process was
+        // still writing (one a running process writes is open and stays)
         std::vector<std::wstring> old;
         WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW((dir + card + L"*.lib").c_str(), &fd);
+        HANDLE h = FindFirstFileW((dir + card + L"*.lib*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE)
         {
             do if (_wcsicmp(fd.cFileName, name)) old.push_back(fd.cFileName);
@@ -130,7 +134,7 @@ public:
             FindClose(h);
         }
         for (auto& o : old)
-            if (DeleteFileW((dir + o).c_str()) && log) log("shaderapi12: pipeline library %ls deleted (other driver or converter version)", o.c_str());
+            if (DeleteFileW((dir + o).c_str()) && log) log("shaderapi12: pipeline library file %ls deleted (other driver or converter version, or left unfinished)", o.c_str());
         if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
         {
             if (const char* why = Read())
@@ -146,7 +150,8 @@ public:
     void Close() { lib.Reset(); dev.Reset(); names.clear(); blob.clear(); path.clear(); dirty = 0; }
 
     size_t Count() { std::lock_guard<std::mutex> g(m); return names.size(); }
-    bool Dirty() const { return dirty > 0; }
+    // Pipelines stored since the last save.
+    uint64_t Unsaved() const { return dirty; }
 
     // No two threads may load the same name at once (the caller makes each name once).
     bool Load(const PipelineName& n, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, ComPtr<ID3D12PipelineState>& out)
@@ -167,14 +172,18 @@ public:
         if (SUCCEEDED(lib->StorePipeline(w, p))) dirty++;
         else { std::lock_guard<std::mutex> g(m); names.erase(n); }
     }
+    // Writes the library when pipelines were stored since the last save. The file is the library's whole content, so the caller saves
+    // seldom. Loads go on meanwhile: they share only the lock the names are copied under. Stores wait until the content is copied; no
+    // draw waits for a store. The file is written beside the old one and takes its place when complete (WriteWholeFile).
     bool Save()
     {
         if (!lib || !dirty) return true;
+        const ULONGLONG began = GetTickCount64();
         std::vector<uint8_t> b;
+        size_t pipelines = 0;
         {
             std::unique_lock<std::shared_mutex> s(saving);
             size_t size = lib->GetSerializedSize();
-            std::lock_guard<std::mutex> g(m);
             dirty = 0;
             if (!size || size > MaxBytes)
             {
@@ -183,18 +192,24 @@ public:
                 if (log) log("shaderapi12: pipeline library of %zu MB not kept: started over next session", size >> 20);
                 return false;
             }
-            size_t at = sizeof(Header) + names.size() * sizeof(PipelineName);
+            std::vector<PipelineName> stored;
+            { std::lock_guard<std::mutex> g(m); stored.assign(names.begin(), names.end()); }
+            size_t at = sizeof(Header) + stored.size() * sizeof(PipelineName);
             b.resize(at + size);
             Header hd = Expected();
-            hd.names = uint32_t(names.size()); hd.bytes = size;
+            hd.names = uint32_t(stored.size()); hd.bytes = size;
             memcpy(b.data(), &hd, sizeof hd);
-            uint8_t* o = b.data() + sizeof hd;
-            for (auto& n : names) { memcpy(o, &n, sizeof n); o += sizeof n; }
+            memcpy(b.data() + sizeof hd, stored.data(), stored.size() * sizeof(PipelineName));
             if (FAILED(lib->Serialize(b.data() + at, size))) return false;
+            pipelines = stored.size();
         }
         uint64_t sum = Renderer::HashBytes(b.data() + sizeof(Header), b.size() - sizeof(Header));
         memcpy(b.data() + offsetof(Header, sum), &sum, sizeof sum);
-        return WriteWholeFile(path, b);
+        const bool written = WriteWholeFile(path, b);
+        if (log)
+            log("shaderapi12: pipeline library %s: %zu pipelines, %zu MB, %llu ms", written ? "written" : "not written", pipelines, b.size() >> 20,
+                (unsigned long long)(GetTickCount64() - began));
+        return written;
     }
 
 private:
@@ -246,6 +261,8 @@ public:
     // with the combos its shaders are usually drawn with; Rest: less likely, and other maps'.
     enum Class : uint8_t { Urgent, Recorded, Likely, Rest, Classes };
     static constexpr size_t LikelyPerSnapshot = 4, GuessesPerSnapshot = 8, RestMax = 1500, KeepMax = 8000;
+    // Pipelines made in a map after its background part that are worth writing the library for: what a killed game loses at most.
+    static constexpr uint64_t LibrarySaveAfter = 256;
 
     void (*log)(const char*, ...) = nullptr;
     int capMs = 4000;                   // the wait at the end of loading: under the 5 s after which Windows calls a window hung
@@ -508,7 +525,7 @@ private:
     std::unordered_map<PipelineName, Made, PipelineNameHash> made;
 
     std::mutex saveLock;
-    ULONGLONG recordSaved = 0, librarySaved = 0;
+    ULONGLONG recordSaved = 0;
     // what the load that is running started from (for the log)
     struct Base { ULONGLONG at = 0; uint64_t compiled = 0, disk = 0, made = 0, loaded = 0; bool reported = true; } base;
 
@@ -756,16 +773,25 @@ private:
             setPriority(boost || cls == Urgent);
             uint64_t key = 0;
             ComPtr<ID3D12PipelineState> p;
-            Make(*r, key, p);               // reads what never changes once added: use and the file names
+            PipelineName name;
+            const bool created = Make(*r, key, p, name);        // reads what never changes once added: use and the file names
             g.lock();
-            r->pso = std::move(p); r->key = key; r->state = Done;
+            r->pso = p; r->key = key; r->state = Done;
             if (r->pso) byKey[key] = r;
             outstanding[cls]--;
             done.notify_all();
+            if (created)
+            {
+                // into the library once the draw that waits has its pipeline: a store waits while the library is saved
+                g.unlock();
+                library.Store(name, p.Get());
+                g.lock();
+            }
         }
     }
 
-    void Make(const Record& r, uint64_t& key, ComPtr<ID3D12PipelineState>& out)
+    // True: the pipeline was created here, not loaded or shared, and the library does not hold it under `name` yet.
+    bool Make(const Record& r, uint64_t& key, ComPtr<ID3D12PipelineState>& out, PipelineName& name)
     {
         const PipelineUse& u = r.use;
         const Compiled *vs = nullptr, *ps = nullptr;
@@ -776,7 +802,7 @@ private:
             std::lock_guard<std::mutex> g(m);
             layout = instancedRoot;
         }
-        if (!layout) { count.failed++; return; }
+        if (!layout) { count.failed++; return false; }
         std::shared_ptr<FfPair> pair;
         std::unique_ptr<Renderer::Layout> L;
         uint64_t snapHash = Renderer::HashBytes(&u.s, sizeof u.s);
@@ -785,7 +811,7 @@ private:
         {
             pair = FixedFunction(Renderer::FixedFunctionKey(snapHash, u.ff), u.s, u.ff);
             vs = pair->vs.get(); ps = pair->ps.get();
-            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { count.failed++; return; }
+            if (!vs || vs->code.empty() || !ps || ps->code.empty()) { count.failed++; return false; }
             L = Renderer::BuildLayout(vs, u.format, u.staticLit != 0);
         }
         else
@@ -793,30 +819,30 @@ private:
             sm3::Options vo{}, po{};
             vo.clipMask = u.clipMask;
             vs = shaders.Get(r.vs, u.s.vsStatic, u.vsIndex, false, vo, true);
-            if (!vs || vs->code.empty()) { count.failed++; return; }
+            if (!vs || vs->code.empty()) { count.failed++; return false; }
             L = Renderer::BuildLayout(vs, u.format, u.staticLit != 0);
             if (L->uintIn || L->sintIn)
             {
                 vo.uintInputs = L->uintIn; vo.sintInputs = L->sintIn;
                 vs = shaders.Get(r.vs, u.s.vsStatic, u.vsIndex, false, vo, true);
-                if (!vs || vs->code.empty()) { count.failed++; return; }
+                if (!vs || vs->code.empty()) { count.failed++; return false; }
             }
             if (u.s.ps >= 0)
             {
                 po.alphaFunc = Renderer::AlphaFunc(u.s); po.shadowMask = u.shadowMask & UseShadowSamplers; po.softShadows = u.shadowMask >> 31; po.reversedZ = u.shadowMask >> 30 & 1;
                 po.sm1Textures = u.shadowMask >> UseSm1TexturesShift & 0xFFF;
                 ps = shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true);
-                if (!ps || ps->code.empty()) { count.failed++; return; }
+                if (!ps || ps->code.empty()) { count.failed++; return false; }
             }
             if (IsInstanced(u))
             {
                 vo.instanced = po.instanced = 1;
                 instancedVs = shaders.Get(r.vs, u.s.vsStatic, u.vsIndex, false, vo, true);
                 instancedPs = u.s.ps >= 0 ? shaders.Get(r.ps, u.s.psStatic, u.psIndex, true, po, true) : nullptr;
-                if (!instancedVs || instancedVs->code.empty() || !instancedPs || instancedPs->code.empty()) { count.failed++; return; }
+                if (!instancedVs || instancedVs->code.empty() || !instancedPs || instancedPs->code.empty()) { count.failed++; return false; }
             }
         }
-        if (stop) return;
+        if (stop) return false;
         DXGI_FORMAT rtf[4] = { DXGI_FORMAT(u.rtf[0]), DXGI_FORMAT(u.rtf[1]), DXGI_FORMAT(u.rtf[2]), DXGI_FORMAT(u.rtf[3]) };
         auto tt = D3D12_PRIMITIVE_TOPOLOGY_TYPE(u.topology);
         const int nrt = (std::min)(TargetCount(u.targets), 4);
@@ -830,22 +856,22 @@ private:
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
         memset(&d, 0, sizeof d);
         Renderer::Describe(d, layout.Get(), u.s, vs, ps, L->il, L->nil, tt, u.cullCW != 0, rtf, nrt, DXGI_FORMAT(u.dsf), samples);
-        PipelineName n = NameOf(d);
+        name = NameOf(d);
         {
             std::unique_lock<std::mutex> g(madeLock);
-            auto it = made.find(n);
+            auto it = made.find(name);
             if (it != made.end())
             {
                 Made& e = it->second;        // the same pipeline as another record's (references stay valid)
                 madeDone.wait(g, [&] { return e.ready || stop; });
                 out = e.pso;
                 if (out) count.shared++; else count.failed++;
-                return;
+                return false;
             }
-            made.emplace(n, Made{});
+            made.emplace(name, Made{});
         }
         LARGE_INTEGER t0, t1, fq; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
-        bool loaded = library.Load(n, d, out);
+        bool loaded = library.Load(name, d, out);
         if (!loaded) dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out));
         QueryPerformanceCounter(&t1);
         (loaded ? count.loadUs : count.makeUs) += uint64_t((t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart);
@@ -854,11 +880,11 @@ private:
         else count.failed++;
         {
             std::lock_guard<std::mutex> g(madeLock);
-            Made& e = made[n];
+            Made& e = made[name];
             e.pso = out; e.ready = true;
         }
         madeDone.notify_all();
-        if (!loaded && out) library.Store(n, out.Get());
+        return !loaded && out;
     }
     // Shader bytecode, input layout and every state value.
     static PipelineName NameOf(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d)
@@ -884,7 +910,8 @@ private:
     }
 
     // Worker 0 with nothing to do: the background part reported once, changed files written. The
-    // record goes out soon (it is small); the library, once nothing is being made, every two minutes.
+    // record goes out soon (it is small). The library is written whole, so only when a map's background
+    // part is done and, later in the map, each time LibrarySaveAfter more pipelines were stored.
     void Housekeeping()
     {
         ULONGLONG now = GetTickCount64();
@@ -903,10 +930,10 @@ private:
                         (unsigned long long)(count.loaded - base.loaded), (unsigned long long)(count.made - base.made));
             }
             record = recordDirty && now - recordSaved > 15000;
-            lib = library.Dirty() && !left && (lib || now - librarySaved > 120000);
+            lib = !left && library.Unsaved() >= (lib ? 1 : LibrarySaveAfter);
         }
         if (record) { SaveRecord(); recordSaved = now; }
-        if (lib) { std::lock_guard<std::mutex> s(saveLock); library.Save(); librarySaved = GetTickCount64(); }
+        if (lib) { std::lock_guard<std::mutex> s(saveLock); library.Save(); }
     }
 
     // ---- the use record

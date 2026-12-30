@@ -90,6 +90,7 @@ void RenderQueue::recordLate() {
 }
 
 void RenderQueue::publish(bool endsFrame) {
+    if (beforePublish_) beforePublish_(beforePublishContext_);
     recording_->runBeforeDraw();
     recording_->setFrame(stats_.framesRecorded);
     recording_->setEndsFrame(endsFrame);
@@ -162,6 +163,7 @@ void RenderQueue::endFrame() {
 
 void RenderQueue::drain() {
     if (beforeWait_) beforeWait_(beforeWaitContext_);
+    if (beforePublish_) beforePublish_(beforePublishContext_);   // also when nothing is recorded: the caller may use the executor itself next
     publishPartial();
     uint64_t target;
     {
@@ -175,6 +177,7 @@ void RenderQueue::drain() {
 void RenderQueue::runSync(ServiceFn fn, void* argument) {
     assert(std::this_thread::get_id() != executorThread_ || !threaded());
     if (beforeWait_) beforeWait_(beforeWaitContext_);
+    if (beforePublish_) beforePublish_(beforePublishContext_);
     publishPartial();
     Job job;
     job.service = fn;

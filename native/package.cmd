@@ -1,101 +1,104 @@
 @echo off
-rem Builds the release: ..\release\gthruster64\ (the files the installer copies) and
-rem ..\release\gthruster64-<version>.zip. Run build.cmd first. The tested game build recorded
-rem is this computer's Garry's Mod: record it only after the tests passed on it.
+rem Builds the release: ..\release\gthruster64\ (the files the installer copies) and ..\release\gthruster64-<version>.zip.
+rem The zips of earlier versions stay: their symbols name the functions in older crash reports.
+rem Run build.cmd, build-tests.cmd and run-tests.cmd first; this script builds only gthruster64.exe and stops when the DLLs in obj
+rem do not belong to the sources or the tests did not pass with them.
 rem dotnet publish needs the win-x64 runtime packs (NuGet downloads them on first use).
-rem The version is in ..\release-version.txt, the same for local and GitHub builds. A package made here raises its last
-rem number by one, so no two packages carry the same version; the file is written when the package is complete.
+rem A package made here gets a new version, one above every version used so far (next-version.ps1), and writes it to
+rem ..\release-version.txt when it is complete.
 rem   package.cmd            the symbols (.pdb) go in, for crash reports and CPU captures on this computer
-rem   package.cmd release    no symbols or other debug files, the version as it is: the release published on GitHub
+rem   package.cmd newgame    the same after Garry's Mod was updated: users are told this game build is tested
+rem   package.cmd untested   the same without a complete test pass
+rem   package.cmd release    no symbols or other debug files, the version as it is: the release published on GitHub, whose job runs the tests
 setlocal
 set G64_PDB=1
-if /i "%~1"=="release" set G64_PDB=0
-if not "%~1"=="" if /i not "%~1"=="release" (echo usage: package.cmd [release] & exit /b 1)
-set VERSION=
-set /p VERSION=<"%~dp0..\release-version.txt"
-for /f "tokens=* delims= " %%v in ("%VERSION%") do set VERSION=%%v
-echo %VERSION%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul || (echo release-version.txt must hold a version like 0.2.79 & exit /b 1)
-if %G64_PDB%==1 for /f "tokens=1-3 delims=." %%a in ("%VERSION%") do (
-  set /a G64_PATCH=%%c+1 >nul
-  call set VERSION=%%a.%%b.%%G64_PATCH%%
-)
-call "%~dp0vcenv.cmd" || exit /b 1
+set G64_CHECK=-Tested
+set G64_NEWGAME=
+if "%~1"=="" goto arguments_read
+if not "%~2"=="" goto usage
+if /i "%~1"=="newgame" (set G64_NEWGAME=-NewGame& goto arguments_read)
+if /i "%~1"=="untested" (set G64_CHECK=& goto arguments_read)
+if /i "%~1"=="release" (set G64_PDB=0& set G64_CHECK=& goto arguments_read)
+:usage
+echo usage: package.cmd [newgame ^| untested ^| release]
+exit /b 1
+:arguments_read
 cd /d "%~dp0"
-if not exist obj mkdir obj
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DUNICODE /D_UNICODE /Foobj\ launcher\launcher.cpp /Feobj\gthruster64-launcher.exe /link /SUBSYSTEM:WINDOWS >nul || (echo launcher.cpp failed & exit /b 1)
-if not exist obj\gthruster64-ingame.dll (echo run build.cmd first & exit /b 1)
-if not exist obj\sa12\shaderapidx9.dll (echo run build.cmd first & exit /b 1)
-if not exist obj\g64render.dll (echo run build.cmd first & exit /b 1)
-if not exist obj\g64stream.dll (echo run build.cmd first & exit /b 1)
-for %%f in (obj\fs\filesystem_stdio.dll obj\dc\datacache.dll obj\sr\studiorender.dll obj\matsystem\materialsystem.dll) do if not exist %%f (echo run build.cmd first & exit /b 1)
+powershell -NoProfile -ExecutionPolicy Bypass -File check-build.ps1 %G64_CHECK% || exit /b 1
+set G64_CURRENT=
+if %G64_PDB%==0 set G64_CURRENT=-Current
+powershell -NoProfile -ExecutionPolicy Bypass -File next-version.ps1 %G64_CURRENT% >obj\next-version.txt || exit /b 1
+set VERSION=
+set /p VERSION=<obj\next-version.txt
+if not defined VERSION (echo next-version.ps1 gave no version & exit /b 1)
+set ZIP=gthruster64-%VERSION%.zip
+if exist ..\release\%ZIP% (echo ..\release\%ZIP% exists: two builds must not carry the same version & exit /b 1)
+rem the package is put together here and takes the place of the last one when it is complete
+set OUT=..\release\gthruster64.new
+if exist %OUT% rmdir /s /q %OUT%
+if exist %OUT% (echo %OUT% is in use: close the program that has it open & exit /b 1)
+mkdir %OUT%\bin\win64 || exit /b 1
+copy /y obj\gthruster64-launcher.exe %OUT%\ >nul || exit /b 1
+rem the game build this release was tested with: this computer's, kept in tested-builds\tested-builds.txt (tracked) for a
+rem computer without the game, such as the GitHub build, which ships the list of the last package made next to the game
+if not defined GMOD_DIR set "GMOD_DIR=C:\Program Files (x86)\Steam\steamapps\common\GarrysMod"
+if exist "%GMOD_DIR%\bin\win64\engine.dll" (
+  %OUT%\gthruster64-launcher.exe --record-build %VERSION% "%GMOD_DIR%" || (echo could not hash the game binaries & exit /b 1)
+) else (
+  copy /y tested-builds\tested-builds.txt %OUT%\ >nul || (echo no game folder and no tested-builds\tested-builds.txt & exit /b 1)
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File check-game.ps1 %OUT%\tested-builds.txt %G64_NEWGAME% || exit /b 1
+rem what the launcher left beside itself
+if exist %OUT%\gamehash-cache.txt del %OUT%\gamehash-cache.txt
+if exist %OUT%\launcher.log del %OUT%\launcher.log
 rem the overlay and benchmark tool as one self-contained exe (players need no .NET install)
 if exist obj\publish rmdir /s /q obj\publish
 dotnet publish ..\gthruster64.csproj -c Release -r win-x64 -o obj\publish --nologo -v q || (echo dotnet publish of gthruster64.exe failed & exit /b 1)
-set OUT=..\release\gthruster64
-if exist ..\release rmdir /s /q ..\release
-mkdir %OUT% || exit /b 1
-copy /y obj\gthruster64-launcher.exe %OUT%\ >nul || exit /b 1
-copy /y obj\gthruster64-ingame.dll %OUT%\ >nul || exit /b 1
-rem the module's symbols: CPU captures name its functions from them
-if %G64_PDB%==1 copy /y obj\gthruster64-ingame.pdb %OUT%\ >nul || exit /b 1
-copy /y obj\gthruster64_core.dll %OUT%\ >nul || exit /b 1
-if %G64_PDB%==1 copy /y obj\gthruster64_core.pdb %OUT%\ >nul || exit /b 1
-rem the drop-in shader API: the redirect loader takes it from gthruster64\bin\win64 (mod_shaderapi; docs/shaderapi-d3d12.md). g64render.dll
-rem (the renderer behind it and behind the in-game module) and g64stream.dll (asset streaming) sit beside it: the fronts load them by full path
-mkdir %OUT%\bin\win64 || exit /b 1
-copy /y obj\sa12\shaderapidx9.dll %OUT%\bin\win64\ >nul || exit /b 1
-if %G64_PDB%==1 copy /y obj\sa12\shaderapidx9.pdb %OUT%\bin\win64\ >nul || exit /b 1
-copy /y obj\g64render.dll %OUT%\bin\win64\ >nul || exit /b 1
-if %G64_PDB%==1 copy /y obj\g64render.pdb %OUT%\bin\win64\ >nul || exit /b 1
-copy /y obj\g64stream.dll %OUT%\bin\win64\ >nul || exit /b 1
-if %G64_PDB%==1 copy /y obj\g64stream.pdb %OUT%\bin\win64\ >nul || exit /b 1
-rem the other replacement DLLs, each served only with its mod_* switch on and this computer's game build (tested_builds.h)
-for %%f in (obj\fs\filesystem_stdio obj\dc\datacache obj\sr\studiorender) do (
-  copy /y %%f.dll %OUT%\bin\win64\ >nul || exit /b 1
-  if %G64_PDB%==1 copy /y %%f.pdb %OUT%\bin\win64\ >nul || exit /b 1
+copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
+rem the module and the core; the module's symbols: CPU captures name its functions from them
+for %%f in (gthruster64-ingame gthruster64_core) do (
+  copy /y obj\%%f.dll %OUT%\ >nul || exit /b 1
+  if %G64_PDB%==1 copy /y obj\%%f.pdb %OUT%\ >nul || exit /b 1
+)
+rem the replacement DLLs, each served only with its mod_* switch on and this computer's game build (tested_builds.h): the redirect loader
+rem takes them from gthruster64\bin\win64. g64render.dll (the renderer behind them and behind the in-game module) and g64stream.dll (asset
+rem streaming) sit beside them: the fronts load them by full path
+for %%f in (sa12\shaderapidx9 g64render g64stream fs\filesystem_stdio dc\datacache sr\studiorender) do (
+  copy /y obj\%%f.dll %OUT%\bin\win64\ >nul || exit /b 1
+  if %G64_PDB%==1 copy /y obj\%%f.pdb %OUT%\bin\win64\ >nul || exit /b 1
 )
 copy /y obj\matsystem\materialsystem.dll %OUT%\bin\win64\ >nul || exit /b 1
 rem DLAA: g64dlaa.dll with NVIDIA's nvngx_dlss.dll and NVIDIA's DLSS license beside them, when the build had NVIDIA's DLSS SDK
 rem (build-dlaa.cmd; the GitHub build has not, and its release offers no DLAA)
-set G64_DLAA=0
-if exist obj\g64dlaa.dll if exist ..\third_party\nvidia-dlss\LICENSE.txt set G64_DLAA=1
-if %G64_DLAA%==1 (
+if exist ..\third_party\nvidia-dlss\include\nvsdk_ngx.h (
   copy /y obj\g64dlaa.dll %OUT%\bin\win64\ >nul || exit /b 1
   if %G64_PDB%==1 copy /y obj\g64dlaa.pdb %OUT%\bin\win64\ >nul || exit /b 1
   copy /y obj\nvngx_dlss.dll %OUT%\bin\win64\ >nul || exit /b 1
   copy /y ..\third_party\nvidia-dlss\LICENSE.txt %OUT%\bin\win64\nvngx_dlss-license.txt >nul || exit /b 1
 )
 rem FSR: g64fsr.dll with AMD's loader, upscaler and license beside it, when the build had AMD's FSR SDK (build-fsr.cmd)
-set G64_FSR=0
-if exist obj\g64fsr.dll if exist ..\third_party\amd-fsr\docs\license.md set G64_FSR=1
-if %G64_FSR%==1 (
+if exist ..\third_party\amd-fsr\upscalers\include\ffx_upscale.h (
   copy /y obj\g64fsr.dll %OUT%\bin\win64\ >nul || exit /b 1
   if %G64_PDB%==1 copy /y obj\g64fsr.pdb %OUT%\bin\win64\ >nul || exit /b 1
   for %%f in (loader upscaler) do copy /y obj\amd_fidelityfx_%%f_dx12.dll %OUT%\bin\win64\ >nul || exit /b 1
   copy /y ..\third_party\amd-fsr\docs\license.md %OUT%\bin\win64\amd_fidelityfx-license.txt >nul || exit /b 1
 )
-copy /y obj\publish\gthruster64.exe %OUT%\ >nul || exit /b 1
-copy /y launcher\uninstall.cmd %OUT%\ >nul || exit /b 1
-copy /y launcher\gthruster-options.txt %OUT%\ >nul || exit /b 1
-copy /y launcher\launcher.cfg %OUT%\ >nul || exit /b 1
-> %OUT%\version.txt echo %VERSION%
-rem the game build this release was tested with: this computer's, kept in tested-builds\tested-builds.txt (tracked) for a
-rem computer without the game, such as the GitHub build, which ships the list of the last package made next to the game
-if not defined GMOD_DIR set "GMOD_DIR=C:\Program Files (x86)\Steam\steamapps\common\GarrysMod"
-if exist "%GMOD_DIR%\bin\win64\engine.dll" (
-  %OUT%\gthruster64-launcher.exe --record-build %VERSION% "%GMOD_DIR%" || (echo could not hash the game binaries & exit /b 1)
-  copy /y %OUT%\tested-builds.txt tested-builds\tested-builds.txt >nul || exit /b 1
-) else (
-  copy /y tested-builds\tested-builds.txt %OUT%\ >nul || (echo no game folder and no tested-builds\tested-builds.txt & exit /b 1)
-  rem the DLLs were built against tested-builds\tested_builds.inc: the launcher's list must name the same game build
-  powershell -NoProfile -Command "$inc = Get-Content tested-builds\tested_builds.inc -Raw; $txt = Get-Content tested-builds\tested-builds.txt; $bad = foreach ($f in 'bin\win64\engine.dll','garrysmod\bin\win64\client.dll') { $h = ($txt | Where-Object { $_ -match ('^[0-9a-f]{64} ' + [regex]::Escape($f) + '$') } | Select-Object -Last 1) -replace ' .*$',''; if (-not $h -or -not $inc.Contains($h)) { $f } }; if ($bad) { Write-Host ('tested-builds.txt and tested_builds.inc name different game builds (' + ($bad -join ', ') + '): package once next to the game and commit both'); exit 1 }" || exit /b 1
-)
-del %OUT%\gamehash-cache.txt 2>nul
-del %OUT%\launcher.log 2>nul
-rem manifest: the shipped files the launcher checks and repairs (options and launcher.cfg are the user's)
-powershell -NoProfile -Command "$o='%OUT%'; $l=@('# gThruster64 shipped files: sha256 size path'); $files=@('gthruster64-launcher.exe','gthruster64-ingame.dll','gthruster64-ingame.pdb','gthruster64_core.dll','gthruster64_core.pdb','gthruster64.exe','uninstall.cmd','bin\win64\shaderapidx9.dll','bin\win64\shaderapidx9.pdb','bin\win64\g64render.dll','bin\win64\g64render.pdb','bin\win64\g64stream.dll','bin\win64\g64stream.pdb','bin\win64\filesystem_stdio.dll','bin\win64\filesystem_stdio.pdb','bin\win64\datacache.dll','bin\win64\datacache.pdb','bin\win64\studiorender.dll','bin\win64\studiorender.pdb','bin\win64\materialsystem.dll'); if ('%G64_DLAA%' -eq '1') { $files+=@('bin\win64\g64dlaa.dll','bin\win64\g64dlaa.pdb','bin\win64\nvngx_dlss.dll','bin\win64\nvngx_dlss-license.txt') }; if ('%G64_FSR%' -eq '1') { $files+=@('bin\win64\g64fsr.dll','bin\win64\g64fsr.pdb','bin\win64\amd_fidelityfx_loader_dx12.dll','bin\win64\amd_fidelityfx_upscaler_dx12.dll','bin\win64\amd_fidelityfx-license.txt') }; if ('%G64_PDB%' -ne '1') { $files=$files | Where-Object { $_ -notlike '*.pdb' } }; foreach($f in $files){ $p=Join-Path $o $f; $l+=('{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $p).Hash.ToLower(),(Get-Item $p).Length,$f) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
-pushd ..\release
-tar -a -cf gthruster64-%VERSION%.zip gthruster64 || (popd & exit /b 1)
-popd
-if %G64_PDB%==1 (>"%~dp0..\release-version.txt" echo %VERSION%) || exit /b 1
-echo packaged ..\release\gthruster64-%VERSION%.zip
+for %%f in (uninstall.cmd gthruster-options.txt launcher.cfg) do copy /y launcher\%%f %OUT%\ >nul || exit /b 1
+rem version.txt: the version, which is all the launcher and the module read, and below it where the build comes from. GitHub builds the
+rem version of a local package again with another compiler, so the number alone does not name one build
+set G64_ORIGIN=local build
+if %G64_PDB%==0 set G64_ORIGIN=release build %GITHUB_SHA%
+(echo %VERSION%& echo %G64_ORIGIN%) >%OUT%\version.txt || exit /b 1
+rem manifest: the shipped files the launcher checks and repairs, which are all but the user's own (options and launcher.cfg)
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $o=(Resolve-Path '%OUT%').Path; $l=@('# gThruster64 shipped files: sha256 size path'); $l+=Get-ChildItem $o -Recurse -File | Where-Object { 'gthruster-options.txt','launcher.cfg' -notcontains $_.Name } | Sort-Object FullName | ForEach-Object { '{0} {1} {2}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(),$_.Length,$_.FullName.Substring($o.Length+1) }; [IO.File]::WriteAllText((Join-Path $o 'manifest.txt'), ($l -join \"`n\") + \"`n\")" || exit /b 1
+if exist ..\release\gthruster64 rmdir /s /q ..\release\gthruster64
+if exist ..\release\gthruster64 (echo ..\release\gthruster64 is in use: close the program that has it open & exit /b 1)
+move %OUT% ..\release\gthruster64 >nul || (echo could not rename %OUT% & exit /b 1)
+rem Windows' own tar writes zips; another tar in PATH may not
+"%SystemRoot%\System32\tar.exe" -a -cf ..\release\%ZIP% -C ..\release gthruster64 || (echo could not write ..\release\%ZIP%& del ..\release\%ZIP% 2>nul & exit /b 1)
+if %G64_PDB%==0 goto packaged
+powershell -NoProfile -ExecutionPolicy Bypass -File next-version.ps1 -Record %VERSION% || (echo could not note version %VERSION%& del ..\release\%ZIP% & exit /b 1)
+copy /y ..\release\gthruster64\tested-builds.txt tested-builds\tested-builds.txt >nul || exit /b 1
+:packaged
+echo packaged ..\release\%ZIP%
+exit /b 0

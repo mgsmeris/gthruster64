@@ -111,8 +111,8 @@ struct G64StreamTaskDesc
 
 enum G64StreamBackend : int
 {
-    G64_STREAM_BACKEND_OVERLAPPED = 0,   // overlapped ReadFile on one completion port, every Windows
-    G64_STREAM_BACKEND_IORING = 1        // IoRing submission queue, Windows 11
+    G64_STREAM_BACKEND_OVERLAPPED = 0,   // overlapped ReadFile on one completion port
+    G64_STREAM_BACKEND_IORING = 1        // reserved: the IoRing submission queue, which this DLL does not read with
 };
 
 struct G64StreamStats
@@ -134,7 +134,7 @@ struct G64Stream
     uint32_t size;                       // sizeof(G64Stream) of the DLL that filled it
 
     // ---- files
-    // Opens `path` for reading (shared with other readers and writers). Null when it is not a readable file.
+    // Opens `path` for reading; others may read, write, rename and delete it meanwhile. Null when it is not a readable file.
     G64StreamFile* (*OpenFile)(const char* path);
     void (*AddRefFile)(G64StreamFile* file);
     void (*ReleaseFile)(G64StreamFile* file);
@@ -178,6 +178,11 @@ struct G64Stream
 
     // ---- information
     void (*GetStats)(G64StreamStats* stats);
+
+    // ---- files, with the sharing named
+    // OpenFile where `shareMode` (FILE_SHARE_* bits of Windows) says what others may do with the file while it is open; null
+    // also when somebody has it open in a way those bits do not allow.
+    G64StreamFile* (*OpenFileShared)(const char* path, uint32_t shareMode);
 };
 
 typedef const G64Stream* (*G64StreamGetFn)();

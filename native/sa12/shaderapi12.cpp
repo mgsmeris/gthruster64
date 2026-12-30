@@ -427,6 +427,7 @@ struct Adapter
 };
 
 static void StopWarmup();
+static void CloseGameFiles();
 static void ArmLossReport();
 static bool SceneMultisampled();     // the anti-aliasing method draws the scene multisampled
 class DeviceMgr;
@@ -644,7 +645,7 @@ public:
         Enumerate();
         return adapters.empty() ? INIT_FAILED : INIT_OK;
     }
-    void Shutdown() override { StopWarmup(); adapters.clear(); factory.Reset(); }
+    void Shutdown() override { StopWarmup(); CloseGameFiles(); adapters.clear(); factory.Reset(); }
 
     void Enumerate()
     {
@@ -819,6 +820,36 @@ public:
 
 static SnapshotTable s_snapshots;
 static ShaderManager s_shaders;
+
+// The game's file system as the shader files are read through it: the first slots of its base interface (VBaseFileSystem011) in
+// Garry's Mod's 64-bit build. The two forms of Size are in MSVC's order, the one by name first. A file handle is a pointer.
+class GameFileSlots
+{
+public:
+    virtual int Read(void* output, int size, void* file) = 0;
+    virtual int Write(const void* input, int size, void* file) = 0;
+    virtual void* Open(const char* fileName, const char* options, const char* pathId) = 0;
+    virtual void Close(void* file) = 0;
+    virtual void Seek(void* file, int position, int seekType) = 0;
+    virtual unsigned int Tell(void* file) = 0;
+    virtual unsigned int SizeByName(const char* fileName, const char* pathId) = 0;
+    virtual unsigned int SizeByHandle(void* file) = 0;
+};
+static std::atomic<GameFileSlots*> s_gameFiles{ nullptr };
+// ShaderManager::gameFile: the whole file as the search paths of pathId have it; false when none has it.
+static bool ReadGameFile(const char* path, const char* pathId, std::vector<uint8_t>& out)
+{
+    GameFileSlots* files = s_gameFiles;
+    void* file = files->Open(path, "rb", pathId);
+    if (!file) return false;
+    out.resize(files->SizeByHandle(file));
+    const bool whole = !out.empty() && files->Read(out.data(), int(out.size()), file) == int(out.size());
+    files->Close(file);
+    return whole;
+}
+// The file system outlives the shader API only until the game unloads it: from the shader API's shutdown on, the shader manager's
+// threads no longer read through it.
+static void CloseGameFiles() { s_shaders.SetGameFilesOpen(false); }
 static void* ShaderFactory(const char* name, int* rc);     // what DeviceMgr::SetMode returns
 static void InvokeModeChangeCallbacks();
 static std::wstring g_gameRoot;   // the GarrysMod folder; empty: from the executable's path
@@ -906,6 +937,20 @@ public:
             frame.Destroy();
             return false;
         }
+        // The base interface of the file system the material system connected. It is asked for under its own name first: a
+        // stand-in for the file system (the material system's offline tests) has no more than this interface, whatever name it
+        // is asked under. The stock material system itself serves the full interface only (stock shaderapidx9 asks for that
+        // one); its object holds the base interface one pointer in. Taken with every device: the shader API may have been shut
+        // down and started again.
+        void* baseFiles = g_mgr->appFactory ? g_mgr->appFactory("VBaseFileSystem011", nullptr) : nullptr;
+        if (!baseFiles && g_mgr->appFactory)
+            if (void* fileSystem = g_mgr->appFactory("VFileSystem022", nullptr)) baseFiles = static_cast<void**>(fileSystem) + 1;
+        if (baseFiles)
+        {
+            s_gameFiles = static_cast<GameFileSlots*>(baseFiles);
+            if (!s_shaders.Opened()) s_shaders.gameFile = ReadGameFile;
+            s_shaders.SetGameFilesOpen(true);
+        }
         if (!s_shaders.Opened())
         {
             s_shaders.log = Say;
@@ -913,6 +958,7 @@ public:
             // combos compile in the background; SA12_SYNC_SHADERS=1 (offline tests): at first draw
             char sync[4] = {};
             s_shaders.async = !(GetEnvironmentVariableA("SA12_SYNC_SHADERS", sync, sizeof sync) && sync[0] == '1');
+            Say("shaderapi12: shader files are read %s", s_shaders.gameFile ? "through the game's file system" : "from the game's folder and packs (no file system connected)");
             s_shaders.Open(g_gameRoot.empty() ? ShaderManager::GameRoot() : g_gameRoot);
         }
         render.log = Say;
@@ -1054,6 +1100,26 @@ public:
     // The frame's main view has not drawn its world yet: a two-dimensional draw now is one of a sky hook, not the interface, and does not
     // end the scene. Set before the buffer that has the world runs, so workers read a value that no run changes.
     bool mainWorldAhead = false;
+    // Nor is a two-dimensional draw of a script inside the main view (cam.Start2D in a hook after the opaque or the translucent pass).
+    // The client ends every main view with the view model's pass, which narrows the depth range and restores it whether or not a view
+    // model is drawn (client.dll, CViewRender::DrawViewModels), so from the main view's world to that restore the scene goes on. Should
+    // a main view come without the pass, the frame ends its scene when it is presented and the views after it end theirs at the first
+    // two-dimensional draw, until one has the pass again. Changed outside parallel runs only, like mainWorldAhead.
+    bool viewModelPassAhead = false, viewModelRangeNarrowed = false, viewModelPassExpected = true;
+    bool InsideMainView() const { return mainWorldAhead || (viewModelPassAhead && viewModelPassExpected); }
+    void BeginMainView()
+    {
+        mainWorldAhead = false;
+        viewModelPassAhead = true;
+        viewModelRangeNarrowed = false;
+    }
+    // The far end of the depth range set for the back buffer.
+    void NoteDepthRange(float maxZ)
+    {
+        if (!viewModelPassAhead) return;
+        if (maxZ < 1.0f) viewModelRangeNarrowed = true;
+        else if (viewModelRangeNarrowed) { viewModelPassAhead = false; viewModelPassExpected = true; }
+    }
     // Of the back buffer's depth since its last clear: whether the view's world has begun, and whether something else was drawn into it
     // before. Such a thing may move, and must not hide a prop.
     bool worldBegan = false, foreignDepth = false;
@@ -1120,6 +1186,8 @@ public:
         if (sceneDrawn && !sceneFinished) FinishScene();
         else render.EndMultisampling();      // a frame without a scene (a menu) drawn into the multisampled targets
         sceneDrawn = sceneFinished = mainWorldAhead = false;
+        if (viewModelPassAhead) viewModelPassExpected = false;
+        viewModelPassAhead = false;
         render.viewModelDepth = 0.0f;
     }
 
@@ -2145,7 +2213,7 @@ public:
             break;
         case DrawKind::Interface:
             if (!d.sceneDrawn) d.interfaceDrawn = true;
-            else if (!d.mainWorldAhead) d.FinishScene();
+            else if (!d.InsideMainView()) d.FinishScene();
             break;
         case DrawKind::Other: break;
         }
@@ -2174,7 +2242,7 @@ public:
             break;
         case DrawKind::Interface:
             if (!fx.sceneDraw && !d.sceneDrawn) fx.interfaceFirst = true;
-            else if (!d.mainWorldAhead) RunHazard("the end of the scene");
+            else if (!d.InsideMainView()) RunHazard("the end of the scene");
             break;
         case DrawKind::Other: break;
         }
@@ -3459,6 +3527,8 @@ public:
     {
         if (n != 1 || !v) return;
         viewport = v[0]; viewportSet = true;
+        // the material system sets a depth range through the viewport, outside the runs its workers record
+        if (rtColor == SHADER_RENDERTARGET_BACKBUFFER && !InRun()) device->NoteDepthRange(viewport.m_flMaxZ);
         int maxW = int(device->frame.width), maxH = int(device->frame.height);
         if (rtColor > 0 && device->tex.dev)
         {
@@ -4123,6 +4193,12 @@ extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder)
 extern "C" uint64_t Sa12UploadBlocksMade() { return sa12::Stream::blocksMade.load(std::memory_order_relaxed); }
 extern "C" IShaderAPI* Sa12RecorderApi(Sa12Recorder* recorder) { return &recorder->api; }
 
+extern "C" bool Sa12SceneEndPending()
+{
+    const sa12::Device& d = sa12::s_dev;
+    return d.TracksScene() && d.sceneDrawn && !d.sceneFinished && !d.InsideMainView();
+}
+
 extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* cut)
 {
     using namespace sa12;
@@ -4196,7 +4272,7 @@ extern "C" int Sa12RunKeepable(Sa12Recorder* const* recorders, int count)
     for (int i = 0; i < count; i++)
     {
         const sa12::SceneEffects& fx = recorders[i]->run.scene;
-        if (fx.interfaceFirst && sceneDrawn && !sa12::s_dev.mainWorldAhead) return i;
+        if (fx.interfaceFirst && sceneDrawn && !sa12::s_dev.InsideMainView()) return i;
         sceneDrawn = sceneDrawn || fx.sceneDraw;
     }
     return count;
@@ -4327,7 +4403,7 @@ extern "C" void Sa12WorldBegins(bool mainWorld)
 {
     sa12::ApiLock lock;
     sa12::s_dev.worldBegan = true;
-    if (mainWorld) sa12::s_dev.mainWorldAhead = false;
+    if (mainWorld) sa12::s_dev.BeginMainView();
 }
 // Any thread: the captures refused so far because the scene's depth was no longer its own, and because a script had drawn into it.
 extern "C" void Sa12OccluderRefusals(uint64_t* sceneEnded, uint64_t* foreignDepth)

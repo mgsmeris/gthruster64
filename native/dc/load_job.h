@@ -11,6 +11,8 @@
 
 namespace g64dc {
 
+constexpr int kWantedFrames = 2;   // a mesh a getter missed in this frame or the one before is waited for by something on screen
+
 struct LoadJob {
     MdlCache* cache = nullptr;
     MdlHandle handle = kInvalidMdlHandle;
@@ -37,6 +39,7 @@ struct LoadJob {
     std::unique_ptr<Block> building;
     G64Counter buildDone = {};
     int buildFrame = 0;                    // the frame the build was started in
+    int wantedFrame = -kWantedFrames;      // the frame the hardware getter last answered null for this mesh; the builds of those go first
     bool builtOk = false;
 
     // The walk over included models for a collision set (no file): which one is next, which one it waits for, which one it shares.

@@ -1,7 +1,7 @@
 // Fakes of the two material system services the model build uses (geometry_api.h), for the offline tests: a geometry
 // service that keeps every blob it is given and counts creations and releases, and a material source that answers
 // every path with a deterministic material of one of several vertex formats, so a model with several skins gets groups
-// in different formats.
+// in different formats, and counts the references taken on its materials.
 #pragma once
 #include "geometry_api.h"
 
@@ -75,7 +75,11 @@ public:
         return info;
     }
     void reportMissing(const char* path, const char* prefix) override { reports.push_back(std::string(prefix) + path); }
+    // A material's object is the number of references on it.
+    void retain(void* material) override { ++*static_cast<int*>(material); ++held; }
+    void release(void* material) override { badReleases += (*static_cast<int*>(material))-- <= 0; --held; }
     size_t lookups = 0;
+    int held = 0, badReleases = 0;               // references that are out, and releases of a material that had none
     std::vector<std::string> reports;
 
 private:

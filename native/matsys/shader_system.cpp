@@ -251,7 +251,9 @@ public:
 
     void LoadTexture(IMaterialVar* textureVar, const char* textureGroup, int additionalCreationFlags) override {
         if (!textureVar || !textureVar->IsDefined() || textureVar->type() == MATERIAL_VAR_TYPE_TEXTURE) return;
-        textureVar->SetTextureValue(owner_.textures_->load(textureVar->GetStringValue(), textureGroup, additionalCreationFlags));
+        ITexture* texture = owner_.textures_->load(textureVar->GetStringValue(), textureGroup, additionalCreationFlags);
+        textureVar->SetTextureValue(texture);
+        owner_.textures_->release(texture);   // the variable holds its own, and the texture goes with the last variable that names it
     }
     void LoadBumpMap(IMaterialVar* textureVar, const char* textureGroup) override {
         LoadTexture(textureVar, textureGroup, kNormalMapFlag);
@@ -272,6 +274,7 @@ public:
             cubemap = owner_.textures_->loadCubeMap(owner_.cubemapFile(kDefaultCubemap).c_str(), additionalCreationFlags);
         }
         textureVar->SetTextureValue(cubemap);
+        owner_.textures_->release(cubemap);
     }
 
 private:

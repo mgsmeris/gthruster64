@@ -2,6 +2,11 @@
 // glints of one eye (0x180024610) with the eye record the stock eye function (0x1800250A0) fills, and the regenerator
 // (0x180023AA0) drawing into a BGRA8888 image through a fake VTF texture, pixel for pixel. The lights, the eyes and the camera
 // are random; stock gets the structures the engine would hand it.
+//
+//   eyeglinttest.exe [--game <Garry's Mod folder>] [--no-game]
+//
+// Exit code 0 when every check holds, 1 when one fails. Without the stock DLL of the build the addresses were read from nothing is
+// compared: the run says SKIPPED and returns 3, or 0 when --no-game says the game may be missing.
 #include "eye_glint.h"
 #include "sr_fake_a2.h"
 #include "stock_dll.h"
@@ -560,13 +565,18 @@ void testStockEyeGlint(const StockStudioRender& stock) {
 
 int main(int argc, char** argv) {
     std::string gameDirectory = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
-    for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--game" && i + 1 < argc) gameDirectory = argv[++i];
+    bool gameMayBeMissing = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--game" && i + 1 < argc) gameDirectory = argv[++i];
+        else if (argument == "--no-game") gameMayBeMissing = true;
+    }
     StockStudioRender stock;
     std::string error;
     if (!stock.load(gameDirectory, &error)) {
-        printf("stock: not available (%s), the glint comparisons are skipped\n", error.c_str());
-        return 0;
+        // Every check here is a comparison with the stock DLL: without it nothing was tested, which is not a pass.
+        printf("SKIPPED the glint comparisons: the stock studiorender.dll is not available (%s)\n", error.c_str());
+        return gameMayBeMissing ? 0 : kExitComparisonSkipped;
     }
     testGamma(stock);
     testList(stock);

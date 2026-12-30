@@ -6,6 +6,14 @@
 //   eyes       the eye parameters for a given eyeball
 //   bone box   the box of a posed model against the plain arithmetic, bone by bone
 //   lending    draws that read a locked block in place against draws that copy it
+//   hidden     a model the occluders hide is left out and reports the LOD of the draw that was not made
+//   materials  a model holds its materials from LoadModel to UnloadModel, one reference per material and loaded LOD
+//
+//   fronttest.exe [--game <Garry's Mod folder>] [--no-game]
+//
+// Exit code 0 when every check holds, 1 when one fails. Where the stock DLL is missing or another build than the addresses were read
+// from, its comparisons are left out: the run says SKIPPED and returns 3. With --no-game the game may be missing: the same run
+// returns 0, and so does one that finds no packs and leaves out the parts on the game's models.
 #include "bone_box.h"
 #include "corpus.h"
 #include "decal_triangles.h"
@@ -77,11 +85,12 @@ uint64_t readQword(const std::vector<uint8_t>& bytes, size_t offset) {
     return value;
 }
 
-void testStockVtable(const std::string& gameDirectory) {
+// False when the DLL is not there and nothing was compared.
+bool testStockVtable(const std::string& gameDirectory) {
     const std::vector<uint8_t> dll = readFile(gameDirectory + "\\bin\\win64\\studiorender.dll");
     if (dll.size() < kSlots * 8) {
-        printf("layout: studiorender.dll not found, stock table check skipped\n");
-        return;
+        printf("SKIPPED the stock table check: studiorender.dll not found under %s\n", gameDirectory.c_str());
+        return false;
     }
     // The table is contiguous in the file whatever the section's raw offset: find slot 7, confirm slot 29 and read the rest.
     const uint64_t first = kStockImageBase + kStockSlotRva[kSlotMatStub];
@@ -93,11 +102,12 @@ void testStockVtable(const std::string& gameDirectory) {
             found = true;
         }
     check(found, "the stock vtable of VStudioRender025 is in the DLL");
-    if (!found) return;
+    if (!found) return true;
     size_t same = 0;
     for (size_t slot = 0; slot < kSlots; ++slot) same += readQword(dll, table + slot * 8) == kStockImageBase + kStockSlotRva[slot];
     check(same == kSlots, "the slot table matches the stock vtable", std::to_string(same) + " of 53");
     printf("layout: stock vtable at file offset 0x%zx, %zu of %zu slots as listed\n", table, same, kSlots);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1061,7 +1071,7 @@ void testPendingModels(const PackLibrary& library, const std::vector<std::string
           "G64StudioRender001 is served before the renderer is connected, and builds nothing then");
     check(rig.front.QueryInterface("G64StudioRender000") == nullptr, "no other version is served");
 
-    size_t models = 0, lists = 0, listed = 0, differ = 0, failedAnswered = 0, buildsDiffer = 0, kept = 0;
+    size_t models = 0, lists = 0, listed = 0, differ = 0, failedAnswered = 0, buildsDiffer = 0, kept = 0, holdsDiffer = 0;
     std::vector<Material*> before(kMaterials), after(kMaterials);
     for (size_t i = 0; i < paths.size(); i += std::max<size_t>(1, paths.size() / kModels)) {
         ModelFiles files;
@@ -1100,7 +1110,7 @@ void testPendingModels(const PackLibrary& library, const std::vector<std::string
         StudioHardwareData hardware{};
         const bool loaded = rig.front.LoadModel(header.data(), files.vtx.data(), &hardware);
         bool same = loaded == (result == g64dc::ext::FinishResult::Ready) && header == otherHeader;
-        if (same && loaded) same = test::sameHardwareData(hardware, stepped) && hardwareModelOf(&hardware)->optimizedData == hardwareModelOf(&stepped)->optimizedData;
+        if (same && loaded) same = test::sameHardwareData(hardware, stepped) && hardwareModelOf(&hardware)->optimizedData == files.vtx && hardwareModelOf(&stepped)->optimizedData == files.vtx;
         buildsDiffer += !same;
         if (stepped.lods) rig.front.UnloadModel(&stepped);
 
@@ -1122,7 +1132,12 @@ void testPendingModels(const PackLibrary& library, const std::vector<std::string
         failedAnswered += rig.front.GetMaterialListFromBodyAndSkin(1, 0, 0, kMaterials, after.data()) != 0;   // given up, or a model without body parts
         rig.front.BeginFrame();
         rig.front.EndFrame();
-        if (loaded) rig.front.UnloadModel(&hardware);
+        // The lists are let go of by now and the other model is unloaded: what is held is the loaded model's, until its unload.
+        if (loaded) {
+            holdsDiffer += materials.held != test::materialHoldsOf(hardware);
+            rig.front.UnloadModel(&hardware);
+        }
+        holdsDiffer += materials.held != 0;
         rig.files.files.erase(header.data());
         ++models;
     }
@@ -1132,6 +1147,7 @@ void testPendingModels(const PackLibrary& library, const std::vector<std::string
     check(failedAnswered == 0, "a model without a mesh lists no material");
     check(buildsDiffer == 0, "a model built in steps equals the one LoadModel makes, header and .vtx copy included");
     check(kept > 0 && rig.front.pendingMaterialLists() == 0 && materials.held == 0 && materials.badReleases == 0, "the listed materials are held until the mesh is there, and no longer");
+    check(holdsDiffer == 0, "a loaded model holds one reference per material and loaded LOD from LoadModel to UnloadModel", std::to_string(holdsDiffer) + " differ");
 }
 
 // The box an animated model is tested with against the occluders holds every vertex of the model, in poses no animation makes: bones
@@ -1229,6 +1245,52 @@ void testOccluderBoxes(const PackLibrary& library, const std::vector<std::string
     check(outside == 0, "the box holds every vertex in any pose", std::to_string(outside) + " outside");
     check(notCulled == 0, "a hidden model records nothing, a visible one does", std::to_string(notCulled));
     check(culledPastDepth == 0, "a hidden model with a material that ignores depth is drawn", std::to_string(culledPastDepth));
+}
+
+// Stock draws every model it is given and writes the LOD it used into the caller's info and results. A model the occluders hide is
+// left out here, and the caller is told the LOD and the metric of the draw that was not made: the same as when the model is seen, at
+// distances that reach the lower LODs.
+void testHiddenLod(const PackLibrary& library, const std::vector<std::string>& paths) {
+    constexpr size_t kModels = 30;
+    constexpr float kDistances[] = {0.0f, 40.0f, 400.0f, 4000.0f, 40000.0f};
+    size_t models = 0, compared = 0, lower = 0, drawn = 0, differ = 0;
+    for (size_t at = 0; at < paths.size() && models < kModels; ++at) {
+        FrontRig rig(StudioDrawer::Mode::Inline, 1);
+        Scene scene;
+        if (!loadScene(library, {paths[at]}, rig, &scene)) continue;
+        ++models;
+        std::vector<BoneMatrix> bones(static_cast<size_t>(reinterpret_cast<const MdlHeader*>(scene.header.data())->numBones));
+        for (BoneMatrix& m : bones) { m = {}; m.m[0][0] = m.m[1][1] = m.m[2][2] = 1.0f; }
+        // One draw in a frame of its own. The LOD is asked for anew each time: the call writes its answer over the request.
+        const auto draw = [&](float distance, bool hidden, DrawModelResults* results) {
+            DrawModelInfo info = {};
+            info.studioHdr = scene.header.data();
+            info.hardwareData = &scene.hardware;
+            info.lod = kLodComputed;
+            rig.render.boxIsHidden = [hidden](const float*, const float*, const float (*)[4]) { return hidden; };
+            rig.front.BeginFrame();
+            rig.front.DrawModel(results, info, reinterpret_cast<Matrix3x4*>(bones.data()), nullptr, nullptr, {distance, 0, 0}, 0);
+            rig.front.EndFrame();
+            rig.render.presentFrame();
+            rig.render.executeFrames();
+            return info.lod;
+        };
+        for (const float distance : kDistances) {
+            DrawModelResults seen = {}, unseen = {};
+            const int seenLod = draw(distance, false, &seen);
+            const int unseenLod = draw(distance, true, &unseen);
+            drawn += !rig.render.frames.back().empty();
+            ++compared;
+            lower += seenLod > scene.hardware.rootLod;
+            differ += unseenLod != seenLod || unseen.lodUsed != seen.lodUsed || unseen.lodMetricBits != seen.lodMetricBits || unseen.lodUsed != unseenLod;
+        }
+        rig.render.boxIsHidden = nullptr;
+        rig.front.UnloadModel(&scene.hardware);
+    }
+    printf("hidden models: %zu models at %zu distances, %zu of the draws use a lower LOD; %zu hidden ones report another LOD or metric than the seen ones\n", models,
+           std::size(kDistances), lower, differ);
+    check(models >= 20 && lower > 0 && drawn == 0, "the hidden models are left out, and the distances reach lower LODs", std::to_string(drawn) + " drawn");
+    check(differ == 0 && compared > 0, "a hidden model reports the LOD and the metric of the draw that was left out", std::to_string(differ) + " differ");
 }
 
 // The arithmetic of bone_box.h, one bone and one weight at a time.
@@ -2133,14 +2195,21 @@ void testEyelids(const StockStudioRender* stock) {
 
 int main(int argc, char** argv) {
     std::string gameDirectory = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod";
-    for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--game" && i + 1 < argc) gameDirectory = argv[++i];
+    bool gameMayBeMissing = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string argument = argv[i];
+        if (argument == "--game" && i + 1 < argc) gameDirectory = argv[++i];
+        else if (argument == "--no-game") gameMayBeMissing = true;
+    }
 
-    testStockVtable(gameDirectory);
+    bool skipped = !testStockVtable(gameDirectory);
     StockStudioRender stock;
     std::string stockError;
     const bool stockLoaded = stock.load(gameDirectory, &stockError);
-    if (!stockLoaded) printf("stock: not available (%s), the comparisons with the stock functions are skipped\n", stockError.c_str());
+    if (!stockLoaded) {
+        printf("SKIPPED the comparisons with the stock functions: the stock studiorender.dll is not available (%s)\n", stockError.c_str());
+        skipped = true;
+    }
     testLighting(stockLoaded ? &stock : nullptr);
     if (stockLoaded) {
         testDecalsAgainstStock(stock);
@@ -2158,8 +2227,12 @@ int main(int argc, char** argv) {
 
     PackLibrary library;
     if (library.mount(defaultPacks(gameDirectory)) == 0) {
-        printf("FAIL no packs: the game is not installed here\n");
-        return 1;
+        if (!gameMayBeMissing) {
+            printf("FAIL no packs: the game is not installed here\n");
+            return 1;
+        }
+        printf("%d checks, %s; SKIPPED the parts on the game's models: no packs under %s\n", checks, failures ? "FAILED" : "those that ran hold", gameDirectory.c_str());
+        return failures ? 1 : 0;
     }
     std::vector<std::string> paths = library.modelPaths();
     std::vector<std::string> candidates;
@@ -2177,8 +2250,11 @@ int main(int argc, char** argv) {
     testFrontTriangles(library, candidates);
     testPendingModels(library, paths);
     testOccluderBoxes(library, candidates);
+    testHiddenLod(library, candidates);
     testDebugDraws(library, candidates);
 
-    printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");
-    return failures ? 1 : 0;
+    if (failures || !skipped) printf("%d checks, %s\n", checks, failures ? "FAILED" : "all front checks hold");
+    else printf("%d checks, those that ran hold; SKIPPED the comparisons with the stock studiorender.dll\n", checks);
+    // A run that left the stock comparisons out is not a pass, unless the game may be missing.
+    return failures ? 1 : skipped && !gameMayBeMissing ? kExitComparisonSkipped : 0;
 }

@@ -72,13 +72,18 @@ struct HardwareModel {
     std::vector<float> boneReach, boneFlexReach;   // as ModelData's
     Vec3 meshLow{0, 0, 0}, meshHigh{-1, -1, -1};
     std::vector<void*> materials;               // per texture of the .mdl
+    // The references the model holds on `materials`, as stock does from LoadModel to UnloadModel: `materialHolds` on each, one for
+    // every LOD that is loaded (stock 0x1800633FC and 0x1800650F0). `materialSource` is null while it holds none.
+    MaterialSource* materialSource = nullptr;
+    int materialHolds = 0;
     std::vector<int32_t> materialFlags;
     std::vector<uint8_t> materialTranslucent;   // per texture: drawn in the translucent pass
     std::vector<uint8_t> materialNoDecal;       // per texture: decals skip meshes that use it
     std::shared_ptr<const DecalGeometry> decals;   // set when the model gets its first decal list (decals.h)
     std::shared_ptr<const TriangleGeometry> triangles;   // set by the model's first GetTriangles (triangles.h)
     // A copy of the .vtx LoadModel was given, which the decal and triangle builds read again later: the stock data cache
-    // frees its own as soon as LoadModel returns (datacache.dll 0x18000B84E, after the decompression of an LZMA .vtx).
+    // frees its own as soon as LoadModel returns (datacache.dll 0x18000B84E, after the decompression of an LZMA .vtx). The
+    // asynchronous build makes it on a worker (model_build.h); finishModel() on its own leaves it empty.
     std::vector<uint8_t> optimizedData;
     GeometryService* service = nullptr;
     // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
@@ -98,9 +103,15 @@ struct HardwareModel {
     HardwareModel(const HardwareModel&) = delete;
     HardwareModel& operator=(const HardwareModel&) = delete;
     ~HardwareModel() {
+        releaseMaterials();
         for (const LodGeometry& lod : lodGeometry)
             for (const GeometryHandle handle : lod.geometries) service->releaseGeometry(handle);
     }
+
+    // Game thread. Takes `perMaterial` references on every material of the model.
+    void holdMaterials(MaterialSource& source, int perMaterial);
+    // Game thread. Gives them back, once: a model that holds none is left alone.
+    void releaseMaterials();
 };
 
 struct FinishResult {
@@ -152,17 +163,20 @@ std::vector<GeometryJob> planGeometry(const MdlView& mdl, const ModelData& data,
 // Packs and creates one geometry. Reads `data`, calls the service (any thread), writes only `*output`.
 void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryService& geometry, GeometryOutput* output);
 
-// Fills `hardwareData` from the finished jobs (`outputs[i]` belongs to `jobs[i]`). `data` is consumed. On failure the
-// geometry of every output is released and nothing is left behind.
+// Game thread. Fills `hardwareData` from the finished jobs (`outputs[i]` belongs to `jobs[i]`); the model takes its references on
+// the materials of `infos`, which `materials` gave. `data` is consumed. On failure the geometry of every output is released and
+// nothing is left behind, no reference either.
 bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<MaterialInfo>& infos, const std::vector<GeometryJob>& jobs,
-                  std::vector<GeometryOutput>&& outputs, GeometryService& geometry, StudioHardwareData* hardwareData, FinishResult* result, std::string* error);
+                  std::vector<GeometryOutput>&& outputs, MaterialSource& materials, GeometryService& geometry, StudioHardwareData* hardwareData,
+                  FinishResult* result, std::string* error);
 
 // Creates the geometry of `data` (consumed) and fills `hardwareData`. Returns false with a reason and leaves nothing
 // behind on failure. `mdl` is the model's header file; `data` comes from prepareModel() on the same files.
 bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials, GeometryService& geometry,
                  StudioHardwareData* hardwareData, FinishResult* result, std::string* error);
 
-// Releases the geometry (the service defers the actual free past the frames that may still draw it) and frees the HardwareModel `hardwareData` came from. Safe on a zeroed struct.
+// Releases the geometry (the service defers the actual free past the frames that may still draw it) and the references on the materials,
+// and frees the HardwareModel `hardwareData` came from. Safe on a zeroed struct.
 void unloadModel(StudioHardwareData* hardwareData);
 
 // The object behind a published studiohwdata_t (null for an empty one).

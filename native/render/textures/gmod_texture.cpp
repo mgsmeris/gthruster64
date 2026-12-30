@@ -105,6 +105,16 @@ void TextureFront::regenerate(gmod::Rect* rect, uint32_t extraFlags) {
     }
     gmod::Rect whole = {0, 0, static_cast<int>(p.actualWidth), static_cast<int>(p.actualHeight)};
     regenerator_->RegenerateTextureBits(this, &scratch_, rect ? rect : &whole);
+    // Stock uploads the rectangle it asked the regenerator for and nothing else (ReconstructPartialTexture). Here that is done for
+    // a texture without mips that has its whole image, which is what a page of characters is from its second character on: one
+    // small rectangle goes up per character first drawn.
+    if (rect && rect->x >= 0 && rect->y >= 0 && rect->width > 0 && rect->height > 0 && rect->width <= whole.width - rect->x &&
+        rect->height <= whole.height - rect->y &&
+        texture_->uploadRegion(p.format, scratch_.ImageData(0, 0, 0), static_cast<uint32_t>(rect->x), static_cast<uint32_t>(rect->y),
+                               static_cast<uint32_t>(rect->width), static_cast<uint32_t>(rect->height))) {
+        texture_->flushUploadsCollected();
+        return;
+    }
     for (int mip = 0; mip < scratch_.MipCount(); mip++) texture_->uploadImage(static_cast<uint32_t>(mip), 0, 0, p.format, scratch_.ImageData(0, 0, mip));
     texture_->flushUploads();
 }

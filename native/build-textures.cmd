@@ -8,7 +8,7 @@ cd /d "%~dp0"
 if not exist obj mkdir obj
 if not exist obj\tex mkdir obj\tex
 set TEX_SOURCES=render\textures\image_format.cpp render\textures\vtf_file.cpp render\textures\pixel_convert.cpp render\textures\gpu_texture.cpp render\textures\gpu_upload.cpp render\textures\texture.cpp render\textures\texture_special.cpp render\textures\scratch_vtf.cpp render\textures\gmod_texture.cpp
-set FS_SOURCES=fs\io.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp fs\file.cpp fs\file_system.cpp fs\file_ops.cpp fs\held_files.cpp fs\memory_files.cpp fs\search_paths.cpp fs\gma.cpp fs\whitelist.cpp fs\bsp_pack.cpp fs\report.cpp fs\async.cpp
+set FS_SOURCES=fs\io.cpp fs\vpk.cpp fs\pack.cpp fs\path.cpp fs\file.cpp fs\file_system.cpp fs\file_ops.cpp fs\held_files.cpp fs\memory_files.cpp fs\dir_cache.cpp fs\search_paths.cpp fs\gma.cpp fs\whitelist.cpp fs\bsp_pack.cpp fs\report.cpp fs\async.cpp
 set LZMA=..\sdk2013\mp\src\utils\lzma\C
 if not exist obj\LzmaDec.obj cl /nologo /c /O2 /MT /D_7ZIP_ST /Foobj\LzmaDec.obj %LZMA%\LzmaDec.c >nul || exit /b 1
 set FLAGS=/nologo /O2 /EHsc /std:c++20 /W4 /MT /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS

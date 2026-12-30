@@ -110,6 +110,10 @@ static int MkMeta(lua_State* L)
 }
 
 static int (*p_testPcall)(lua_State*, int);
+// Parts left out because what they need is not on every PC that has the game (a map pack a server sent, a CPU feature). Each
+// says so in its own line, their number is given at the end of the run, and they do not fail it; a missing game does
+// (lua_shared.dll, at the start).
+static int g_optionalSkips;
 
 static std::string Run(const char* script = Script, bool reg = false, bool hookTasks = false)
 {
@@ -776,8 +780,9 @@ static bool TestJobPool()
 #include "ikguard.h"
 #include <thread>
 #include <vector>
-// Threaded bones: both sites match the installed client.dll (on a private copy of its
-// image), and the worker hook sends entities with Lua callbacks or a manipulator back.
+// Threaded bones: the sites match the installed client.dll (on a private copy of its
+// image), the worker hook sends entities with Lua callbacks or a manipulator back, and
+// no position that Lua has a function for is resolved during the pass.
 namespace fakebones
 {
 static void* g_manip;
@@ -811,6 +816,19 @@ static bool TestBones()
     {
         const char* why = bones::CheckSites(cl);
         expect(!why, why ? why : "");
+        expect(bones::HookPositionSite(cl) && bones::HookSetupCount(cl) && bones::CheckSites(cl), "a patched position resolution and setup call are not patched again");
+        expect(!bones::UnhookSetupCount() && !bones::UnhookPositionSite() && !bones::CheckSites(cl), "both patches come out and leave the known build");
+        int toStub = 0;
+        expect(bones::HookSetupEntry(cl) && cl[bones::RvaSetupEntry] == 0xE9 && bones::CheckSites(cl), "a patched entry of SetupBones is not patched again");
+        memcpy(&toStub, cl + bones::RvaSetupEntry + 1, sizeof toStub);
+        expect(cl + bones::RvaSetupResume + toStub == bones::Stubs(cl) + bones::PositionStubSize, "the entry jumps to its stub");
+        expect(!bones::UnhookSetupEntry() && !memcmp(cl + bones::RvaSetupEntry, bones::SetupEntryCode, sizeof bones::SetupEntryCode) && !bones::CheckSites(cl),
+               "the patch at the entry comes out and leaves the known build");
+        expect(bones::HookCallbackLoop(cl) && cl[bones::RvaCallbackLoop] == 0xE9 && bones::CheckSites(cl), "a patched loop of the Lua bone callbacks is not patched again");
+        memcpy(&toStub, cl + bones::RvaCallbackLoop + 1, sizeof toStub);
+        expect(cl + bones::RvaCallbackLoop + 5 + toStub == bones::Stubs(cl) + bones::PositionStubSize + bones::SetupStubSize, "the test of the callback count jumps to its stub");
+        expect(!bones::UnhookCallbackLoop() && !memcmp(cl + bones::RvaCallbackLoop, bones::CallbackLoopCode, sizeof bones::CallbackLoopCode) && !bones::CheckSites(cl),
+               "the patch at the loop comes out and leaves the known build");
         expect(bones::Write(cl + bones::RvaFlagTest, bones::FlagNew, 2) && bones::CheckSites(cl), "a rewritten switch is not rewritten again");
         VirtualFree(cl, 0, MEM_RELEASE); FreeLibrary(img);
     }
@@ -848,7 +866,136 @@ static bool TestBones()
     *reinterpret_cast<const void**>(ent + bones::OffStudio) = studio; *reinterpret_cast<int*>(ent + bones::OffBoneCount) = 60;
     bones::HookWorker(&item);
     expect(fakebones::g_forwarded == 2, "and runs on the worker again once model and array agree");
-    printf("threaded bones: %s\n", bad ? "FAILED" : "sites match the installed build, Lua guard and model re-checked on the worker");
+
+    // an unresolved position keeps the entity on the game thread only when Lua has a function for it
+    *reinterpret_cast<uint32_t*>(ent + bones::OffMoveParent) = bones::NoEntity;
+    *reinterpret_cast<uint32_t*>(ent + bones::OffFlags) = bones::UnresolvedPosition;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 3, "an entity with an unresolved position that Lua has no function for runs on the worker");
+    *reinterpret_cast<int*>(ent + bones::OffLuaPosition + bones::LuaObjectTypeAt) = bones::LuaFunction;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 3 && bones::g_leftLuaPosition == 1, "an entity whose unresolved position Lua has a function for stays on the game thread");
+    *reinterpret_cast<uint32_t*>(ent + bones::OffFlags) = 0;
+    bones::HookWorker(&item);
+    expect(fakebones::g_forwarded == 4, "and runs on the worker once the position is resolved");
+
+    // positions asked for during the pass and the setups counted outside it: a client of zeroes with a list of two entities
+    auto client = static_cast<unsigned char*>(VirtualAlloc(nullptr, bones::RvaInPass + 1, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    alignas(16) static char parent[0x2000], list[2 * bones::ListEntrySize];
+    expect(client != nullptr, "memory for a client image");
+    if (client)
+    {
+        *reinterpret_cast<void***>(parent) = vt;
+        *reinterpret_cast<uint32_t*>(parent + bones::OffMoveParent) = bones::NoEntity;
+        *reinterpret_cast<const char**>(list + bones::ListEntrySize + bones::ListEntryEntity) = parent;   // entry 1, serial 5
+        *reinterpret_cast<uint32_t*>(list + bones::ListEntrySize + bones::ListEntrySerial) = 5;
+        *reinterpret_cast<const char**>(client + bones::RvaEntityList) = list;
+        bones::g_client = client;
+        bones::g_gameThread = 0;   // the test's thread asks as a worker does
+        const uint32_t toParent = (5u << bones::HandleIndexBits) | 1;
+        uint32_t& flags = *reinterpret_cast<uint32_t*>(ent + bones::OffFlags);
+        uint32_t& handle = *reinterpret_cast<uint32_t*>(ent + bones::OffMoveParent);
+        flags = bones::UnresolvedPosition;   // Lua has a function for ent since the case above
+        expect(!bones::PositionWaits(ent), "outside the pass every position is resolved");
+        client[bones::RvaInPass] = 1;
+        expect(bones::PositionWaits(ent) && bones::g_positionsKept == 1, "in the pass a position that Lua has a function for waits");
+        bones::g_gameThread = GetCurrentThreadId();
+        expect(!bones::PositionWaits(ent) && bones::g_positionsKept == 1, "what the game thread asks for in the pass is resolved, with the Lua call");
+        bones::g_gameThread = 0;
+        *reinterpret_cast<int*>(ent + bones::OffLuaPosition + bones::LuaObjectTypeAt) = 0;
+        expect(!bones::PositionWaits(ent), "in the pass a position without a Lua function is resolved");
+        handle = toParent;
+        *reinterpret_cast<int*>(parent + bones::OffLuaPosition + bones::LuaObjectTypeAt) = bones::LuaFunction;
+        expect(!bones::PositionWaits(ent), "a resolved move parent is not computed again, so its Lua function is not asked");
+        *reinterpret_cast<uint32_t*>(parent + bones::OffFlags) = bones::UnresolvedPosition;
+        expect(bones::PositionWaits(ent), "a position computed from an unresolved move parent that Lua has a function for waits");
+        handle = (6u << bones::HandleIndexBits) | 1;
+        expect(!bones::PositionWaits(ent), "a handle with an old serial number names no move parent");
+        handle = toParent;
+        *reinterpret_cast<uint32_t*>(parent + bones::OffFlags) = 0;
+        ent[bones::OffParentAttachment] = 1;
+        expect(bones::PositionWaits(ent), "a position taken from an attachment of the move parent waits");
+        ent[bones::OffParentAttachment] = 0; *reinterpret_cast<uint32_t*>(ent + bones::OffEffects) = bones::FollowBone;
+        expect(bones::PositionWaits(ent), "and so does one taken from a bone of the move parent");
+        handle = bones::NoEntity;
+        expect(!bones::PositionWaits(ent), "without a move parent no bones are followed");
+        *reinterpret_cast<uint32_t*>(ent + bones::OffEffects) = 0;
+
+        static int called;
+        bones::g_setupCallee = [](char*) { called++; };
+        auto counted = [&](std::atomic<uint64_t>& reason) { const uint64_t before = reason; bones::CountSetup(ent); return reason == before + 1; };
+        client[bones::RvaInPass] = 0; flags = 0; handle = bones::NoEntity;
+        expect(counted(bones::g_outsideOther), "a setup the pass could have taken is counted as not prepared");
+        handle = toParent;
+        expect(counted(bones::g_outsideParent), "a setup of an entity with a move parent is counted as such");
+        *reinterpret_cast<int*>(ent + bones::OffBoneCount) = 12;
+        expect(counted(bones::g_outsideSmall), "fewer than 16 bones come before the move parent, as in the game's test");
+        *reinterpret_cast<int*>(ent + bones::OffCallbacks) = 1;
+        expect(counted(bones::g_outsideLuaBones), "a Lua bone callback comes first");
+        client[bones::RvaInPass] = 1;
+        const uint64_t all = bones::g_outsideLuaBones + bones::g_outsideSmall + bones::g_outsideParent + bones::g_outsideOther;
+        bones::CountSetup(ent);
+        expect(all == bones::g_outsideLuaBones + bones::g_outsideSmall + bones::g_outsideParent + bones::g_outsideOther && called == 5,
+               "a setup of the pass is not counted, and the game's function is called every time");
+
+        // the stub at the entry of SetupBones, entered as the game enters the function; the rest of SetupBones is a function that tells
+        // whether the arguments arrived
+        static int entered;
+        using SetupFn = bool(char* renderable, void* bonesOut, int maxBones, int boneMask, double time);
+        SetupFn* const rest = [](char* renderable, void* bonesOut, int maxBones, int boneMask, double time) {
+            entered += renderable == ent + bones::OffRenderable && bonesOut == parent && maxBones == 128 && boneMask == 0x7FF00 && time == 2.5;
+            return true;
+        };
+        enginepatch::WriteAbsoluteJump(client + bones::RvaSetupResume, reinterpret_cast<const void*>(rest));
+        bones::WriteSetupStub(client, client);
+        FlushInstructionCache(GetCurrentProcess(), client, bones::RvaSetupResume + enginepatch::AbsoluteJumpSize);
+        const auto setup = reinterpret_cast<SetupFn*>(client);
+        int wrong = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int game = 0; game < 2; game++)
+                for (int lua = 0; lua < 3; lua++)   // none, a bone callback, a manipulator
+                {
+                    client[bones::RvaInPass] = static_cast<unsigned char>(pass);
+                    bones::g_gameThread = game ? GetCurrentThreadId() : 0;
+                    *reinterpret_cast<int*>(ent + bones::OffCallbacks) = lua == 1;
+                    fakebones::g_manip = lua == 2 ? ent : nullptr;
+                    const bool refuse = pass && !game && lua;
+                    const int before = entered;
+                    wrong += setup(ent + bones::OffRenderable, parent, 128, 0x7FF00, 2.5) == refuse || entered != before + !refuse;
+                }
+        expect(!wrong && bones::g_nestedRefused == 2,
+               "only a worker in the pass is refused the setup of an entity with a Lua bone callback or a manipulator; every other setup enters SetupBones with its arguments");
+        fakebones::g_manip = nullptr;
+
+        // the stub at the loop of the Lua bone callbacks, entered as BuildTransformations reaches it: with the entity in r14 and the stack on
+        // a 16-byte boundary. What it goes on to tells where it went: the loop's own jump with the flags of the test, or behind the loop.
+        static const unsigned char enter[] = { 0x41, 0x56, 0x4C, 0x8B, 0xF1 };                          // push r14; mov r14,rcx
+        static const unsigned char resumed[] = { 0x0F, 0x96, 0xC0, 0x04, 0x01, 0x41, 0x5E, 0xC3 };      // setbe al; add al,1; pop r14; ret
+        static const unsigned char behind[] = { 0xB0, 0x03, 0x41, 0x5E, 0xC3 };                         // mov al,3; pop r14; ret
+        enum : unsigned char { EntersLoop = 1, NoCallbacks = 2, Skipped = 3 };
+        unsigned char* const loop = client + 0x80;   // behind the stub of the entry
+        memcpy(loop, enter, sizeof enter);
+        bones::WriteCallbackStub(loop + sizeof enter, client);
+        memcpy(client + bones::RvaCallbackResume, resumed, sizeof resumed);
+        memcpy(client + bones::RvaCallbackAfter, behind, sizeof behind);
+        FlushInstructionCache(GetCurrentProcess(), client, bones::RvaCallbackAfter + sizeof behind);
+        const auto reach = reinterpret_cast<unsigned char (*)(char* ent)>(loop);
+        wrong = 0;
+        for (int pass = 0; pass < 2; pass++)
+            for (int game = 0; game < 2; game++)
+                for (int callbacks = 0; callbacks < 2; callbacks++)
+                {
+                    client[bones::RvaInPass] = static_cast<unsigned char>(pass);
+                    bones::g_gameThread = game ? GetCurrentThreadId() : 0;
+                    *reinterpret_cast<int*>(ent + bones::OffCallbacks) = callbacks;
+                    wrong += reach(ent) != (pass && !game ? Skipped : callbacks ? EntersLoop : NoCallbacks);
+                }
+        expect(!wrong && bones::g_callbacksSkipped == 1,
+               "only the game thread and a setup outside the pass reach the test of the Lua bone callbacks; a worker in the pass goes on behind the loop and its callbacks are counted");
+        bones::g_client = nullptr;
+        VirtualFree(client, 0, MEM_RELEASE);
+    }
+    printf("threaded bones: %s\n", bad ? "FAILED" : "sites match the installed build, Lua guard, model and position re-checked on the worker, no entity with Lua bones set up on the way of another");
     return bad == 0;
 }
 
@@ -2467,7 +2614,12 @@ static bool TestPackCache()
     const char* why = pc::Check(fs);
     expect(!why, why ? why : "");
     file = CreateFileA(path.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (why || file == INVALID_HANDLE_VALUE) { printf("pack cache: %s\n", why ? "FAILED" : "SKIPPED, no map_pack.bsp from a server"); return !why; }
+    if (why || file == INVALID_HANDLE_VALUE)
+    {
+        printf("pack cache: %s\n", why ? "FAILED" : "SKIPPED, no map_pack.bsp from a server");
+        g_optionalSkips += !why;
+        return !why;
+    }
 
     // the BSP's pack lump (40) and its zip directory
     std::vector<unsigned char> bsp(GetFileSize(file, nullptr));
@@ -2590,6 +2742,19 @@ static bool TestPackCache()
     pc::Tab().cap = 1 << 20;
     Pass tight = run();
     expect(!tight.wrong && tight.rets == plain.rets && pc::Tab().bytes <= pc::Tab().cap, "with little room the files are still right");
+    // every quiet time frees the table, also the files that were kept after an earlier one
+    {
+        bool freed = true;
+        for (int round = 0; round < 2 && freed; round++)
+        {
+            freed = !run().wrong && pc::Tab().bytes > 0;
+            pc::g_idleMs = 200;                          // only once the reads are over: a long read is no quiet time
+            for (int i = 0; i < 120 && pc::Tab().bytes; i++) Sleep(25);
+            freed = freed && pc::Tab().bytes == 0;
+            pc::g_idleMs = 120000;
+        }
+        expect(freed, "the table is freed after every quiet time, not only the first");
+    }
     pc::Remove();
     for (int i = 0; i < 200 && pc::g_live; i++) Sleep(25);
     expect(!pc::g_live && pc::Tab().bytes == 0 && !pc::Check(fs), "removal restores the calls, ends the threads and frees the memory");
@@ -2612,7 +2777,7 @@ static bool TestImageResize()
     SetDllDirectoryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64");
     auto r = reinterpret_cast<unsigned char*>(LoadLibraryW(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\bin\\win64\\resources.dll"));
     SetDllDirectoryW(nullptr);
-    if (r && !ir::HasAvx2()) { printf("image resize: SKIPPED, no AVX2\n"); return true; }
+    if (r && !ir::HasAvx2()) { printf("image resize: SKIPPED, no AVX2\n"); g_optionalSkips++; return true; }
     const char* why = ir::Check(r);
     expect(!why, why ? why : "");
     if (why) { if (r) printf("  code hash 0x%016llX\n", ir::HashCode(r)); printf("image resize: FAILED\n"); return false; }
@@ -4039,7 +4204,7 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
 {
     int bad = 0;
     auto expect = [&](bool ok, const std::string& what) { printf("  new VM: %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); bad += !ok; };
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\nsession_recording=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\njit_type_checks=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\nsession_recording=1\n");
     if (dir.empty()) return 2;
     for (const std::wstring& old : SessionFiles(dir)) DeleteFileW(old.c_str());
     HMODULE mod = LoadLibraryW((dir + L"/gthruster64-ingame.dll").c_str());
@@ -4145,7 +4310,7 @@ static int LaunchProbe()
 // thread (which also runs the loader's process initialisation), then resume the main thread.
 static bool TestLaunch(const wchar_t* moduleDir)
 {
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\njit_coverage=1\ngc_udata_move=1\ngc_pacing=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\njit_coverage=1\njit_type_checks=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\n");
     if (dir.empty()) return false;
     std::wstring dll = dir + L"\\gthruster64-ingame.dll";
     wchar_t self[MAX_PATH];
@@ -4210,14 +4375,10 @@ int wmain(int argc, wchar_t** argv)
     printf("relink off: %s\n", relBefore.c_str());
 
     // Load a private copy: the options file next to the real module must not decide what
-    // this test installs, and a relative folder would not load.
-    wchar_t src[MAX_PATH], tmp[MAX_PATH];
-    if (!GetFullPathNameW(argv[1], MAX_PATH, src, nullptr) || !GetTempPathW(MAX_PATH, tmp)) return 2;
-    std::wstring from = src, to = std::wstring(tmp) + L"gthruster-selftest";
-    CreateDirectoryW(to.c_str(), nullptr);
-    DeleteFileW((to + L"/gthruster-options.txt").c_str());
-    for (const wchar_t* f : { L"/gthruster64-ingame.dll", L"/gthruster64_core.dll", L"/gthruster64-gc-sites.txt" })
-        if (!CopyFileW((from + f).c_str(), (to + f).c_str(), FALSE)) { printf("could not copy %ls (%lu)\n", f, GetLastError()); return 2; }
+    // this test installs, and a relative folder would not load. Its own file switches on the two things the native setup
+    // does to the game's VM, which the relink test below asks for.
+    const std::wstring to = PrivateCopy(argv[1], L"gthruster-selftest", "gc_udata_move=1\njit_limits=1\n");
+    if (to.empty()) return 2;
     std::wstring dll = to + L"/gthruster64-ingame.dll";
     HMODULE mod = LoadLibraryW(dll.c_str());
     if (!mod) { printf("module load failed %lu\n", GetLastError()); return 2; }
@@ -4297,6 +4458,7 @@ int wmain(int argc, wchar_t** argv)
     bool jitOk = TestJitStat();
     bool newVmOk = TestNewVm(argv[1], Cut(before), Cut(relBefore)) & TestLaunch(argv[1]);
     bool all = same && bigOk && lookupOk && texOk && meshOk && qmsOk && poolOk && bonesOk && shadowOk && loadOk && matOk && bindOk && jitOk && newVmOk && vprofOk;
+    if (g_optionalSkips) printf("%d optional part(s) left out, named above: what they need is not on this PC\n", g_optionalSkips);
     printf(all ? "PASS\n" : "FAIL\n");
     return all && n > 0 ? 0 : 1;
 }

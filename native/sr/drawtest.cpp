@@ -4,11 +4,13 @@
 //   selection   the meshes a body and skin draw equal a second reading of the .mdl
 //   modes       inline recording and parallel recording (batch sizes 1, 7, 16, delayed and out-of-step workers) execute
 //               the same operations, also when the caller overwrites its arguments and the context right after each call
-//   unload      models unloaded while drawn are never freed before the frames that draw them have run
+//   unload      models unloaded while drawn are never freed before the frames that draw them have run, and leave no reference on
+//               their materials behind
 #include "corpus.h"
 #include "draw_request.h"
 #include "sr_fake_a2.h"
 #include "sr_fake_geometry.h"
+#include "sr_test_compare.h"
 #include "sr_test_pool.h"
 
 #include <algorithm>
@@ -466,15 +468,20 @@ int main(int argc, char** argv) {
         check(result.freedDraws == 0, "no draw ever reads geometry that was already released");
         check(result.pending == 0, "every retired model is freed once its frames have run");
         check(stressGeometry.badReleases == 0, "nothing is released twice");
-        // What is left live belongs to the models that were never unloaded.
+        // What is left live belongs to the models that were never unloaded, and so do the references on the materials.
         size_t expectedLive = 0;
+        int expectedHeld = 0;
         for (size_t i = 0; i < stressHardware.size(); ++i)
             if (stressHardware[i].lods) {
                 const HardwareModel* model = hardwareModelOf(&stressHardware[i]);
                 for (const LodGeometry& lod : model->lodGeometry) expectedLive += lod.geometries.size();
+                expectedHeld += test::materialHoldsOf(stressHardware[i]);
             }
         check(stressGeometry.live() == expectedLive, "geometry of unloaded models was released and the rest is intact", std::to_string(stressGeometry.live()) + " vs " + std::to_string(expectedLive));
+        check(stressMaterials.held == expectedHeld, "an unloaded model holds no material, the others one reference per material and LOD",
+              std::to_string(stressMaterials.held) + " vs " + std::to_string(expectedHeld));
         for (StudioHardwareData& entry : stressHardware) unloadModel(&entry);
+        check(stressMaterials.held == 0 && stressMaterials.badReleases == 0, "every material reference is given back once", std::to_string(stressMaterials.held) + " left");
     }
 
     for (auto& model : models) unloadModel(&model->hardware);

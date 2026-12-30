@@ -1,5 +1,6 @@
 #include "file_system.h"
 
+#include "dir_cache.h"
 #include "path.h"
 #include "report.h"
 
@@ -18,6 +19,7 @@ struct OpenMode {
     bool write = false;
     bool append = false;
     bool text = true;   // the CRT's default when the mode names neither 't' nor 'b'
+    ReadSharing sharing = ReadSharing::Writers;
 };
 
 // Accepts the modes the engine uses: r, rb, rt, w, wb, wt, a, ab, at. Update modes ('+') are not supported.
@@ -36,6 +38,8 @@ OpenMode parseOpenMode(const char* mode) {
         else return parsed;
     }
     parsed.valid = true;
+    // The stock DLL compares the whole mode with "rb" (28CD7): "rbb" or "rtb" read the same bytes but open through fopen.
+    if (std::strcmp(mode, "rb") == 0) parsed.sharing = ReadSharing::ReadersFirst;
     return parsed;
 }
 
@@ -148,7 +152,8 @@ bool FileSystem::locateFile(std::string_view name, const char* pathId, PathFilte
                 out.type = entry->isMapPack() ? kPathMapPackFile : kPathNormal;
                 return true;
             }
-        } else if (key.back() != '.' && key.back() != ' ') {   // Windows would drop these; the stock DLL finds no such file
+        } else if (key.back() != '.' && key.back() != ' ' &&   // Windows would drop these; the stock DLL finds no such file
+                   !DirCache::instance().knownAbsent(entry->root, key)) {
             composeLoosePath(entry->root, key, osPath);
             if (queryAttributes(osPath, attributes) && !(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 out = Location{};
@@ -185,6 +190,7 @@ bool FileSystem::locateAheadOfAddons(std::string_view name, const char* pathId, 
             out.type = entry->isMapPack() ? kPathMapPackFile : kPathNormal;
             return true;
         }
+        if (DirCache::instance().knownAbsent(entry->root, key)) return false;
         composeLoosePath(entry->root, key, osPath);
         if (!queryAttributes(osPath, attributes) || (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
         out = Location{};
@@ -220,7 +226,7 @@ bool FileSystem::locateDirectory(std::string_view name, const char* pathId) cons
             if (key.empty() || entry->pack->isDirectory(key)) return true;
         } else if (key.empty()) {
             return true;
-        } else {
+        } else if (!DirCache::instance().knownAbsent(entry->root, key)) {
             composeLoosePath(entry->root, key, osPath);
             if (queryAttributes(osPath, attributes) && (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return true;
         }
@@ -262,9 +268,9 @@ std::string FileSystem::writeTargetFor(std::string_view name, const char* pathId
     return std::string();
 }
 
-std::unique_ptr<FileObject> FileSystem::openAt(const Location& location, std::string name, bool text) const {
+std::unique_ptr<FileObject> FileSystem::openAt(const Location& location, std::string name, bool text, ReadSharing sharing) const {
     if (location.isPackFile()) return FileReader::openPackEntry(location.searchPath->pack, location.packEntry, std::move(name), text);
-    return FileReader::openLoose(location.osPath, std::move(name), text);
+    return FileReader::openLoose(location.osPath, std::move(name), text, sharing);
 }
 
 std::optional<int> FileSystem::memoryFileLength(std::string_view name, const char* pathId) const {
@@ -300,7 +306,7 @@ std::unique_ptr<FileObject> FileSystem::open(const char* name, const char* mode,
     if (!location.isPackFile())
         if (std::shared_ptr<const FileContent> content = HeldFiles::instance().take(bare, pathId, location))
             return FileReader::openHeld(std::move(content), std::string(bare), parsed.text);
-    return openAt(location, std::string(bare), parsed.text);
+    return openAt(location, std::string(bare), parsed.text, parsed.sharing);
 }
 
 std::unique_ptr<FileObject> FileSystem::openResolved(const char* name, const char* mode, const char* pathId, std::string& resolvedPath) const {
@@ -311,7 +317,7 @@ std::unique_ptr<FileObject> FileSystem::openResolved(const char* name, const cha
     Location location;
     PathType type;
     if (!locateFile(name, pathId, kFilterNone, location) || !relativeToFullPath(name, pathId, kFilterNone, resolvedPath, type)) return nullptr;
-    return openAt(location, name, parsed.text);
+    return openAt(location, name, parsed.text, parsed.sharing);
 }
 
 namespace {

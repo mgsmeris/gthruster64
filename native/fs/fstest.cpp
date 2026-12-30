@@ -1,6 +1,6 @@
 // fstest.exe: tests our filesystem_stdio.dll through its exported interface, the way the game calls it.
 //
-//   fstest [--dll <our filesystem_stdio.dll>] [--stock-dir <GarrysMod\bin\win64>] [--keep]
+//   fstest [--dll <our filesystem_stdio.dll>] [--stock-dir <GarrysMod\bin\win64>] [--no-game] [--keep]
 //
 // 1. Slot behaviour on a temporary directory tree and a small VPK generated here: search paths, files,
 //    listing, pack reads, writes, ReadFile / WriteFile with a CUtlBuffer, and the async reads.
@@ -10,10 +10,15 @@
 //    ReadFile and WriteFile are part of it, with the harness' buffer (conform::UtlBufHost); the second half of
 //    testConformance also compares them directly, which shows the buffer fields the replay does not look at.
 //
-// Exit code 0: everything passed.
+// 4. The lookup cache against files and folders that are changed with plain Windows calls between the lookups.
+//
+// Exit code 0: everything passed. 1: a check failed. 3: no check failed, but a part that needs nothing but the game folder
+// and the stock DLL was left out because they were not found; --no-game says that this machine has no game and gives 0
+// then. A part that needs data only some installs have is listed at the end and does not change the exit code.
 #include "abi.h"
 #include "files_ahead.h"
 #include "fixtures.h"
+#include "lookup_cache.h"
 #include "../gamesdk/game_memory.h"
 #include "fsreplay.h"
 #include "memory_files.h"
@@ -88,6 +93,14 @@ std::string lowerCase(std::string text) {
 
 void section(const char* title) { printf("%s\n", title); }
 
+// Parts of the run that were left out, by what they would have needed (see the exit codes above).
+enum class Needs { Game, OptionalData };
+std::vector<std::string> g_leftOutGame, g_leftOutOptional;
+void leaveOut(Needs needs, const std::string& why) {
+    printf("  SKIPPED: %s\n", why.c_str());
+    (needs == Needs::Game ? g_leftOutGame : g_leftOutOptional).push_back(why);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The interface under test, called through the vtables.
 
@@ -146,6 +159,18 @@ private:
     void* main_;
     void* base_;
 };
+
+// The lookup cache keeps the folders it has looked into open, and Windows lets nobody remove or rename a folder that is
+// open that way (dir_cache.h). Before the test removes a folder with a call that does not go through the file system, the
+// DLLs under test let go of theirs.
+std::vector<const Api*> g_ourApis;
+void closeCachedFolders() {
+    for (const Api* api : g_ourApis) {
+        const auto* cache = static_cast<const LookupCache*>(api->callMain<void*>(slot::QueryInterface, kLookupCacheName));
+        cache->setEnabled(false);
+        cache->setEnabled(true);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // The directory tree and the pack.
@@ -1104,6 +1129,7 @@ void testMapInAddon(const Api& api, const Tree& tree) {
     expect(!api.exists("materials/fromaddon/x.vmt", "GAME"), "a map that cannot be found drops the previous map pack");
     api.callMain<bool>(slot::RemoveSearchPath, gmaPath.c_str(), "GAME");
     api.callMain<bool>(slot::RemoveSearchPath, tree.writeDir.c_str(), "MOD");
+    closeCachedFolders();
     fs::remove_all(fs::path(tree.writeDir) / "cache");
 }
 
@@ -1118,6 +1144,18 @@ void testMapPack(const Api& api, const Tree& tree) {
     expectText(api.readAll("maps/test.nav", "GAME"), entries[3].content, "a name stored with a backslash and capitals");
     expect(api.exists("particles/empty.pcf", "GAME") && api.sizeOf("particles/empty.pcf", "GAME") == 0, "an empty entry");
     expectText(api.readAll("models/test/big.mdl", "BSP"), entries[1].content, "the ID BSP names the map pack");
+    // The unpacked bytes of a compressed entry are kept and shared by every open, while threads of the pack unpack ahead.
+    std::atomic<int> wrongReads{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 6; ++i)
+        readers.emplace_back([&, i] {
+            const size_t entry = i % 2 == 0 ? 1 : 2;
+            const char* const name = entry == 1 ? "models/test/big.mdl" : "sound/test/small.wav";
+            for (int round = 0; round < 20; ++round)
+                if (api.readAll(name, "GAME") != entries[entry].content) ++wrongReads;
+        });
+    for (std::thread& reader : readers) reader.join();
+    expectEqual(wrongReads.load(), 0, "a compressed entry read on several threads at once");
     expect(api.exists("a.txt", "GAME") && !api.exists("a.txt", "BSP"), "and no other GAME path");
     expectEqual(api.sizeOf("models/test/big.mdl", "GAME"), 150000u, "Size of a compressed entry is its uncompressed size");
     expect(!api.exists("models", "GAME") || api.isDirectory("models", "GAME"), "a directory entry is not a file");
@@ -1157,6 +1195,7 @@ void testMapPack(const Api& api, const Tree& tree) {
     api.addSearchPath(tree.mapB, "GAME", AddType::ToHead);
     expectText(api.readAll("materials/only/b.vmt", "GAME"), "loose", "a loose file comes before a map added at the head, as in the stock DLL");
     api.callMain<bool>(slot::RemoveSearchPath, tree.mapB.c_str(), "GAME");
+    closeCachedFolders();
     fs::remove_all(tree.loose + "\\materials\\only");
 
     // Maps the stock DLL mounts nothing for, and the other lump layout.
@@ -1631,7 +1670,7 @@ void testConformance(Module& ours, const std::string& stockDirectory, const Tree
     section("conformance against the stock DLL");
     const std::string stockDll = stockDirectory + "\\filesystem_stdio.dll";
     if (!fs::exists(stockDll)) {
-        printf("  SKIPPED: %s not found\n", stockDll.c_str());
+        leaveOut(Needs::Game, stockDll + " not found");
         return;
     }
     Module stock;
@@ -2173,6 +2212,16 @@ std::string describe(const Stock& value) {
     else return std::to_string(static_cast<long long>(value));
 }
 
+// The size another handle finds: what has reached Windows of a file that is still being written.
+long long sizeThroughSecondHandle(const std::string& path) {
+    const HANDLE handle = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER size = {};
+    GetFileSizeEx(handle, &size);
+    CloseHandle(handle);
+    return size.QuadPart;
+}
+
 // The same operations on the stock DLL and on ours, in directories of their own, must give the same results.
 
 // BuildSearchPaths and the key-value slots on the real game folder, read only, compared with the stock DLL: the order of every path ID
@@ -2181,7 +2230,7 @@ void compareBuildSearchPaths(const Api& stockApi, const Api& oursApi, const std:
     section("BuildSearchPaths and key values on the game folder, compared with the stock DLL");
     const fs::path install = fs::path(binDirectory).parent_path().parent_path();
     if (!fs::exists(install / "garrysmod" / "gameinfo.txt")) {
-        printf("  SKIPPED: no game folder at %s\n", install.string().c_str());
+        leaveOut(Needs::Game, "no game folder at " + install.string());
         return;
     }
     char previous[MAX_PATH];
@@ -2459,9 +2508,148 @@ void compareWithStock(const Api& stockApi, const Api& oursApi, const Tree& tree)
         return std::to_string(api.callMain<int>(slot::WaitForResources, "x")) + std::to_string(ok) + std::to_string(progress) + std::to_string(complete) +
                std::to_string(api.callMain<int>(slot::GetDVDMode)) + std::to_string(api.callMain<int>(slot::HintResourceNeed, "x", 0));
     });
+
+    // Files that are open for writing, as other handles and other programs meet them. The stock DLL writes through a stream
+    // of the C runtime: fopen's sharing (others read and write, nobody deletes), a 32 KiB buffer, and every block of a file
+    // opened to append at the end the file has then.
+    both("two handles appending to one file", [&](const Api& api, const std::string& dir) {
+        write(api, "two.txt", "start-");
+        void* first = api.open("two.txt", "ab", "CMP3");
+        void* second = api.open("two.txt", "ab", "CMP3");
+        std::string outcome = std::string(first ? "first opens, " : "first refused, ") + (second ? "second opens: " : "second refused: ");
+        if (first) api.write("a1-", 3, first), api.callBase<void>(baseslot::Flush, first);
+        if (second) api.write("b1-", 3, second), api.callBase<void>(baseslot::Flush, second);
+        if (first) api.write("a2-", 3, first), api.close(first);
+        if (second) api.write("b2", 2, second), api.close(second);
+        return outcome + readAllOf(dir + "\\two.txt");
+    });
+    both("truncating a file that is open to append", [&](const Api& api, const std::string& dir) {
+        write(api, "again.txt", "old");
+        void* first = api.open("again.txt", "ab", "CMP3");
+        void* second = api.open("again.txt", "wb", "CMP3");
+        std::string outcome = second ? "opens: " : "refused: ";
+        if (second) api.write("new", 3, second), api.close(second);
+        if (first) api.write("+", 1, first), api.close(first);
+        return outcome + readAllOf(dir + "\\again.txt");
+    });
+    both("what other programs may do with a file that is open for writing", [&](const Api& api, const std::string& dir) {
+        const std::string path = dir + "\\held.txt";
+        void* file = api.open("held.txt", "wb", "CMP3");
+        api.write("x", 1, file);
+        std::string outcome = DeleteFileA(path.c_str()) ? "deleted" : "delete " + std::to_string(GetLastError());
+        outcome += MoveFileA(path.c_str(), (path + ".moved").c_str()) ? ", renamed" : ", rename " + std::to_string(GetLastError());
+        for (const DWORD share : {DWORD{FILE_SHARE_READ}, DWORD{FILE_SHARE_READ | FILE_SHARE_WRITE}}) {
+            for (const DWORD access : {DWORD{GENERIC_READ}, DWORD{GENERIC_WRITE}}) {
+                const HANDLE other = CreateFileA(path.c_str(), access, share, nullptr, OPEN_EXISTING, 0, nullptr);
+                outcome += other != INVALID_HANDLE_VALUE ? ", opens" : ", open " + std::to_string(GetLastError());
+                if (other != INVALID_HANDLE_VALUE) CloseHandle(other);
+            }
+        }
+        api.close(file);
+        return outcome;
+    });
+    both("what reaches the file before and after Flush", [&](const Api& api, const std::string& dir) {
+        const std::string path = dir + "\\buffered.bin";
+        const std::string bytes = patternBytes(40000, 5);
+        std::string seen;
+        const auto note = [&] { seen += std::to_string(sizeThroughSecondHandle(path)) + ","; };
+        void* file = api.open("buffered.bin", "wb", "CMP3");
+        note();
+        api.write(bytes.data(), 100, file);
+        note();   // still in the buffer
+        api.callBase<void>(baseslot::Flush, file);
+        note();
+        api.write(bytes.data(), 40000, file);
+        note();   // one buffer's worth went out, the rest waits
+        seen += " Tell " + std::to_string(api.tell(file)) + ", Size " + std::to_string(api.sizeOfHandle(file)) + (api.atEnd(file) ? ", at the end, " : ", not at the end, ");
+        api.seek(file, 50, SeekOrigin::Head);
+        note();   // a seek empties the buffer
+        api.write("!", 1, file);
+        api.close(file);
+        note();
+        const std::string content = readAllOf(path);
+        return seen + (content.size() == 40100 && content[50] == '!' && content.compare(100, 40000, bytes) == 0 ? " content as written" : " content differs");
+    });
+    both("Tell of a text file opened to append", [&](const Api& api, const std::string& dir) {
+        write(api, "tell.txt", "12345");
+        void* file = api.open("tell.txt", "at", "CMP3");
+        std::string seen = std::to_string(api.tell(file)) + "/" + std::to_string(api.sizeOfHandle(file)) + (api.atEnd(file) ? "e," : "n,");
+        api.write("a\nb\n", 4, file);
+        seen += std::to_string(api.tell(file)) + (api.atEnd(file) ? "e," : "n,");
+        api.callBase<void>(baseslot::Flush, file);
+        seen += std::to_string(api.tell(file)) + ",";
+        api.seek(file, 0, SeekOrigin::Head);
+        api.write("c", 1, file);
+        seen += std::to_string(api.tell(file)) + ",";
+        api.close(file);
+        return seen + readAllOf(dir + "\\tell.txt");
+    });
+    both("SetBufferSize 0 on a file that is being written", [&](const Api& api, const std::string& dir) {
+        const std::string path = dir + "\\through.bin";
+        void* file = api.open("through.bin", "wb", "CMP3");
+        api.write("ab", 2, file);
+        api.callMain<void>(slot::SetBufferSize, file, 0u);
+        std::string seen = std::to_string(sizeThroughSecondHandle(path)) + ",";
+        api.write("cde", 3, file);
+        seen += std::to_string(sizeThroughSecondHandle(path)) + ",";
+        api.callMain<void>(slot::SetBufferSize, file, 4096u);
+        api.write("f", 1, file);
+        seen += std::to_string(sizeThroughSecondHandle(path));
+        api.close(file);
+        return seen + ":" + readAllOf(path);
+    });
+
+    // Files that are open for reading. The stock DLL opens "rb" itself and lets others only read; every other read mode,
+    // and "rb" when that open is refused, goes through fopen, which lets others write too. Nobody may delete or rename.
+    both("what other programs may do with a file that is open for reading", [&](const Api& api, const std::string& dir) {
+        const std::string path = dir + "\\shared.bin";
+        write(api, "shared.bin", "0123456789");
+        std::string seen;
+        const auto fromOutside = [&] {
+            const HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            seen += writer != INVALID_HANDLE_VALUE ? " writer opens," : " writer " + std::to_string(GetLastError()) + ",";
+            if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+            const HANDLE reader = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            seen += reader != INVALID_HANDLE_VALUE ? " reader opens," : " reader " + std::to_string(GetLastError()) + ",";
+            if (reader != INVALID_HANDLE_VALUE) CloseHandle(reader);
+            if (MoveFileA(path.c_str(), (path + ".moved").c_str())) {
+                seen += " renamed,";
+                MoveFileA((path + ".moved").c_str(), path.c_str());
+            } else {
+                seen += " rename " + std::to_string(GetLastError()) + ",";
+            }
+            if (DeleteFileA(path.c_str())) {
+                seen += " deleted;";
+                writeFile(path, "0123456789");
+            } else {
+                seen += " delete " + std::to_string(GetLastError()) + ";";
+            }
+        };
+        for (const char* mode : {"rb", "rt", "r", "rbb"}) {
+            void* file = api.open("shared.bin", mode, "CMP3");
+            seen += std::string(" ") + mode + (file ? ":" : " does not open:");
+            fromOutside();
+            if (file) api.close(file);
+        }
+        // A program that has the file open for writing does not keep "rb" from opening it.
+        for (const DWORD share : {DWORD{FILE_SHARE_READ | FILE_SHARE_WRITE}, DWORD{FILE_SHARE_READ}, DWORD{0}}) {
+            const HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, share, nullptr, OPEN_EXISTING, 0, nullptr);
+            void* file = api.open("shared.bin", "rb", "CMP3");
+            seen += file ? " rb beside a writer opens:" : " rb beside a writer does not open:";
+            if (file) {
+                char byte = 0;
+                seen += api.read(&byte, 1, file) == 1 && byte == '0' ? " reads," : " does not read,";
+                fromOutside();
+                api.close(file);
+            }
+            if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+        }
+        return seen;
+    });
 }
 
 #include "fstest_files_ahead.inc"
+#include "fstest_lookup_cache.inc"
 
 }   // namespace
 
@@ -2469,14 +2657,15 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // a crash in a slot must not swallow the output so far
     std::string ourDll = "obj\\fs\\filesystem_stdio.dll";
     std::string stockDirectory = kDefaultStockDirectory;
-    bool keep = false;
+    bool keep = false, noGame = false;
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--dll" && i + 1 < argc) ourDll = argv[++i];
         else if (argument == "--stock-dir" && i + 1 < argc) stockDirectory = argv[++i];
         else if (argument == "--keep") keep = true;
+        else if (argument == "--no-game") noGame = true;
         else {
-            fprintf(stderr, "usage: fstest [--dll <ours>] [--stock-dir <GarrysMod\\bin\\win64>] [--keep]\n");
+            fprintf(stderr, "usage: fstest [--dll <ours>] [--stock-dir <GarrysMod\\bin\\win64>] [--no-game] [--keep]\n");
             return 2;
         }
     }
@@ -2488,6 +2677,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot load %s: %s\n", ourDll.c_str(), ours.error.c_str());
         return 2;
     }
+    g_ourApis.push_back(ours.api);
 
     const Api& api = *ours.api;
     if (!std::getenv("FSTEST_ONLY_SUBSYSTEMS")) {
@@ -2511,6 +2701,7 @@ int main(int argc, char** argv) {
         testAddonMountAndStdio(api, tree);
         testPriorityAndKeyValues(api, tree);
         testSubsystemObjects(api);
+        testLookupCache(api, tree);
     }
 
     // The conformance run needs our DLL in its initial state: a copy loaded under another name is a second instance.
@@ -2525,12 +2716,19 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot load the second instance: %s\n", fresh.error.c_str());
         return 2;
     }
+    g_ourApis.push_back(fresh.api);
+    // The first instance is done: it must not hold folders that the stock DLL and the second instance are about to remove.
+    closeCachedFolders();
     testConformance(fresh, stockDirectory, tree, tree.root);
 
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
+    for (const std::string& part : g_leftOutOptional) printf("left out for data this install does not have: %s\n", part.c_str());
+    for (const std::string& part : g_leftOutGame) printf("LEFT OUT for want of the game: %s\n", part.c_str());
     if (!keep) {
+        closeCachedFolders();
         std::error_code ignored;
         fs::remove_all(tree.root, ignored);
     }
-    return g_failures == 0 ? 0 : 1;
+    if (g_failures != 0) return 1;
+    return g_leftOutGame.empty() || noGame ? 0 : 3;
 }

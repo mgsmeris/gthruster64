@@ -46,7 +46,7 @@ public:
     bool locateLoose(std::string_view name, const char* pathId, std::string& osPath) const;
 
     std::unique_ptr<FileObject> open(const char* name, const char* mode, const char* pathId) const;
-    std::unique_ptr<FileObject> openAt(const Location& location, std::string name, bool text) const;
+    std::unique_ptr<FileObject> openAt(const Location& location, std::string name, bool text, ReadSharing sharing) const;
 
     // The full path of a found file, as RelativePathToFullPath returns it.
     bool relativeToFullPath(std::string_view name, const char* pathId, PathFilter filter, std::string& fullPath, PathType& type) const;

@@ -2,17 +2,14 @@
 //
 //   streamtest [--quick]
 //
-// Run it once per backend: the backend is chosen by the environment variable G64_STREAM_BACKEND (unset or "overlapped":
-// overlapped I/O on a completion port; "ioring": the IoRing). It reports the backend it ran on.
-//
 // 1. Reads: by file and by name through a resolver (with preload bytes, an offset, a terminator, existence only),
-//    buffers (own, caller's, allocated by the caller, kept), refusals and errors.
+//    buffers (own, caller's, allocated by the caller, kept), refusals and errors; files opened with a sharing of the caller's.
 // 2. Order: class, rank, submission order, SetPriority, suspended groups, Wait taking a request nobody started.
 // 3. Cancellation: queued, running, after the end, CancelAll.
 // 4. The decode stage on core workers: order of Decode and Done, status visible, class of the decode job.
 // 5. A stress run: threads submit, cancel, re-prioritise and wait at random; every request ends exactly once and every
 //    byte that arrives is the byte of the file.
-// 6. Throughput and latency of the backend.
+// 6. Throughput and latency.
 #include "g64stream_client.h"
 
 #include <algorithm>
@@ -176,7 +173,49 @@ fs::path g_bigFile;
 fs::path g_smallFile;
 G64StreamFile* g_big = nullptr;
 
+// Whether another program could open the file for writing now.
+bool writerCanOpen(const std::string& path) {
+    const HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (writer == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(writer);
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------
+
+void testSharing() {
+    section("files opened with a sharing of the caller's");
+    expect(g_stream->size >= offsetof(G64Stream, OpenFileShared) + sizeof g_stream->OpenFileShared, "the table has OpenFileShared");
+    const std::string path = (fs::path(uniqueTemp()) / "shared.bin").string();
+    writePatternFile(path, 8192);
+
+    G64StreamFile* reader = g_stream->OpenFileShared(path.c_str(), FILE_SHARE_READ);
+    expect(reader != nullptr, "a file nobody has open opens for readers only");
+    if (!reader) return;
+    uint8_t bytes[4096];
+    expect(g_stream->FileSize(reader) == 8192 && g_stream->ReadAt(reader, 4096, bytes, sizeof bytes) == sizeof bytes && matchesPattern(bytes, 4096, sizeof bytes),
+           "it reads like any other stream file");
+    expect(!writerCanOpen(path), "no writer gets in while it is open");
+    expect(!DeleteFileA(path.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION, "and it cannot be deleted");
+    G64StreamFile* second = g_stream->OpenFileShared(path.c_str(), FILE_SHARE_READ);
+    expect(second != nullptr, "a second reader opens beside it");
+    if (second) g_stream->ReleaseFile(second);
+    g_stream->ReleaseFile(reader);
+
+    const HANDLE writer = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    expect(writer != INVALID_HANDLE_VALUE, "a writer opens the file once the reader is gone");
+    expect(g_stream->OpenFileShared(path.c_str(), FILE_SHARE_READ) == nullptr, "a file being written does not open for readers only");
+    reader = g_stream->OpenFileShared(path.c_str(), FILE_SHARE_READ | FILE_SHARE_WRITE);
+    expect(reader != nullptr, "it opens when writers are allowed");
+    CloseHandle(writer);   // the writer keeps the file from being deleted too: the reader alone is asked
+    expect(!DeleteFileA(path.c_str()), "which still keeps it from being deleted");
+    if (reader) g_stream->ReleaseFile(reader);
+
+    reader = g_stream->OpenFile(path.c_str());
+    expect(reader != nullptr && writerCanOpen(path) && DeleteFileA(path.c_str()), "OpenFile lets others write and delete the file");
+    if (reader) g_stream->ReleaseFile(reader);
+}
 
 void testReads() {
     section("reads: by file, by name, buffers, errors");
@@ -850,9 +889,6 @@ void latencyDone(G64StreamRequest*, void* ctx) {
 
 void testNumbers(bool quick) {
     section("numbers");
-    G64StreamStats stats = {};
-    g_stream->GetStats(&stats);
-    std::printf("  backend: %s\n", stats.backend == G64_STREAM_BACKEND_IORING ? "IoRing" : "overlapped I/O on a completion port");
 
     // one request at a time: submit to Done
     {
@@ -959,6 +995,7 @@ void testNumbers(bool quick) {
         for (G64StreamRequest* request : requests) g_stream->Release(request);
         g_stream->Release(urgent);
     }
+    G64StreamStats stats = {};
     g_stream->GetStats(&stats);
     for (int cls = 0; cls < G64_PRIORITIES; ++cls)
         if (stats.started[cls])
@@ -992,6 +1029,7 @@ int main(int argc, char** argv) {
     }
 
     testReads();
+    testSharing();
     testOrder();
     testCancellation();
     testDecode();

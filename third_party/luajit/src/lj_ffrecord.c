@@ -332,8 +332,88 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 /* Fallback handler for unsupported variants of fast functions. */
 #define recff_nyiu	recff_nyi
 
+#if LUAJIT_GMOD
+/* gthruster64: a call to one of the game's type checks (isstring, isnumber,
+** istable, isfunction, isbool) is recorded as its result, which the type of
+** the argument decides, the way type() is recorded. Otherwise the call ends
+** the trace and is stitched: in hook.Call that is once per handler.
+**
+** Each is a C function of the game (isstring: client.dll CB2F0; server.dll
+** and menusystem.dll have their own) that does three things and raises
+** nothing: it stores the calling thread in the Lua interface of its state,
+** asks the interface its DLL points to for lua_type(L, 1) == type, and pushes
+** the answer. gmod_typecheck (lj_gmodapi.h) says whether a C function is one.
+** The trace keeps everything else the call does or shows:
+**   - A call or return hook has to see the call. While one is set no call is
+**     recorded this way, and a trace that holds one is left in front of it,
+**     where the interpreter makes the call.
+**   - The answer is that of the calling thread only if the DLL's interface is
+**     the one of this state, and afterwards that interface is on the calling
+**     thread. The trace goes on only while both are so already.
+**   - Every call to a C function wants LUA_MINSTACK free slots above its
+**     arguments and grows the stack, or raises a stack overflow, if they are
+**     not there (BC_FUNCC). A call is recorded this way, and the trace goes
+**     on, only while they are.
+** The guards leave through the snapshot before the call, as those of every
+** recorded function do. The hook mask is read on the thread that runs the
+** trace and written by nobody here.
+*/
+static int recff_gmod_typecheck(jit_State *J)
+{
+  lua_State *L = J->L;
+  global_State *g = J2G(J);
+  GmodTypeCheck tc;
+  TRef tr = J->base[0];  /* 0 without an argument: no type matches. */
+  TRef trl, trmax;
+  int is;
+  if (!gmod_typecheck || (g->hookmask & (LUA_MASKCALL|LUA_MASKRET)) ||
+      !gmod_typecheck(L, J->fn->c.f, &tc) ||
+      *tc.iface != tc.base || *tc.state != L ||
+      L->base + J->maxslot + LUA_MINSTACK > tvref(L->maxstack))
+    return 0;
+  switch (tc.type) {
+  case LUA_TBOOLEAN: is = tref_isbool(tr); break;
+  case LUA_TNUMBER: is = tref_isnumber(tr); break;
+  case LUA_TSTRING: is = tref_isstr(tr); break;
+  case LUA_TTABLE: is = tref_istab(tr); break;
+  case LUA_TFUNCTION: is = tref_isfunc(tr); break;
+  default: return 0;
+  }
+  tr = emitir(IRT(IR_XLOAD, IRT_U8),
+	      lj_ir_kptr(J, &g->hookmask), IRXLOAD_VOLATILE);
+  tr = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, (LUA_MASKCALL|LUA_MASKRET)));
+  emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
+  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, tc.iface),
+	      IRXLOAD_VOLATILE);
+  emitir(IRTG(IR_EQ, IRT_PTR), tr, lj_ir_kptr(J, tc.base));
+  trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, tc.state),
+	      IRXLOAD_VOLATILE);
+  emitir(IRTG(IR_EQ, IRT_PTR), tr, trl);
+  /* J->base is the base of the call and J->maxslot its arguments. */
+  tr = emitir(IRT(IR_ADD, IRT_PTR), trl,
+	      lj_ir_kintp(J, offsetof(lua_State, maxstack)));
+  trmax = emitir(IRT(IR_XLOAD, IRT_PGC), tr, IRXLOAD_VOLATILE);
+  tr = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+	      lj_ir_kintpgc(J, 8*(int64_t)(J->baseslot-1-LJ_FR2 +
+					   J->maxslot + LUA_MINSTACK)));
+  emitir(IRTG(IR_UGE, IRT_PGC), trmax, tr);
+  GMOD_JIT_EVENT(J, GMOD_JE_TYPECHECK, tc.type, is);
+  J->base[0] = is ? TREF_TRUE : TREF_FALSE;
+  return 1;
+}
+
+/* A classic C function has arbitrary side-effects and must stop the trace,
+** unless it is one of the game's type checks. */
+static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
+{
+  if (!recff_gmod_typecheck(J))
+    recff_nyi(J, rd);
+}
+#else
 /* Must stop the trace for classic C functions with arbitrary side-effects. */
 #define recff_c		recff_nyi
+#endif
 
 /* Emit BUFHDR for the global temporary buffer. */
 static TRef recff_bufhdr(jit_State *J)

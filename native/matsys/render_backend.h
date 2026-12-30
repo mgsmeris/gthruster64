@@ -90,6 +90,7 @@ public:
 
 private:
     explicit RenderBackend(const RenderBackendParts& parts);
+    void releaseRemovedTextureHandles();
 
     RenderBackendParts parts_;
     RenderMode mode_;

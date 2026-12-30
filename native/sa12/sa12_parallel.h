@@ -18,6 +18,10 @@ extern "C" void Sa12DestroyRecorder(Sa12Recorder* recorder);
 // The recorder's API: the worker's context and shader DLL copy draw through it.
 extern "C" IShaderAPI* Sa12RecorderApi(Sa12Recorder* recorder);
 
+// Render thread, outside a run: the scene's draws have begun and the passes over it come with the next draw of the interface. A run
+// whose first slice holds that draw keeps nothing, so the executor has the render thread take the commands through the run's first
+// draw before it begins the run.
+extern "C" bool Sa12SceneEndPending();
 // Render thread. Takes the API's lock until Sa12RunEnd, keeps the API's state to go back to, sets up the targets and makes the
 // textures the workers may read readable. False: no run; the caller draws the commands itself.
 extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* cut);

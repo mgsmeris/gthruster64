@@ -145,6 +145,20 @@ HardwareModel* hardwareModelOf(StudioHardwareData* hardwareData) {
     return hardwareData && hardwareData->lods ? reinterpret_cast<HardwareModel*>(hardwareData->lods) : nullptr;
 }
 
+void HardwareModel::holdMaterials(MaterialSource& source, int perMaterial) {
+    materialSource = &source;
+    materialHolds = perMaterial;
+    for (void* material : materials)
+        for (int held = 0; material && held < perMaterial; ++held) source.retain(material);
+}
+
+void HardwareModel::releaseMaterials() {
+    if (!materialSource) return;
+    for (void* material : materials)
+        for (int held = 0; material && held < materialHolds; ++held) materialSource->release(material);
+    materialSource = nullptr;
+}
+
 void unloadModel(StudioHardwareData* hardwareData) {
     HardwareModel* model = hardwareModelOf(hardwareData);
     if (!model) return;
@@ -227,7 +241,8 @@ void runGeometryJob(const ModelData& data, const GeometryJob& job, GeometryServi
 }
 
 bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<MaterialInfo>& infos, const std::vector<GeometryJob>& jobs,
-                  std::vector<GeometryOutput>&& outputs, GeometryService& geometry, StudioHardwareData* hardwareData, FinishResult* result, std::string* error) {
+                  std::vector<GeometryOutput>&& outputs, MaterialSource& materials, GeometryService& geometry, StudioHardwareData* hardwareData,
+                  FinishResult* result, std::string* error) {
     const MdlHeader& header = mdl.header();
     auto model = std::make_unique<HardwareModel>(&geometry);
     model->materials.resize(infos.size());
@@ -294,9 +309,10 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     int32_t nextColorMesh = 0;
     for (int lodIndex = data.rootLod; lodIndex < data.numLods; ++lodIndex) {
         LodGeometry& built = model->lodGeometry[static_cast<size_t>(lodIndex)];
-        built.flexDeltas = data.lods[static_cast<size_t>(lodIndex)].flexDeltas;
-        built.meshVertexMap = data.lods[static_cast<size_t>(lodIndex)].meshVertexMap;
-        built.decalBoneRemap = data.lods[static_cast<size_t>(lodIndex)].decalBoneRemap;
+        LodData& source = data.lods[static_cast<size_t>(lodIndex)];
+        built.flexDeltas = std::move(source.flexDeltas);
+        built.meshVertexMap = std::move(source.meshVertexMap);
+        built.decalBoneRemap = std::move(source.decalBoneRemap);
         buildStockTree(built, static_cast<size_t>(data.numMeshes), &nextColorMesh, &model->stockMeshes[static_cast<size_t>(lodIndex)], &model->stockGroups[static_cast<size_t>(lodIndex)]);
     }
     model->palettes = std::move(data.palettes);
@@ -329,6 +345,8 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     hardwareData->numLods = data.numLods;
     hardwareData->numStudioMeshes = data.numMeshes;
     hardwareData->lods = model->lods.data();
+    // Taken last: nothing fails from here on, so a model that was not published holds none.
+    model->holdMaterials(materials, data.numLods - data.rootLod);
     model.release();
     return true;
 }
@@ -342,7 +360,7 @@ bool finishModel(const MdlView& mdl, ModelData&& data, MaterialSource& materials
     const std::vector<GeometryJob> jobs = planGeometry(mdl, data, infos);
     std::vector<GeometryOutput> outputs(jobs.size());
     for (size_t j = 0; j < jobs.size(); ++j) runGeometryJob(data, jobs[j], geometry, &outputs[j]);
-    return publishModel(mdl, std::move(data), infos, jobs, std::move(outputs), geometry, hardwareData, result, error);
+    return publishModel(mdl, std::move(data), infos, jobs, std::move(outputs), materials, geometry, hardwareData, result, error);
 }
 
 }   // namespace sr

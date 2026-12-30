@@ -42,6 +42,7 @@
 #include "spawnicons.h"
 #include "steamprogress.h"
 #include "lookupcache.h"
+#include "fs/lookup_cache.h"
 #include "texstream.h"
 #include "meshstage.h"
 #include "qms.h"
@@ -83,12 +84,9 @@
 #include "jitstat.h"
 #include "vprofrec.h"
 #include "logrotate.h"
-#include "d3d9layer.h"
-#include "d3d9on12.h"
 #include "sa12/sa12_hook.h"
 #include "render/render_link.h"
 #include "redirect.h"
-static void LogD3d9();
 
 // {6F1B7C2E-9A4D-4E3B-8C51-2D7E9F0A4B13}
 TRACELOGGING_DEFINE_PROVIDER(g_tl, "GThruster64-InGame",
@@ -136,9 +134,11 @@ extern "C" bool NewVmElsewhere(HMODULE lua);
 extern "C" void NewVmPcallHook(bool on);
 extern "C" int NewVmHookFlags(lua_State* L);
 extern "C" const char* NewVmVersion();
+extern "C" lua_State* NewVmMainThread(lua_State* L);   // the main thread of the state a thread or coroutine belongs to
 #include "newvm.h"
 static bool g_newVm;
 static std::atomic<lua_State*> g_L{nullptr};      // current client state
+static std::atomic<unsigned> g_stateChanges{0};   // raised by Main before it stores another g_L
 static std::atomic<void*> g_iface{nullptr};
 static std::atomic<int> g_tasks{0};                // bit flags, run on the game thread
 enum { TaskInit = 1, TaskProfOn = 2, TaskProfOff = 4, TaskUnpatch = 8, TaskTest = 32, TaskVprof = 64 };
@@ -730,11 +730,12 @@ static void LogGcWorker(const NvGc& st)
 }
 
 #include "engine/frame.h"
+static bool g_engineFrameTried;           // InstallEngineFrameOnce has run with the switch on
+static const char* g_engineFrameWhyNot;   // why it did not go in then; null before that and when it is installed
 static void InstallEngineFrameOnce()   // game thread, between frames; after PatchGcSites
 {
-    static bool tried;
-    if (tried || !OptionOn("engine_frame")) return;
-    tried = true;
+    if (g_engineFrameTried || !OptionOn("engine_frame")) return;
+    g_engineFrameTried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     const G64Core* core = g_core.load(std::memory_order_acquire);
     const bool collector = OptionOn("gc_worker") && g_newVm && g_gcPacing;
@@ -743,6 +744,7 @@ static void InstallEngineFrameOnce()   // game thread, between frames; after Pat
     const char* why = !core ? "the shared core is not loaded" : engineframe::CheckSites(en);
     if (collector && !why) gcworker::StartAsJob({ NewVmGcOffGet, NewVmGcOffReady, NewVmGcOffStep }, g_tscMs);
     if (!why) why = engineframe::Install(en, core, idle);
+    g_engineFrameWhyNot = why;
     g_engineFrameOn = !why;
     g_gcJobOn = collector && g_engineFrameOn;
     if (collector && !g_gcJobOn) gcworker::Stop();
@@ -775,6 +777,12 @@ static unsigned char* StockModule(const wchar_t* name)
     const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
     if (!length || length >= MAX_PATH || !_wcsnicmp(path, g_dir, wcslen(g_dir))) return nullptr;
     return reinterpret_cast<unsigned char*>(module);
+}
+// Why StockModule gave null: our own DLL stands in the stock one's place, or the game has not loaded one. A fix written for the
+// stock DLL is left out in both cases, but only the second is a fault.
+static const char* WhyNoStock(const wchar_t* name, const char* ours, const char* absent)
+{
+    return GetModuleHandleW(name) ? ours : absent;
 }
 
 
@@ -1022,7 +1030,7 @@ static void SetRelink(bool on)
     if (g_newVm)   // the VM does it itself, for every type without a __gc
     {
         g_histLeft = 1;
-        Log("relink: inside the new VM (lua_setmetatable)");
+        Log(on ? "relink: inside the new VM (lua_setmetatable)" : "relink: off in the new VM (gc_udata_move=0)");
         return;
     }
     g_relinkOn = on;
@@ -1120,11 +1128,15 @@ static const char* const g_labelNames[] = { "Entity", "Player", "Weapon", "Vehic
     "pixelvis_handle_t", "bf_read", "IGModAudioChannel", "File", "SurfaceInfo", "CLuaLocomotion" };
 
 // Returns false while GMod hasn't created its metatables yet (run again later).
+// Options gc_udata_move=1 (the relink; under the new VM the VM's own move) and jit_limits=1 (the collector's pause and
+// LuaJIT's limits). In safe mode nothing of the state is read.
 static lua_State* g_setupFor;
+static int g_setupRetries;   // tries that came before GMod's metatables, for the state being set up
 static bool g_jitRaised;
+static bool SafeMode();
 static bool NativeSetup(lua_State* L)
 {
-    if (g_setupFor == L) return true;
+    if (SafeMode() || g_setupFor == L) return true;
     if (!RegistryTable(L, "Vector")) return false;   // GMod's types not registered yet
     g_setupFor = L;
     g_nTypes = 0;
@@ -1137,11 +1149,18 @@ static bool NativeSetup(lua_State* L)
         }
     for (auto name : g_labelNames)
         if (auto mt = RegistryTable(L, name)) RegisterType(name, mt, false);
-    SetRelink(true);
+    const bool move = OptionOn("gc_udata_move");
+    SetRelink(move);
+    const char* relink = !move ? "off" : g_newVm ? "in the VM" : "on";
+    if (!OptionOn("jit_limits"))
+    {
+        g_jitRaised = false;
+        Log("native setup: %d types, relink %s, gc pause and jit limits left as they are (jit_limits=0)", g_nTypes, relink);
+        return true;
+    }
     int oldPause = p_lua_gc(L, 6, 200);   // LUA_GCSETPAUSE: next cycle when the heap doubles
     bool jit = g_jitRaised = SetJitLimits(L);
-    Log("native setup: %d types, relink %s, gc pause %d -> 200, jit limits %s", g_nTypes, g_newVm ? "in the VM" : g_relinkOn ? "on" : "off", oldPause,
-        jit ? "raised" : "unchanged");
+    Log("native setup: %d types, relink %s, gc pause %d -> 200, jit limits %s", g_nTypes, relink, oldPause, jit ? "raised" : "unchanged");
     return true;
 }
 
@@ -1334,6 +1353,17 @@ static void NoteLuaHeap(lua_State* L);
 static void HurryUp();
 static void FinishAtExit();
 }
+// The profiler is the frame clock of what works once per frame, so it is switched on when one of these is: the hitch report
+// and the overlay's frame times (fast_profiler), the session recording, the low-resolution textures' return to full size,
+// and the paced collector of the new VM.
+static bool ProfilerWanted()
+{
+    return OptionOn("fast_profiler") || sessionmodule::Wanted() || OptionOn("texture_lowres") || (OptionOn("gc_pacing") && OptionOn("lua_vm"));
+}
+// The profiler's frame count for the watcher threads (WatchedFrames), set while VprofStart's Start stands. tier0's and
+// our own count are both a plain load, and both functions stay in memory after the profiler is stopped.
+static std::atomic<VpInt> g_watchCount{nullptr};
+static void* g_watchProf;
 struct VpLast { double ms; long long calls; };
 static std::unordered_map<void*, VpLast> g_vpLast;
 static int g_vpFrames;
@@ -1400,6 +1430,7 @@ static void InstallVprofRec()
 static void VprofStop()
 {
     if (!g_vpStarted) return;
+    g_watchCount.store(nullptr, std::memory_order_release);
     g_vp.stop(g_vp.prof);
     g_vpStarted = false;
     if (g_vpRec) { vprofrec::g_w.own = 0; vprofrec::Uninstall(); g_vpRec = false; g_vpEndframe = nullptr; g_vp = {}; }   // resolved again at the next start
@@ -1449,6 +1480,8 @@ static void VprofStart()
     g_vp.start(g_vp.prof);
     g_vpStarted = true;
     g_vpFrames = g_vp.frames(g_vp.prof);
+    g_watchProf = g_vp.prof;
+    g_watchCount.store(g_vp.frames, std::memory_order_release);
     // Baseline of every node: the profile keeps totals from before (an earlier instance's
     // session, or time spent while someone else had it on), which the first report would
     // otherwise divide by its own frame count.
@@ -1594,6 +1627,26 @@ static void (*g_texFrame)();
 static bool SafeMode();
 static telemetry::Block* g_tm;
 static HANDLE g_tmMap;
+// The first line of the install's version.txt next to the module; the text stays as it is when there is no such file.
+static void ReadInstallVersion(char* text, int size)
+{
+    wchar_t path[MAX_PATH]; swprintf_s(path, L"%sversion.txt", g_dir);
+    if (FILE* file = nullptr; _wfopen_s(&file, path, L"r") == 0 && file)
+    {
+        if (fgets(text, size, file)) text[strcspn(text, "\r\n")] = 0;
+        fclose(file);
+    }
+}
+// One line that names the build in every log. Two builds can carry the same version (a local package and the GitHub build
+// of it); the link stamp in the module's own PE header tells them apart.
+static void LogBuild()
+{
+    char version[64] = "unknown";
+    ReadInstallVersion(version, int(sizeof version));
+    const auto base = reinterpret_cast<const unsigned char*>(g_self);
+    const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    Log("build: version %s, module link stamp %08lX", version, nt->FileHeader.TimeDateStamp);
+}
 static void TelemetryOpen()
 {
     if (g_tm) return;
@@ -1608,13 +1661,7 @@ static void TelemetryOpen()
     h.frameCapacity = telemetry::FrameCapacity; h.eventCapacity = telemetry::EventCapacity;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f); h.qpcFrequency = f.QuadPart;
     h.processId = GetCurrentProcessId();
-    // version.txt of the install, if there is one next to the module
-    wchar_t vp[MAX_PATH]; swprintf_s(vp, L"%sversion.txt", g_dir);
-    if (FILE* vf = nullptr; _wfopen_s(&vf, vp, L"r") == 0 && vf)
-    {
-        if (fgets(h.moduleVersion, sizeof h.moduleVersion, vf)) h.moduleVersion[strcspn(h.moduleVersion, "\r\n")] = 0;
-        fclose(vf);
-    }
+    ReadInstallVersion(h.moduleVersion, int(sizeof h.moduleVersion));
     char build[32] = {};
     if (GetEnvironmentVariableA("GTHRUSTER64_GAME_BUILD", build, sizeof build)) memcpy(h.gameBuild, build, sizeof build);
     else strcpy_s(h.gameBuild, SafeMode() ? "untested" : "");
@@ -1951,7 +1998,7 @@ static void TexStreamFrame();
 static const char* InstallTexStream()
 {
     auto ms = StockModule(L"materialsystem.dll");
-    if (!ms) return "materialsystem.dll not loaded";
+    if (!ms) return WhyNoStock(L"materialsystem.dll", "our own materialsystem.dll is in use, the fix is for the game's own", "materialsystem.dll not loaded");
     unsigned char* call = ms + 0x3EFAA;
     int rel; memcpy(&rel, call + 1, 4);
     static const unsigned char prologue[] = { 0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x28 };
@@ -1999,7 +2046,7 @@ static bool g_meshStageOn;
 static const char* InstallMeshStage()
 {
     auto sr = StockModule(L"studiorender.dll");
-    if (!sr) return "studiorender.dll not loaded";
+    if (!sr) return WhyNoStock(L"studiorender.dll", "our own studiorender.dll is in use, which builds model meshes on workers itself", "studiorender.dll not loaded");
     for (CallPatch& c : g_meshPatches)
         if (memcmp(sr + c.rva, c.bytes, 6)) return "studiorender differs from the known build (or is already patched)";
     unsigned char* stubs = AllocNear(sr, 32);
@@ -2083,6 +2130,7 @@ static void LogMeshStage()
 static void LogQms()   // game thread
 {
     auto ms = StockModule(L"materialsystem.dll");
+    if (!ms && GetModuleHandleW(L"materialsystem.dll")) return;   // our own material system has no such gates
     static void* sys;
     if (ms && !sys)
         if (auto create = reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(reinterpret_cast<HMODULE>(ms), "CreateInterface")))
@@ -2110,7 +2158,7 @@ static void InstallRenderThreadOnce()   // game thread, between frames
     if (tried || !OptionOn("render_thread")) return;
     tried = true;
     auto ms = StockModule(L"materialsystem.dll");
-    const char* why = ms ? qms::CheckSite(ms) : "materialsystem.dll not loaded";
+    const char* why = ms ? qms::CheckSite(ms) : WhyNoStock(L"materialsystem.dll", "our own materialsystem.dll is in use, the fix is for the game's own", "materialsystem.dll not loaded");
     if (!why && !qms::WriteSite(ms, qms::GateNew)) why = "could not unprotect the code";
     if (why) { Log("render thread: not installed (%s)", why); return; }
     g_qmsSite = ms;
@@ -2155,7 +2203,8 @@ static void TryGrowPool()   // game thread
     done = true;
 }
 
-// Threaded bone setup (bones.h): worker re-checks the Lua guard, then the pass is switched on.
+// Threaded bone setup (bones.h): the worker re-checks the Lua guard, no worker resolves a position that Lua has a function
+// for, sets up an entity with Lua bones or calls a Lua bone callback during the pass, then the pass is switched on.
 static unsigned char* g_bonesAt;   // client base while installed
 
 static void InstallBonesOnce()   // game thread, between frames
@@ -2168,21 +2217,49 @@ static void InstallBonesOnce()   // game thread, between frames
     unsigned char* mem = why ? nullptr : AllocNear(cl, 64);
     if (!why && !mem) why = "no memory near the module";
     if (!why && !bones::HookWorkerSite(cl, mem)) why = "could not unprotect the bone worker";
+    if (!why && !bones::HookPositionSite(cl))
+    {
+        bones::Write(cl + bones::RvaWorker, bones::WorkerCode, 7);
+        why = "could not patch the position resolution";
+    }
+    if (!why && !bones::HookSetupEntry(cl))
+    {
+        bones::UnhookPositionSite();
+        bones::Write(cl + bones::RvaWorker, bones::WorkerCode, 7);
+        why = "could not patch the entry of the bone setup";
+    }
+    if (!why && !bones::HookCallbackLoop(cl))
+    {
+        bones::UnhookSetupEntry();
+        bones::UnhookPositionSite();
+        bones::Write(cl + bones::RvaWorker, bones::WorkerCode, 7);
+        why = "could not patch the loop of the Lua bone callbacks";
+    }
     if (!why && !bones::Write(cl + bones::RvaFlagTest, bones::FlagNew, 2))
     {
+        bones::UnhookCallbackLoop();
+        bones::UnhookSetupEntry();
+        bones::UnhookPositionSite();
         bones::Write(cl + bones::RvaWorker, bones::WorkerCode, 7);
         why = "could not unprotect the threaded bone switch";
     }
     if (why) { Log("threaded bones: not installed (%s)", why); return; }
     g_bonesAt = cl;
-    Log("threaded bones: on (entities with Lua bone callbacks, bone manipulators or a model not ready stay on the game thread)");
+    const bool counted = OptionOn("session_recording") && bones::HookSetupCount(cl);
+    Log("threaded bones: on (entities with Lua bone callbacks, bone manipulators, a model not ready or an unresolved position that Lua has a function for "
+        "stay on the game thread; during the pass no worker resolves such a position or sets up such an entity on the way of another)%s",
+        counted ? "; setups outside the pass are counted" : "");
 }
 
 static void RemoveBones()   // game thread, between frames: no threaded pass is running
 {
     if (!g_bonesAt) return;
+    if (const char* why = bones::UnhookSetupCount()) Log("threaded bones: the count of setups stays (%s)", why);
     static const unsigned char test[2] = { 0x85, 0xC0 };
     bones::Write(g_bonesAt + bones::RvaFlagTest, test, 2);
+    if (const char* why = bones::UnhookCallbackLoop()) Log("threaded bones: the patch at the loop of the Lua bone callbacks stays (%s)", why);
+    if (const char* why = bones::UnhookSetupEntry()) Log("threaded bones: the patch at the entry of the bone setup stays (%s)", why);
+    if (const char* why = bones::UnhookPositionSite()) Log("threaded bones: the position patch stays (%s)", why);
     bones::Write(g_bonesAt + bones::RvaWorker, bones::WorkerCode, 7);
     g_bonesAt = nullptr;
 }
@@ -2209,8 +2286,21 @@ static void RemovePoseBuffers()   // game thread, between frames: no bone setup 
 static void LogBones()
 {
     if (!g_bonesAt) return;
-    uint64_t t = bones::g_threaded.exchange(0), g = bones::g_leftToGame.exchange(0);
-    if (t || g) Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (Lua callback, manipulator or model not ready)", t, g);
+    const uint64_t workers = bones::g_threaded.exchange(0), left = bones::g_leftToGame.exchange(0);
+    const uint64_t leftModel = bones::g_leftModel.exchange(0), leftLuaBones = bones::g_leftLuaBones.exchange(0), leftLuaPosition = bones::g_leftLuaPosition.exchange(0);
+    const uint64_t byLuaBones = bones::g_outsideLuaBones.exchange(0), byFewBones = bones::g_outsideSmall.exchange(0), byParent = bones::g_outsideParent.exchange(0),
+                   unprepared = bones::g_outsideOther.exchange(0);
+    const uint64_t kept = bones::g_positionsKept.exchange(0), refused = bones::g_nestedRefused.exchange(0),
+                   skipped = bones::g_callbacksSkipped.exchange(0);
+    if (workers || left)
+        Log("threaded bones (30 s): %llu set up on workers, %llu left to the game thread (%llu model not ready, %llu Lua bone callback or manipulator, "
+            "%llu position with a Lua function); %llu positions kept for the game thread, %llu nested setups refused on workers, "
+            "%llu Lua bone callbacks skipped on workers",
+            workers, left, leftModel, leftLuaBones, leftLuaPosition, kept, refused, skipped);
+    if (byLuaBones || byFewBones || byParent || unprepared)
+        Log("threaded bones (30 s): %llu setups computed outside the pass: %llu move parent, %llu Lua bone callback or manipulator, %llu fewer than 16 bones, "
+            "%llu not prepared (first seen, set up again or left by the worker)",
+            byLuaBones + byFewBones + byParent + unprepared, byParent, byLuaBones, byFewBones, unprepared);
 }
 
 // IK lock check (ikguard.h): a model whose lock list no longer fits its files is animated without it.
@@ -2332,7 +2422,7 @@ static bool InstallFarView()
     SetFarViewState(true);
     return true;
 }
-// Game thread, between frames or from the video options (vgui, not inside a view's setup).
+// Game thread: from one of its Lua calls, also the one a view's setup makes (farview.h, OverrideViewCall), or from the video options.
 static void SetViewDistance(int step)
 {
     step = (std::clamp)(step, 0, farview::StepCount - 1);
@@ -2344,7 +2434,7 @@ static void SetViewDistance(int step)
         Log("render distance: %s (far plane at least %.0f units%s, entities without distance fade)", farview::Steps[step].name, farview::Steps[step].units,
             (g_farViewParts & farview::StaticPropFade) ? ", static props without distance fade" : "");
 }
-static void InstallFarViewOnce()   // game thread, between frames: no view is being set up
+static void InstallFarViewOnce()   // game thread
 {
     if (g_farViewStep < 0)
     {
@@ -2360,7 +2450,7 @@ static void InstallFarViewOnce()   // game thread, between frames: no view is be
     else if (g_farViewStep > 0) SetViewDistance(g_farViewStep);   // client.dll may have come since
 }
 
-static void RemoveFarView()   // game thread, between frames
+static void RemoveFarView()   // game thread
 {
     if (!g_farViewAt) return;
     SetFarViewState(false);
@@ -2453,6 +2543,7 @@ static void RemoveGlyphLookup()
 
 // Font cache (fontcache.h): characters Windows drew once are not drawn again after surface.CreateFont emptied the glyph cache.
 static bool g_fontCacheOn;
+static bool g_fontAheadOn;   // fonts of faces without hinting programs are drawn ahead (vgui_font_ahead)
 
 static void InstallFontCacheOnce()   // game thread, between frames: no text is being drawn
 {
@@ -2462,17 +2553,23 @@ static void InstallFontCacheOnce()   // game thread, between frames: no text is 
     const auto surface = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vguimatsurface.dll"));
     const auto vgui = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"vgui2.dll"));
     const char* why = surface && vgui ? fontcache::CheckSite(surface, vgui) : "vguimatsurface.dll or vgui2.dll not loaded";
-    if (!why) why = fontcache::Hook(surface, vgui);
+    // A draw-ahead site that is not as expected costs only the drawing ahead, not the kept pixels.
+    const char* aheadWhy = !why && OptionOn("vgui_font_ahead") ? fontcache::CheckAheadSite(surface) : nullptr;
+    const bool ahead = !why && OptionOn("vgui_font_ahead") && !aheadWhy;
+    if (!why) why = fontcache::Hook(surface, vgui, ahead);
     if (why) { Log("font cache: not installed (%s)", why); return; }
     g_fontCacheOn = true;
+    g_fontAheadOn = ahead;
     Log("font cache: the pixels of drawn characters are kept when surface.CreateFont empties the glyph cache");
+    if (aheadWhy) Log("font cache: fonts are not drawn ahead (%s)", aheadWhy);
+    if (ahead) Log("font cache: fonts of faces without hinting programs are drawn ahead on another thread");
 }
 
 static void RemoveFontCache()
 {
     if (!g_fontCacheOn) return;
     if (const char* why = fontcache::Unhook()) Log("font cache: not all restored (%s)", why);
-    g_fontCacheOn = false;
+    g_fontCacheOn = g_fontAheadOn = false;
 }
 
 static void LogFontCache()
@@ -2480,6 +2577,24 @@ static void LogFontCache()
     if (!g_fontCacheOn) return;
     Log("font cache: %llu characters drawn by Windows, %llu answered with kept pixels, %.1f MB kept", static_cast<unsigned long long>(fontcache::g_report.drawn.load()),
         static_cast<unsigned long long>(fontcache::g_report.repeated.load()), static_cast<double>(fontcache::g_report.bytes.load()) / (1024.0 * 1024.0));
+}
+
+// Every second call, which is once a minute, and only when characters were drawn ahead or taken since the last line.
+static void LogFontAhead()
+{
+    static bool skip;
+    static unsigned long long loggedAhead, loggedTaken;
+    if (!g_fontAheadOn) return;
+    skip = !skip;
+    if (skip) return;
+    const fontcache::Report& report = fontcache::g_report;
+    const unsigned long long ahead = report.ahead.load(), taken = report.taken.load();
+    if (ahead == loggedAhead && taken == loggedTaken) return;
+    loggedAhead = ahead;
+    loggedTaken = taken;
+    Log("fonts drawn ahead: %llu characters drawn ahead, %llu of them taken by the game thread, %llu drawn by the game thread itself; %llu fonts drawn ahead, %llu of hinted faces left, %.1f MB waiting",
+        ahead, taken, static_cast<unsigned long long>(report.drawn.load()), static_cast<unsigned long long>(report.fontsAhead.load()),
+        static_cast<unsigned long long>(report.fontsLeft.load()), static_cast<double>(report.aheadBytes.load()) / (1024.0 * 1024.0));
 }
 
 // Option spawn_menu=1. Panel depths (panelorder.h): a panel is found among its siblings without a virtual call for each.
@@ -2869,7 +2984,8 @@ static void InstallLightMarksOnce()   // game thread, between frames: no light i
     tried = true;
     auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
     if (const char* why = en ? lightmarks::Install(en) : "engine.dll not loaded") Log("light marks: not rewritten (%s)", why);
-    else Log("light marks: dynamic lights find the surfaces they reach in a copy of the map made for it (1 walk in %u is compared with the engine's)", lightmarks::CheckInterval);
+    else Log("light marks: dynamic lights find the surfaces they reach in a copy of the map made for it (the first %u walks over a new copy and then 1 in %u are compared with the engine's)",
+             lightmarks::FirstChecks, lightmarks::CheckInterval);
 }
 
 static void RemoveLightMarks()
@@ -2941,6 +3057,8 @@ static void LogPropRelight(const proprelight::Report& r)
 {
     Log("prop lighting once: %d of %d props keep the colours of the load, %d lit again in %.0f ms%s (their inputs were hashed in %.0f ms during the load)",
         r.kept, r.props, r.lit, r.recomputeMs, r.sharedInputsChanged ? ", since HDR, light style 0 or the colour table changed" : "", r.hashMs);
+    if (r.unlit)
+        Log("prop lighting once: %d props were not lit, during the load or in the first frame: the model cache had no mesh data for them; each is lit when it is first drawn", r.unlit);
 }
 
 static void InstallPropRelightOnce()   // game thread, between frames: neither function of the static prop manager is running
@@ -3111,7 +3229,7 @@ static void InstallMatCacheOnce()   // game thread, between frames: no lookup is
     if (tried || !OptionOn("material_cache")) return;
     tried = true;
     auto ms = StockModule(L"materialsystem.dll");
-    const char* why = ms ? matcache::CheckSite(ms) : "materialsystem.dll not loaded";
+    const char* why = ms ? matcache::CheckSite(ms) : WhyNoStock(L"materialsystem.dll", "our own materialsystem.dll is in use, the fix is for the game's own", "materialsystem.dll not loaded");
     unsigned char* mem = why ? nullptr : AllocNear(ms, 48);
     if (!why && !mem) why = "no memory near the module";
     if (!why && !matcache::HookSite(ms, mem)) why = "could not unprotect FindMaterial";
@@ -3188,9 +3306,12 @@ static void LogParticleThreading()   // game thread
     __except (EXCEPTION_EXECUTE_HANDLER) { Log("particles: threading convar unreadable"); }
 }
 
-// JIT state (jitstat.h): sampled once a second on the game thread, reported every 30 s.
+// JIT state (jitstat.h): sampled once a second on the game thread. Reported every 30 s with diag_jit=1, positions included,
+// and once a minute without them while sessions are recorded: whether traces were thrown away or never made belongs to
+// what a recording is read for.
 static jitstat::State g_jitLast;
 static uint32_t g_jitFlushes, g_jitPeak;
+static int JitReportSeconds() { return OptionOn("diag_jit") ? 30 : sessionmodule::Wanted() ? 60 : 0; }
 
 static void JitSample(const unsigned char* g)   // game thread
 {
@@ -3198,7 +3319,7 @@ static void JitSample(const unsigned char* g)   // game thread
     ULONGLONG now = GetTickCount64();
     if (now < next) return;
     next = now + 1000;                    // checked once a second whether the option is on or not
-    if (!OptionOn("diag_jit")) return;
+    if (!JitReportSeconds()) return;
     uint32_t before = g_jitLast.ok ? g_jitLast.alive : 0;
     g_jitLast = jitstat::Read(g);
     if (!g_jitLast.ok) return;
@@ -3245,31 +3366,31 @@ static void JitSampleVm(lua_State* L)   // game thread
     ULONGLONG now = GetTickCount64();
     if (now < next) return;
     next = now + 1000;                    // checked once a second whether the option is on or not
-    if (!OptionOn("diag_jit")) return;
+    if (!JitReportSeconds()) return;
     if (!g_vmJitOk) { NewVmJitAbort(OnVmAbort); NewVmJitEvents(true); }
     NewVmJitState(L, &g_vmJit);
     if (!g_vmJitOk) { g_vmJitOk = true; g_vmJitFlushes0 = g_vmJit.flushes; }
     if (g_vmJit.alive > g_vmJitPeak) g_vmJitPeak = g_vmJit.alive;
 }
 
-static void LogJitVm()   // game thread
+static void LogJitVm(int seconds, bool positions)   // game thread
 {
     if (!g_vmJitOk) return;
     const NvJit& s = g_vmJit;
     int byReason[256] = {}, black = 0;
     for (int i = 0; i < g_nVmSeen; i++) { byReason[g_vmSeen[i].reason & 0xFF]++; black += g_vmSeen[i].black; }
-    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in 30 s, hotloop %d; %d positions penalised (%d blacklisted), by reason:",
-                                      s.on ? "on" : "OFF", s.alive, g_vmJitPeak, s.maxtrace, s.maxmcode, s.flushes - g_vmJitFlushes0, s.hotloop, g_nVmSeen, black);
+    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in %d s, hotloop %d; %d positions penalised (%d blacklisted), by reason:",
+                                      s.on ? "on" : "OFF", s.alive, g_vmJitPeak, s.maxtrace, s.maxmcode, s.flushes - g_vmJitFlushes0, seconds, s.hotloop, g_nVmSeen, black);
     g_vmJitFlushes0 = s.flushes; g_vmJitPeak = 0;
     for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
         if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
     Log("%s", line);
     NvJitCounts c;
     NewVmJitCounts(&c);
-    Log("jit: in 30 s %u traces compiled, %u aborted; %u C calls stitched (%u as metamethods); C calls that ended a trace: %u before a multi-value use, %u from a metamethod, %u tail-called in the trace's base frame, %u special",
-        c.traces, c.aborts, c.stitches, c.stitchesMm, c.cstops[0], c.cstops[1], c.cstops[3], c.cstops[2]);
+    Log("jit: in %d s %u traces compiled, %u aborted; %u C calls stitched (%u as metamethods); C calls that ended a trace: %u before a multi-value use, %u from a metamethod, %u tail-called in the trace's base frame, %u special, %u type checks recorded as results",
+        seconds, c.traces, c.aborts, c.stitches, c.stitchesMm, c.cstops[0], c.cstops[1], c.cstops[3], c.cstops[2], c.typeChecks);
     // the 12 worst positions: blacklisted first, then the highest penalty
-    for (int k = 0; k < 12; k++)
+    for (int k = 0; positions && k < 12; k++)
     {
         int best = -1;
         auto score = [](const VmSeen& e) { return e.black ? 0x10000 : e.val; };
@@ -3285,21 +3406,25 @@ static void LogJitVm()   // game thread
     g_nVmSeen = 0;
 }
 
-static void LogJit()   // game thread
+static void LogJit()   // game thread, every 30 s
 {
-    if (g_newVm) { LogJitVm(); return; }
+    static int calls;
+    const int seconds = JitReportSeconds();
+    if (!seconds || ++calls % (seconds / 30)) return;
+    const bool positions = OptionOn("diag_jit");
+    if (g_newVm) { LogJitVm(seconds, positions); return; }
     const jitstat::State& s = g_jitLast;
     if (!s.ok) return;
     int byReason[256] = {};
     for (int i = 0; i < jitstat::g_nSeen; i++) byReason[jitstat::g_seen[i].reason & 0xFF]++;
-    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in 30 s, hotloop %d; %d positions penalised, by reason:",
-                                      s.on ? "on" : "OFF", s.alive, g_jitPeak, s.maxtrace, s.maxmcode, g_jitFlushes, s.hotloop, jitstat::g_nSeen);
+    char line[1024]; int at = snprintf(line, sizeof line, "jit: %s, %u traces alive (peak %u, limit maxtrace %d, maxmcode %d KB), %u full flushes in %d s, hotloop %d; %d positions penalised, by reason:",
+                                      s.on ? "on" : "OFF", s.alive, g_jitPeak, s.maxtrace, s.maxmcode, g_jitFlushes, seconds, s.hotloop, jitstat::g_nSeen);
     g_jitFlushes = 0; g_jitPeak = 0;
     for (int r = 0; r < 256 && at < static_cast<int>(sizeof line) - 48; r++)
         if (byReason[r]) at += snprintf(line + at, sizeof line - at, " [%s] %d", jitstat::Reason(r), byReason[r]);
     Log("%s", line);
     // the 12 positions with the highest penalty (closest to, or past, blacklisting)
-    for (int k = 0; k < 12 && jitstat::g_nSeen; k++)
+    for (int k = 0; positions && k < 12 && jitstat::g_nSeen; k++)
     {
         int best = -1;
         for (int i = 0; i < jitstat::g_nSeen; i++)
@@ -3354,6 +3479,8 @@ static void LogTexStream()
 }
 
 static void ConsoleBanner();
+static std::atomic<bool> g_loadFramesWanted{false};   // load_frames: its calls are still to be rewritten
+static void InstallLoadFrames();
 static void RunTasks(lua_State* main)
 {
     int tasks = g_tasks.exchange(0);
@@ -3363,7 +3490,7 @@ static void RunTasks(lua_State* main)
         g_gameTid = GetCurrentThreadId();
         InstallOpenLog();
         PatchGcSites();
-        VprofStart();
+        if (ProfilerWanted()) VprofStart();
         TuneScheduling();
         InstallTexStreamOnce();
         InstallMeshStageOnce();
@@ -3404,13 +3531,23 @@ static void RunTasks(lua_State* main)
         ConsoleBanner();
         LogThreadPool();
         LogQms();
-        static int retries = 0;
-        if (!NativeSetup(main) && ++retries <= 120) g_retryAt = GetTickCount64() + 1000;
+        // Another client state since the last set-up, possibly at the address of the closed one: what was kept for the old
+        // state and the old map goes.
+        static unsigned stateChanges;
+        if (const unsigned changes = g_stateChanges.load(); changes != stateChanges)
+        {
+            stateChanges = changes;
+            g_setupFor = nullptr;
+            g_nTypes = 0;
+            g_setupRetries = 0;
+            if (g_dispShadowCacheOn) dispshadow::ClearCache();
+        }
+        if (!NativeSetup(main) && ++g_setupRetries <= 120) g_retryAt = GetTickCount64() + 1000;
         TraceLoggingWrite(g_tl, "ClientState", TraceLoggingOpcode(11), TraceLoggingPointer(main, "L"));
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogD3d9(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogFontCache(); LogLightMarks();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogFontCache(); LogFontAhead(); LogLightMarks();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
@@ -3435,6 +3572,7 @@ static std::atomic<long long> g_pcallCalls{0}, g_taskRuns{0};
 extern "C" void PcallPre(lua_State* L)
 {
     g_pcallCalls++;
+    if (g_loadFramesWanted.load(std::memory_order_acquire)) InstallLoadFrames();
     static bool busy = false;                // our own lua_pcall calls come back here
     // The first Lua call the game makes after the module loads (the menu's, or a map's):
     // install what has to go in on the game thread and say so in the console.
@@ -3593,6 +3731,16 @@ extern "C" __declspec(dllexport) long long GThruster64PcallStats(long long* task
 
 static const char* g_why = "";   // why ClientState found nothing (logged on change)
 
+// The state the interface holds is the thread that runs Lua at the moment, which can be a coroutine: GMod gives every
+// coroutine the same back-pointer and points the interface at the running one. The client state is their main thread.
+// Called under ClientState's guard: the coroutine can end while it is read from the module's thread.
+static lua_State* MainThreadOf(lua_State* L)
+{
+    if (g_newVm) return NewVmMainThread(L);
+    const char* g = *reinterpret_cast<char**>(reinterpret_cast<char*>(L) + 0x10);
+    return *reinterpret_cast<lua_State* const*>(g + 0xC8);   // global_State's main thread, as RelinkPass reads it
+}
+
 static lua_State* ClientState(void*& ifaceOut)
 {
     ifaceOut = nullptr;
@@ -3616,12 +3764,12 @@ static lua_State* ClientState(void*& ifaceOut)
         {
             auto L = *reinterpret_cast<lua_State**>(reinterpret_cast<char*>(iface) + off);
             if (!L) continue;
-            if (*reinterpret_cast<void**>(reinterpret_cast<char*>(L) + 0x78) == iface) return L;
+            if (*reinterpret_cast<void**>(reinterpret_cast<char*>(L) + 0x78) == iface) return MainThreadOf(L);
             for (int k = 0x40; k <= 0xA0; k += 8)
                 if (*reinterpret_cast<void**>(reinterpret_cast<char*>(L) + k) == iface)
                 {
                     Log("note: lua_State back-pointer found at +0x%x (expected +0x78)", k);
-                    return L;
+                    return MainThreadOf(L);
                 }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -3633,7 +3781,8 @@ static lua_State* ClientState(void*& ifaceOut)
 // ---- Options ------------------------------------------------------------------------------
 // gthruster-options.txt next to the module, "key=1" per line. Everything is off without it.
 // Safe mode: the launcher found game binaries we have not tested (a GMod update) and started
-// the game with GTHRUSTER64_SAFE_MODE=1. Every feature is then off; the module only loads and logs.
+// the game with GTHRUSTER64_SAFE_MODE=1. Every feature is then off and Main stops before it reads or changes anything
+// of the game: the module only loads and logs. The same holds when the file switches nothing on.
 static bool SafeMode()
 {
     static int safe = -1;
@@ -3648,6 +3797,7 @@ static bool SafeMode()
 // gthruster-options.txt, read once: the switches are fixed for the process (the launcher
 // writes them before the game starts). Asking for a switch is a lookup in memory: some
 // callers run on every Lua call (a disk read there cost ~15 ms per frame).
+static std::atomic<bool> g_someSwitchOn{false};   // a line of the file gives a key another value than 0
 static const std::unordered_map<std::string, char>* OptionsRead()
 {
     static std::atomic<const std::unordered_map<std::string, char>*> cached{ nullptr };
@@ -3667,6 +3817,9 @@ static const std::unordered_map<std::string, char>* OptionsRead()
             if (!eq || eq == line) continue;
             (*m)[std::string(line, eq)] = eq[1];      // a later line wins, as before
         }
+        for (const auto& [key, value] : *m)
+            // two keys carry a value and switch nothing: the scale is a percentage, 100 by default, the method a name gfx_aa picks from
+            if (value != '0' && key != "gfx_render_scale" && key != "gfx_aa_method") g_someSwitchOn.store(true, std::memory_order_relaxed);
         fclose(f);
     }
     const std::unordered_map<std::string, char>* expect = nullptr;
@@ -3683,6 +3836,13 @@ static bool OptionOn(const char* key)
     if (!m) return false;
     auto it = m->find(key);
     return it != m->end() && it->second == '1';
+}
+
+// False in safe mode and when the file switches nothing on: the module then installs nothing, the lua_pcall hook and the
+// look for the client state included, which exist only for the features.
+static bool AnySwitchOn()
+{
+    return !SafeMode() && OptionsRead() && g_someSwitchOn.load(std::memory_order_relaxed);
 }
 
 // For the tests: the average cost of asking for a switch (ns), and its value
@@ -3733,8 +3893,12 @@ static void LogBigAlloc()
 {
     if (!g_bigAllocOn) return;
     auto t = bigalloc::Stats();
-    Log("large blocks: %llu served, %llu MB live, %llu MB kept unused, %llu MB given back, %llu fallbacks", t.allocs,
-        t.liveBytes >> 20, t.warmBytes >> 20, t.coldBytes >> 20, t.fallbacks);
+    // A block given back to Windows at its free and committed again at the next allocation of its size is the costly path
+    // (docs/allocator.md): the two counts of the last 30 s show whether it runs in play.
+    static uint64_t recommits, decommits;
+    Log("large blocks: %llu served, %llu MB live, %llu MB kept unused, %llu MB given back, %llu fallbacks; in 30 s %llu given back at their free, %llu committed again", t.allocs,
+        t.liveBytes >> 20, t.warmBytes >> 20, t.coldBytes >> 20, t.fallbacks, t.decommits - decommits, t.recommits - recommits);
+    recommits = t.recommits; decommits = t.decommits;
 }
 
 // The memory line (memstat.h), written by the module's own thread.
@@ -3775,7 +3939,7 @@ static bool g_lookupOn;
 static const char* InstallLookupCache()
 {
     auto fs = StockModule(L"filesystem_stdio.dll");
-    if (!fs) return "filesystem_stdio.dll not loaded";
+    if (!fs) return WhyNoStock(L"filesystem_stdio.dll", "our own filesystem_stdio.dll is in use, the fix is for the game's own", "filesystem_stdio.dll not loaded");
     for (auto& s : g_lookupSlots)
         if (*reinterpret_cast<void**>(fs + s.slotRva) != fs + s.targetRva) return "file system differs from the known build (or is already hooked)";
     char path[MAX_PATH];
@@ -3841,9 +4005,15 @@ static void LoadSiteTick(ticksite::Site* site)
     site->reached++;
     loadscreen::TickPoint();
 }
-static void InstallLoadFrames(unsigned char* en)
+// The calls are rewritten on the game thread, from a Lua call it makes while no load runs: the loops that hold them run only
+// inside a load, on this thread, so none of the calls is being executed while its bytes change. InstallLoadingOnce, on the
+// module's own thread, only asks for it (g_loadFramesWanted).
+static bool (*g_inMainThread)();   // tier0's ThreadInMainThread
+static void InstallLoadFrames()
 {
-    if (en[loadscreen::RvaLoading]) { Log("load frames: the calls of the long loops are not patched under a running load"); return; }
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (!g_inMainThread() || en[loadscreen::RvaLoading]) return;   // asked again at a later call
+    g_loadFramesWanted.store(false, std::memory_order_relaxed);
     const char* why = g_loadSites.Apply(en, loadsites::Sites, loadsites::SiteCount, LoadSiteTick);
     Log("load frames: %s%s", why ? "the calls of the long loops stay as they are: " : "a frame is drawn in front of each item of the long loops (static props, displacements, cubemaps)", why ? why : "");
 }
@@ -3914,6 +4084,69 @@ static void InstallLuaFiles(unsigned char* en)
         g_luaFiles.End();
     };
     Log("Lua files ahead: on, the server's Lua files in the cache are read on other threads while the map loads");
+}
+
+// Our own filesystem_stdio.dll answers a lookup of a name that is not in a folder from memory (fs/dir_cache.h), from the moment
+// it is loaded. fs_lookup_cache is its switch, applied as soon as that DLL is there; in safe mode the DLL is left as it is.
+static const g64fs::LookupCache* g_fsLookups;
+
+static void ApplyFsLookupCacheOnce()   // the module's thread
+{
+    static bool done;
+    if (done || SafeMode()) return;
+    const HMODULE fs = GetModuleHandleW(L"filesystem_stdio.dll");
+    if (!fs) return;   // asked again
+    done = true;
+    const auto create = GetProcAddress(fs, "G64TestedBuilds") ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(fs, "CreateInterface")) : nullptr;
+    const auto cache = create ? static_cast<const g64fs::LookupCache*>(create(g64fs::kLookupCacheName, nullptr)) : nullptr;
+    if (!cache || cache->size < sizeof(g64fs::LookupCache)) return;
+    const bool on = OptionOn("fs_lookup_cache");
+    cache->setEnabled(on);
+    g_fsLookups = cache;
+    Log("file system lookups: a name that is not in a folder is %s (fs_lookup_cache=%d)", on ? "answered from memory" : "asked of Windows every time", on);
+}
+
+// What our own DLLs are told and asked at a map load.
+//
+// datacache.dll gets its map-load mode on a server join too. The engine calls IMDLCache::BeginMapLoad only for a map it loads as
+// the server (CHostState::FrameUpdate), so on a join the cache handed PrecacheLighting no mesh that was still being built, and the
+// static props stayed unlit through the load (proprelight.h counts them). The mode ends with the engine's own EndMapLoad in
+// CL_FullyConnected, which comes on a join as well; a load that ends before that is ended here. The cache ignores a begin while
+// the mode is on. The game's own datacache.dll is left to the engine.
+//
+// filesystem_stdio.dll's lookup counts, running since the game started, are logged when a load ends.
+constexpr size_t SlotBeginMapLoad = 0x110, SlotEndMapLoad = 0x118;   // IMDLCache (docs/gmod-datacache.md 2.2)
+static void* g_ownModelCache;
+static bool g_ownDllLoadCalls;       // the two callbacks below are in the load screen's chain
+static void (*g_beginBeforeOwnDlls)();
+static void (*g_endBeforeOwnDlls)(bool);
+
+static void InstallOwnDllLoadCalls()
+{
+    const HMODULE module = GetModuleHandleW(L"datacache.dll");
+    const auto create = module && !StockModule(L"datacache.dll") ? reinterpret_cast<void* (*)(const char*, int*)>(GetProcAddress(module, "CreateInterface")) : nullptr;
+    g_ownModelCache = create ? create("MDLCache004", nullptr) : nullptr;
+    if (!g_ownModelCache && !g_fsLookups) return;
+    g_ownDllLoadCalls = true;
+    g_beginBeforeOwnDlls = loadscreen::g_onBegin;
+    g_endBeforeOwnDlls = loadscreen::g_onEnd;
+    loadscreen::g_onBegin = []
+    {
+        if (g_beginBeforeOwnDlls) g_beginBeforeOwnDlls();
+        if (g_ownModelCache) modelrefresh::VCall<void>(g_ownModelCache, SlotBeginMapLoad);
+    };
+    loadscreen::g_onEnd = [](bool complete)
+    {
+        if (g_endBeforeOwnDlls) g_endBeforeOwnDlls(complete);
+        if (g_ownModelCache && !complete) modelrefresh::VCall<void>(g_ownModelCache, SlotEndMapLoad);
+        if (!g_fsLookups) return;
+        g64fs::LookupCacheStats lookups{};
+        g_fsLookups->stats(&lookups);
+        Log("file system lookups: %llu answered from memory, %llu left to Windows, %llu folder reads, %u folders open",
+            static_cast<unsigned long long>(lookups.answered), static_cast<unsigned long long>(lookups.asked),
+            static_cast<unsigned long long>(lookups.folderReads), lookups.folders);
+    };
+    if (g_ownModelCache) Log("loading: our model cache is told when a map load begins, also on a server join");
 }
 
 // Our materialsystem.dll, for the loading screen's hooks: its IMaterialSystem, the vtable of its material class (taken from its first
@@ -4026,9 +4259,11 @@ static void InstallLoadingOnce()
         const char* why = loadcommands::Install(en, [] { return loadscreen::g_pacer.InFrame(); });
         Log("loading: console commands from other programs %s%s", why ? "are not held back during a load: " : "wait for the end of a load step, as in stock", why ? why : "");
     }
-    if (loadscreen::g_frames) InstallLoadFrames(en);
+    g_inMainThread = mainThread;
+    g_loadFramesWanted.store(loadscreen::g_frames, std::memory_order_release);
     InstallEngineLoad(en, mainThread);
     InstallLuaFiles(en);
+    InstallOwnDllLoadCalls();
     loadbar::g_wanted = bar;                                         // once GameUI.dll is there
     Log("loading: window kept alive %s%s, read-ahead %s%s", responsive ? "on" : "off", loadscreen::g_frames ? " (frames 40 to 60 ms apart)" : "",
         g_readAheadOn ? "on" : "off", ms ? "" : " (our material system)");
@@ -4036,6 +4271,12 @@ static void InstallLoadingOnce()
 
 static void RemoveLoading()   // at hand-over to a newer instance
 {
+    if (g_ownDllLoadCalls)
+    {
+        loadscreen::g_onBegin = g_beginBeforeOwnDlls;
+        loadscreen::g_onEnd = g_endBeforeOwnDlls;
+        g_ownDllLoadCalls = false;
+    }
     if (g_luaFilesOn)
     {
         loadscreen::g_onStepDone = g_stepDoneBeforeLuaFiles;
@@ -4060,6 +4301,7 @@ static void RemoveLoading()   // at hand-over to a newer instance
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&LoadSiteTick), &self);
     }
+    g_loadFramesWanted.store(false, std::memory_order_relaxed);
     if (g_loadSites.Count()) {
         if (!loadscreen::Loading()) {
             g_loadSites.Revert();
@@ -4080,20 +4322,21 @@ static void RemoveLoading()   // at hand-over to a newer instance
 
 // ---- Fatal engine errors in the log (engine/errorlog.h) ------------------------------------
 static errorlog::Tier0 g_errorTier0;
-static void InstallErrorLogOnce()
+static bool InstallErrorLogOnce()   // false: asked again (tier0 is not loaded, or the engine has not set its own function yet)
 {
     static bool done;
     HMODULE t0 = done ? nullptr : GetModuleHandleW(L"tier0.dll");
-    if (!t0) return;
+    if (!t0) return done;
     g_errorTier0 = { reinterpret_cast<errorlog::SpewFn (*)()>(GetProcAddress(t0, "GetSpewOutputFunc")),
                      reinterpret_cast<void (*)(errorlog::SpewFn)>(GetProcAddress(t0, "SpewOutputFunc")) };
-    if (!g_errorTier0.get || !g_errorTier0.set) { done = true; g_errorTier0 = {}; return; }
+    if (!g_errorTier0.get || !g_errorTier0.set) { done = true; g_errorTier0 = {}; return true; }
     done = errorlog::Install(g_errorTier0, [](errorlog::SpewFn now) { return InModule(reinterpret_cast<void*>(now), L"engine.dll"); },
                              [](const char* text, int length)
     {
         Log("fatal engine error: %.*s", length, text);
         if (const G64Core* c = g_core.load(std::memory_order_acquire)) c->LogFlush();
     });
+    return done;
 }
 static void RemoveErrorLog()   // at hand-over to a newer instance
 {
@@ -4197,7 +4440,7 @@ R"(  |___/)",
         { g_readAheadOn,          "load read-ahead",         "files read before the load needs them", ourFileSystem || ourMaterialSystem },
         { g_imgResizeOn,          "image resize",            "picture files scaled on several threads" },
         { true,                   "power throttling opt-out", "full clock speed" },
-        { true,                   "hitch report",            "gthruster64-dll.log" },
+        { ProfilerWanted(),       "hitch report",            "gthruster64-dll.log" },
     };
     int active = 0, shown = 0;
     for (const Row& r : rows)
@@ -4311,10 +4554,23 @@ static void StartVideoLabelsForOurMaterialSystem()
 static DWORD WINAPI Main(LPVOID)
 {
     HMODULE lua = nullptr;
-    while (!(lua = GetModuleHandleW(L"lua_shared.dll"))) Sleep(500);
+    while (!(lua = GetModuleHandleW(L"lua_shared.dll")))
+    {
+        ApplyFsLookupCacheOnce();
+        Sleep(500);
+    }
+    ApplyFsLookupCacheOnce();
 
     if (!Resolve(lua)) { Log("lua_shared exports missing; giving up"); return 0; }
     Log("attached (pid %lu); lua_shared at %p", GetCurrentProcessId(), lua);
+    if (!AnySwitchOn())
+    {
+        // Nothing of the game is read or changed from here on. What stays is the line a fatal engine error gets in the log,
+        // set through tier0's own exported pair of functions, and what DllMain started: the fault lines and the hang watch.
+        if (!SafeMode()) Log("no switch is on in gthruster-options.txt: nothing is installed, the module only logs");
+        while (!InstallErrorLogOnce()) Sleep(100);
+        return 0;
+    }
     g_newVm = NewVmOn();
     TelemetryFlags(telemetry::FlagLuaVm, g_newVm);
     if (!g_newVm && NewVmElsewhere(lua))
@@ -4380,6 +4636,7 @@ static DWORD WINAPI Main(LPVOID)
         if (L != g_L.load())
         {
             if (g_profiling) { g_profiling = false; Log("client state changed while profiling"); }
+            g_stateChanges++;
             g_L = L; g_iface = iface;
             if (L) { Log("client state %p (interface %p)", L, iface); Schedule(TaskInit); }
             else Log("no client state");
@@ -4414,38 +4671,6 @@ static DWORD WINAPI Main(LPVOID)
    // spread the relink work: ~10 passes a second
         Sleep(100);
     }
-}
-
-// From the loader notification, while d3d9.dll is being loaded (under the loader lock).
-static void ReportD3d9(bool ok, const char* why)
-{
-    Log(ok ? "d3d9 layer: %s" : "d3d9 layer: system Direct3D 9 kept: %s", why);
-}
-
-// D3D9 census (d3d9layer.h): calls and time in D3D9 and the driver, per 30 s window.
-static void LogD3d9()
-{
-    if (d12::g_devices)
-    {
-        // per 30 s window: what the D3D12 device did, and its first-use costs
-        static uint64_t last[15];
-        auto& s = d12::g_stats;
-        uint64_t now[15] = { s.draws, s.drawsSkipped, s.shadersCompiled, s.shaderMs, s.psoCreated, s.psoMs, s.uploads, s.uploadBytes, s.flushes, s.waits, s.csChunks, s.csWaits, s.csWaitNs,
-                             s.lists, s.emitNs };
-        uint64_t d[15];
-        for (int i = 0; i < 15; i++) { d[i] = now[i] - last[i]; last[i] = now[i]; }
-        Log("d3d12: %llu draws (%llu skipped: no shader), %llu shader variants compiled in %llu ms, %llu pipeline states in %llu ms, "
-            "%llu uploads (%.1f MB), %llu submits, %llu CPU waits on the GPU",
-            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7] / 1048576.0, d[8], d[9]);
-        if (d12::g_threaded)
-            Log("d3d12: command stream: %llu chunks to the worker; the game waited for it %llu times, %.1f ms in all (frame pacing included)",
-                d[10], d[11], d[12] / 1e6);
-        if (d12::g_listThreads > 0)
-            Log("d3d12: parallel command lists: %llu lists built by %d emitter threads in %.1f ms", d[13], d12::g_listThreads, d[14] / 1e6);
-        return;
-    }
-    if (!d3dl::g_layered) return;
-    d3dl::Report([](const char* line) { Log("%s", line); }, 30.0);
 }
 
 // From the loader notification, while lua_shared.dll is being loaded (under the loader lock).
@@ -4489,7 +4714,8 @@ static void LogExitCaller()
 }
 
 // ---- Hang report ------------------------------------------------------------------------
-// When the game's window stops answering messages, or no frame ends (once frames have begun), for 15 s, every thread's call stack goes to the log as module+offset,
+// When the game's window stops answering messages, or no frame ends (once frames have begun, and not while a map loads),
+// for 15 s, every thread's call stack goes to the log as module+offset,
 // twice (15 s and 45 s into the hang): a stack that moved between the two is busy, one that did not is waiting. Each thread
 // is suspended only while its registers and the top of its stack are copied; the copy is unwound once the thread runs again.
 // The unwinder's function lookup takes the loader's function table locks, and a stopped thread may hold them (it may be
@@ -4570,7 +4796,8 @@ static void DescribeAddress(DWORD64 address, char* out, size_t size)
 // ---- Slow frame report ----------------------------------------------------------------------
 // A frame of the game thread that lasts over 200 ms is sampled every few milliseconds from then on; when it ends after
 // 500 ms or more, the log gets the places that were on the game thread's stack in the most samples (counted once per
-// sample, so a caller counts every sample spent below it) and the most frequent whole stacks. The first 12 slow frames.
+// sample, so a caller counts every sample spent below it) and the most frequent whole stacks. The first 12 slow frames; a frame
+// a map load runs in is not one of them.
 static void LogSlowFrame(uint64_t frame, ULONGLONG ms, const std::vector<HangStack>& samples)
 {
     std::unordered_map<DWORD64, int> inclusive;
@@ -4619,6 +4846,24 @@ static void LogSlowFrame(uint64_t frame, ULONGLONG ms, const std::vector<HangSta
     }
 }
 
+// What the watcher threads below know of the game's frames: how many have ended and which thread runs them. The engine
+// frame counts them when engine_frame is installed; otherwise the profiler does, whose MarkFrame the engine calls at the end
+// of every frame, and the game thread is the one that switched it on. 0 frames: neither is on, and nothing is watched.
+static uint64_t WatchedFrames()
+{
+    if (const uint64_t frames = engineframe::ReadStats().frames) return frames;
+    const VpInt count = g_watchCount.load(std::memory_order_acquire);
+    return count ? uint64_t(count(g_watchProf)) : 0;
+}
+static DWORD WatchedGameThread()
+{
+    const DWORD id = engineframe::FrameThreadId();
+    return id ? id : g_gameTid;
+}
+// A map load is one frame of many seconds, or a few of them: neither a slow frame nor a hang. Known while the loading screen
+// follows the loads (loadscreen.h); both are plain reads of what the game thread and the engine write.
+static bool MapLoadRuns() { return loadscreen::g_load.active || loadscreen::Loading(); }
+
 static DWORD WINAPI SlowFrameWatch(LPVOID)
 {
     // A frame is looked at every 50 ms until it has run 200 ms; from then on its stack is sampled every 4 ms.
@@ -4632,10 +4877,11 @@ static DWORD WINAPI SlowFrameWatch(LPVOID)
     HANDLE thread = nullptr;
     DWORD threadId = 0;
     bool sampling = false;
+    bool loadSeen = false;   // a map load ran in the frame watched: it is long by the load, and left alone to its end
     while (logged < 12)
     {
         Sleep(sampling ? SampleMs : WatchMs);
-        const uint64_t frames = engineframe::ReadStats().frames;
+        const uint64_t frames = WatchedFrames();
         const ULONGLONG now = GetTickCount64();
         if (frames != lastFrames)
         {
@@ -4644,11 +4890,13 @@ static DWORD WINAPI SlowFrameWatch(LPVOID)
             lastFrames = frames;
             frameStart = now;
             sampling = false;
+            loadSeen = false;
             continue;
         }
-        sampling = frames != 0 && now - frameStart >= SlowAfterMs;
+        if (!loadSeen && MapLoadRuns()) { loadSeen = true; samples.clear(); }
+        sampling = frames != 0 && !loadSeen && now - frameStart >= SlowAfterMs;
         if (!sampling) continue;
-        const DWORD id = engineframe::FrameThreadId();
+        const DWORD id = WatchedGameThread();
         if (!id) continue;
         if (id != threadId)
         {
@@ -4753,7 +5001,7 @@ static DWORD WINAPI LongFrameWatch(LPVOID)
         due.QuadPart = -PeriodTicks;
         if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) break;
         WaitForSingleObject(timer, INFINITE);
-        const uint64_t frames = engineframe::ReadStats().frames;
+        const uint64_t frames = WatchedFrames();
         QueryPerformanceCounter(&now);
         const double ms = double(now.QuadPart - frameStart.QuadPart) * 1000.0 / double(frequency.QuadPart);
         if (frames != lastFrames)
@@ -4769,7 +5017,7 @@ static DWORD WINAPI LongFrameWatch(LPVOID)
             if (GetTickCount64() - threadsAt >= RefreshThreadsMs)
             {
                 CloseThreads(threads);
-                threads = FindFrameThreads(engineframe::FrameThreadId(), QueueRenderThread());
+                threads = FindFrameThreads(WatchedGameThread(), QueueRenderThread());
                 threadsAt = GetTickCount64();
             }
             continue;
@@ -4812,9 +5060,9 @@ static DWORD WINAPI HangWatch(LPVOID)
     for (;;)
     {
         Sleep(1000);
-        // The frame count is read the way the 30 s summary reads it: a plain 64-bit load, torn-free on x64.
-        const uint64_t frames = engineframe::ReadStats().frames;
-        const bool framesStopped = frames != 0 && frames == lastFrames;
+        // The frame count is read the way the 30 s summary reads it: a plain load, torn-free on x64.
+        const uint64_t frames = WatchedFrames();
+        const bool framesStopped = frames != 0 && frames == lastFrames && !MapLoadRuns();
         lastFrames = frames;
         HWND w = GameWindow();
         const bool windowHung = w && IsHungAppWindow(w);
@@ -4964,7 +5212,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (HANDLE t = CreateThread(nullptr, 0, ConnectCoreThread, ref, 0, nullptr)) CloseHandle(t);
         TraceLoggingRegister(g_tl);
         AddVectoredExceptionHandler(1, LogFault);
-        if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; every feature is off");
+        LogBuild();
+        if (SafeMode()) Log("safe mode: the launcher found game binaries that were not tested with this build; nothing is installed, the module only logs");
         redirect::Arm(g_dir, OptionOn, Log);
         TelemetryOpen();
         profiler::Open();            // waits until the companion asks for a profile
@@ -4976,6 +5225,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (!OptionOn("gc_udata_move")) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
             if (!OptionOn("jit_coverage")) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
             if (!OptionOn("lua_pairs_order")) { NewVmPairsOrder(false); Log("lua_vm: pairs() order changes with every start (lua_pairs_order=0)"); }
+            NewVmTypeChecks(OptionOn("jit_type_checks"));
+            if (!OptionOn("jit_type_checks")) Log("lua_vm: compiled Lua calls the game's type checks (jit_type_checks=0)");
         }
         if (OptionOn("mod_materialsystem")) StartVideoLabelsForOurMaterialSystem();
         if (OptionOn("shaderapi_d3d12"))
@@ -5001,38 +5252,19 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
                 Log("shaderapi_d3d12: %s", why);
             else Log("shaderapi_d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
         }
-        else if (OptionOn("render_d3d12"))
-        {
-            // shaderapidx9 gets the D3D12 device (d3d9on12.h); the system device if it cannot be made
-            char why[200];
-            HMODULE pinned;
-            d12::g_log = [](const char* line) { Log("%s", line); };
-            d12::g_threaded = OptionOn("render_d3d12_thread");   // D3D12 work on a thread of its own (command stream)
-            if (OptionOn("render_d3d12_lists"))            // D3D12 command lists built by emitter threads
-                d12::g_listThreads = int((std::min)(2u, (std::max)(1u, std::thread::hardware_concurrency() / 4)));
-            d3dl::g_replace = [](IDirect3D9* sys) -> IDirect3D9* { return new d12::Direct3D9(sys); };
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
-                Log("d3d12: not armed (could not pin the module)");
-            else if (d3dl::Arm(L"shaderapidx9.dll", ReportD3d9, why, sizeof why)) Log("d3d12: %s", why);
-            else Log("d3d12: not possible in this game: %s (start it with: gthruster64 launch)", why);
-        }
-        else if (OptionOn("d3d9_census"))
-        {
-            // the wrappers' code is in this module: it stays loaded once the layer is armed
-            char why[200];
-            HMODULE pinned;
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&DllMain), &pinned))
-                Log("d3d9 layer: not armed (could not pin the module)");
-            else if (d3dl::Arm(L"shaderapidx9.dll", ReportD3d9, why, sizeof why)) Log("d3d9 layer: %s", why);
-            else Log("d3d9 layer: not possible in this game: %s (start it with: gthruster64 launch)", why);
-        }
         CloseHandle(CreateThread(nullptr, 0, Main, nullptr, 0, nullptr));
         HMODULE pinnedSelf;
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&HangWatch), &pinnedSelf))
         {
             CloseHandle(CreateThread(nullptr, 0, HangWatch, nullptr, 0, nullptr));
-            CloseHandle(CreateThread(nullptr, 0, SlowFrameWatch, nullptr, 0, nullptr));
-            if (OptionOn("long_frame_stacks") && !sessionmodule::Wanted()) CloseHandle(CreateThread(nullptr, 0, LongFrameWatch, nullptr, 0, nullptr));
+            // the two frame watchers need somebody who counts frames (WatchedFrames)
+            const bool framesCounted = OptionOn("engine_frame") || ProfilerWanted();
+            if (framesCounted) CloseHandle(CreateThread(nullptr, 0, SlowFrameWatch, nullptr, 0, nullptr));
+            if (OptionOn("long_frame_stacks") && !sessionmodule::Wanted())
+            {
+                if (framesCounted) CloseHandle(CreateThread(nullptr, 0, LongFrameWatch, nullptr, 0, nullptr));
+                else Log("long frames: not watched (long_frame_stacks needs engine_frame=1 or the engine's profiler: fast_profiler=1)");
+            }
         }
     }
     return TRUE;

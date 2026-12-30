@@ -7,10 +7,8 @@
 #include "studio_convert.h"
 #include "../fs/report.h"
 
-#define NOMINMAX
-#include <windows.h>
-
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <iterator>
 #include <utility>
@@ -34,23 +32,6 @@ std::string fixedName(const char* name) {
 std::string lowerCase(std::string text) {
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
-}
-
-// Where the warm lists go unless the host says otherwise: gthruster64\modeluse in the game folder, which is two levels
-// above this DLL (bin\win64).
-std::string defaultWarmListDirectory() {
-    HMODULE self = nullptr;
-    char path[MAX_PATH] = {};
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&modelCache), &self) ||
-        !GetModuleFileNameA(self, path, MAX_PATH))
-        return {};
-    std::string directory(path);
-    for (int level = 0; level < 3; ++level) {   // the file name, win64, bin
-        const size_t slash = directory.find_last_of('\\');
-        if (slash == std::string::npos) return {};
-        directory.resize(slash);
-    }
-    return directory + "\\gthruster64\\modeluse";
 }
 
 }   // namespace
@@ -91,7 +72,6 @@ int MdlCache::init() {
     gameThread_ = std::this_thread::get_id();
     if (!entries_) entries_ = std::make_unique<std::atomic<Entry*>[]>(kMaxHandles);
     loadCoreModule();
-    if (warm_.directory().empty()) warm_.setDirectory(defaultWarmListDirectory());
     return 1;   // INIT_OK
 }
 
@@ -117,12 +97,6 @@ MdlHandle MdlCache::findMdl(const char* name) {
     const std::string key = lowerCase(fixed);
     const auto found = byName_.find(key);
     if (found != byName_.end()) {
-        Entry* known = entry(found->second);
-        if (known && known->prefetched && !requestOverridesPriority_) {
-            known->prefetched = false;   // the engine asked for what the warm list had started
-            ++stats_.prefetchUsed;
-        }
-        if (mapLoading_ && !requestOverridesPriority_) warm_.note(fixed);
         addRef(found->second);
         return found->second;
     }
@@ -131,8 +105,6 @@ MdlHandle MdlCache::findMdl(const char* name) {
     Entry& e = owned_.emplace_back();
     e.name = fixed;
     e.refs = 1;
-    e.prefetched = requestOverridesPriority_;
-    if (mapLoading_ && !requestOverridesPriority_) warm_.note(fixed);
     byName_.emplace(key, handle);
     entries_[handle].store(&e, std::memory_order_release);
     return handle;
@@ -143,11 +115,18 @@ int MdlCache::addRef(MdlHandle handle) {
     return e ? ++e->refs : 0;
 }
 
+// With its last reference a model is unloaded whole, as the stock cache does (Release, 11B30, flushes everything at a count of
+// zero): the next FindMDL of the name starts from nothing and reads the files as they are then, and an error model is tried
+// again. What the stock cache frees too stays here: the entry, its name and its handle. Other threads find entries by handle,
+// a retired animation table points at its entry's reader count, and the name gets the same handle back.
 int MdlCache::release(MdlHandle handle) {
     Entry* e = entry(handle);
-    if (!e) return 0;
-    if (e->refs > 0) --e->refs;
-    return e->refs;
+    if (!e || e->refs == 0) return 0;
+    if (--e->refs > 0 || !onGameThread()) return e->refs;
+    flushHandle(handle, static_cast<int>(kFlushAll));   // the engine is told of each unload while the user data is still the model's
+    e->errorModel = false;
+    e->userData = nullptr;
+    return 0;
 }
 
 int MdlCache::getRef(MdlHandle handle) {
@@ -193,19 +172,13 @@ void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
     TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
     std::vector<uint8_t> image;
     HeaderError error = HeaderError::Truncated;
-    {
-        const BlockingRead file(stream_, e.name.c_str(), 0, 0);
-        if (file.ok() && file.size() > 0) {
-            error = buildStudioHeaderImage(file.data(), file.size(), handle, image);
-            if (error == HeaderError::NotAStudioFile) g64fs::report("Model %s not a .MDL format file!\n", e.name.c_str());
-        }
+    if (readWholeFile(stream_, e.name.c_str(), image)) {
+        error = buildStudioHeaderImage(image, handle);
+        if (error == HeaderError::NotAStudioFile) g64fs::report("Model %s not a .MDL format file!\n", e.name.c_str());
     }
-    // A header the warm list reads ahead of the engine is not a stall of the game thread's own request (D1).
-    if (error == HeaderError::None && publishHeader(handle, e, std::move(image))) {
-        if (!requestOverridesPriority_) recordSyncPoint(stats_.d1, nowMilliseconds() - started);
-        return;
-    }
-    if (!requestOverridesPriority_) recordSyncPoint(stats_.d1, nowMilliseconds() - started);
+    const bool published = error == HeaderError::None && publishHeader(handle, e, std::move(image));
+    recordSyncPoint(stats_.d1, nowMilliseconds() - started);
+    if (published) return;
 
     if (e.errorModel || e.name == kErrorModelName) {
         header.state.store(LoadState::Failed);   // the error model itself is missing: nothing to fall back to
@@ -216,16 +189,12 @@ void MdlCache::loadHeader(MdlHandle handle, Entry& e) {
 
 // A model that cannot be loaded is served the error model's header, converted for its own handle. The error
 // model is read from its file directly: a substitution takes no handle, so the numbering of the next models is
-// the stock one.
+// the stock one. It is read for every substitution, as in the stock cache: the file a later mount brings is the
+// one the next missing model gets.
 void MdlCache::useErrorModel(MdlHandle handle, Entry& e) {
-    TypeData& header = e.types[static_cast<int>(DataType::StudioHdr)];
-    if (errorFile_.empty()) {
-        const BlockingRead file(stream_, kErrorModelName, 0, 0);
-        if (file.ok() && file.size() > 0) errorFile_.assign(file.data(), file.data() + file.size());
-    }
     std::vector<uint8_t> image;
-    if (errorFile_.empty() || buildStudioHeaderImage(errorFile_.data(), errorFile_.size(), handle, image) != HeaderError::None) {
-        header.state.store(LoadState::Failed);
+    if (!readWholeFile(stream_, kErrorModelName, image) || buildStudioHeaderImage(image, handle) != HeaderError::None) {
+        e.types[static_cast<int>(DataType::StudioHdr)].state.store(LoadState::Failed);
         return;
     }
     e.errorModel = true;
@@ -264,50 +233,35 @@ void MdlCache::prefetchMaterials(const Entry& e) {
     std::vector<std::string> names = materialNames(header.bytes.data(), header.bytes.size());
     stats_.materialsPrefetched += names.size();
     if (!core_) {
-        for (const std::string& name : names) materialExt_->PrefetchMaterial(name.c_str(), requestOverridesPriority_ ? G64_STREAM : G64_LOAD);
+        for (const std::string& name : names) materialExt_->PrefetchMaterial(name.c_str(), G64_LOAD);
         return;
     }
     if (names.empty()) return;
     std::lock_guard lock(materialQueue_.mutex);
-    std::deque<std::string>& queue = requestOverridesPriority_ ? materialQueue_.ahead : materialQueue_.wanted;
-    std::move(names.begin(), names.end(), std::back_inserter(queue));
+    std::move(names.begin(), names.end(), std::back_inserter(materialQueue_.names));
     submitMaterialJob();
 }
 
 void MdlCache::submitMaterialJob() {
     MaterialQueue& queue = materialQueue_;
-    if (queue.draining || queue.empty() || queue.loadJobQueued) return;
-    if (!queue.wanted.empty()) {
-        queue.loadJobQueued = true;
-        core_->Submit(&materialJob<&MaterialQueue::loadJobQueued>, this, G64_LOAD, &queue.jobs);
-    } else if (!queue.streamJobQueued) {
-        queue.streamJobQueued = true;
-        core_->Submit(&materialJob<&MaterialQueue::streamJobQueued>, this, G64_STREAM, &queue.jobs);
-    }
+    if (queue.jobActive || queue.names.empty()) return;
+    queue.jobActive = true;
+    core_->Submit(&materialJob, this, G64_LOAD, &queue.jobs);
 }
 
-template <bool MdlCache::MaterialQueue::*Queued>
 void MdlCache::materialJob(void* context) {
     auto& cache = *static_cast<MdlCache*>(context);
-    std::unique_lock lock(cache.materialQueue_.mutex);
-    cache.materialQueue_.*Queued = false;
-    if (!cache.materialQueue_.draining) cache.drainMaterialQueue(lock);
-}
-
-void MdlCache::drainMaterialQueue(std::unique_lock<std::mutex>& lock) {
-    MaterialQueue& queue = materialQueue_;
-    queue.draining = true;
-    for (int asked = 0; asked < kMaterialsPerJob && !queue.empty(); ++asked) {
-        const G64Priority priority = queue.priority();
-        std::deque<std::string>& from = queue.wanted.empty() ? queue.ahead : queue.wanted;
-        const std::string name = std::move(from.front());
-        from.pop_front();
+    MaterialQueue& queue = cache.materialQueue_;
+    std::unique_lock lock(queue.mutex);
+    for (int asked = 0; asked < kMaterialsPerJob && !queue.names.empty(); ++asked) {
+        const std::string name = std::move(queue.names.front());
+        queue.names.pop_front();
         lock.unlock();
-        materialExt_->PrefetchMaterial(name.c_str(), priority);
+        cache.materialExt_->PrefetchMaterial(name.c_str(), G64_LOAD);
         lock.lock();
     }
-    queue.draining = false;
-    submitMaterialJob();   // counted before this job ends, so a wait on the counter waits for the next one too
+    queue.jobActive = false;
+    cache.submitMaterialJob();   // counted before this job ends, so a wait on the counter waits for the next one too
 }
 
 // Drops the names nobody has asked for yet and returns when no job calls the material system any more.
@@ -315,8 +269,7 @@ void MdlCache::cancelMaterialPrefetch() {
     if (!core_) return;
     {
         std::lock_guard lock(materialQueue_.mutex);
-        materialQueue_.wanted.clear();
-        materialQueue_.ahead.clear();
+        materialQueue_.names.clear();
     }
     core_->Wait(&materialQueue_.jobs, G64_FRAME);
 }
@@ -450,9 +403,11 @@ void MdlCache::drainRetired(bool all) {
 }
 
 // The table of a model's animation blocks is published when its header is, and withdrawn when the header goes: a thread
-// that read the pointer just before keeps a valid table until the readers of the entry are gone (drainRetired).
+// that read the pointer just before keeps a valid table until the readers of the entry are gone (drainRetired). A model
+// without animation blocks, as most are, gets no table.
 void MdlCache::publishAnimTable(Entry& e, int blockCount) {
     retireAnimTable(e);
+    if (blockCount == 0) return;
     e.animTableOwner = std::make_unique<AnimTable>(blockCount);
     e.animTable.store(e.animTableOwner.get());
 }
@@ -558,7 +513,6 @@ void MdlCache::destroyEntries() {
     owned_.clear();
     byName_.clear();
     nextHandle_ = 0;
-    errorFile_.clear();
     drainRetired(true);
     nameIds_.clear();   // no header is left that has numbers
     mergeScratch_.clear();
@@ -571,10 +525,8 @@ void MdlCache::destroyEntries() {
 void MdlCache::beginLock() { lockDepth_.fetch_add(1); }
 
 void MdlCache::endLock() {
-    const bool released = lockDepth_.fetch_sub(1) == 1;
+    lockDepth_.fetch_sub(1);
     ++frameCounter_[0];
-    // The frame's eviction found a lock held; the end of the last lock is the first moment it can go ahead.
-    if (released && onGameThread() && evictionDeferred_) enforceBudget();
 }
 
 void* MdlCache::lockStudioHdr(MdlHandle handle) {
@@ -602,24 +554,29 @@ void MdlCache::markFrame() {
     finishSpentMs_ = 0.0;
     pump(false);
     advanceBuilds(mapLoading_ ? kMapLoadFinishBudgetMs : kFrameBuildBudgetMs);
-    stepPrefetch();
+    logLateMeshes();
     enforceBudget();
     drainRetired(false);
 }
 
-// The warm list of the map being loaded starts reading before the engine asks for its models; the engine's own
-// requests during the load are recorded for the next one.
-void MdlCache::beginMapLoad() {
-    mapLoading_ = true;
-    warm_.beginRecording();
-    if (!warm_.hasMap()) return;
-    for (std::string& name : warm_.read()) prefetchQueue_.push_back(std::move(name));
-    stats_.prefetchRequested += prefetchQueue_.size();
-}
+// From here to EndMapLoad the hardware getter waits for the mesh it is asked for, and the getters bring the builds on. The engine
+// makes the call for a map of the local server only; for a join the in-game module makes it, so both may come for one load.
+void MdlCache::beginMapLoad() { mapLoading_ = true; }
 
+// The second EndMapLoad of one load, and the engine's own after a join nobody announced, find no load marked. The getter calls
+// this itself when its wait for a mesh runs out (getData), so a load nobody ends cannot hold the game thread for good.
 void MdlCache::endMapLoad() {
+    if (!mapLoading_) return;
     mapLoading_ = false;
-    warm_.endRecording();
+    if (!core_) return;
+    const auto since = [](uint64_t now, uint64_t logged) { return static_cast<unsigned long long>(now - logged); };
+    core_->Log("datacache: since the last map load: %llu file loads, %llu of them failed, %llu waits of the game thread for one, "
+               "%llu meshes built (the slowest in %llu frames), %llu vertex files and animation blocks dropped for the budget",
+               since(stats_.finished, loggedStats_.finished), since(stats_.jobsFailed, loggedStats_.jobsFailed), since(stats_.waits, loggedStats_.waits),
+               since(stats_.buildsFinished, loggedStats_.buildsFinished), static_cast<unsigned long long>(longestBuildSinceLogged_),
+               since(stats_.evictions, loggedStats_.evictions));
+    loggedStats_ = stats_;
+    longestBuildSinceLogged_ = 0;
 }
 
 void MdlCache::markAsLoaded(MdlHandle) {}

@@ -74,8 +74,10 @@ bool TextureStack::isLoaded(const char* name) const { return impl_->services->is
 
 std::string TextureStack::realName(const char* name) const { return impl_->services->realName(name); }
 
+// The reference goes back without the rule of a texture that is removed with its last one (TextureSystem::release): the texture
+// waits for its first use.
 void TextureStack::prefetch(const char* name, const char* group) {
-    impl_->system->release(impl_->system->loadFile(name, group));
+    impl_->system->loadFile(name, group)->release();
 }
 
 ITexture* TextureStack::createProcedural(const char* name, const char* group, int width, int height, int format, uint32_t flags) {
@@ -137,6 +139,23 @@ void TextureStack::beginFrame() {
 }
 
 void TextureStack::releaseUnusedHandles() { impl_->services->releaseUnusedHandles(); }
+
+void TextureStack::removeUnused() {
+    impl_->services->releaseUnusedHandles();
+    impl_->system->removeUnused();
+}
+
+void TextureStack::noteMount() { impl_->system->noteMount(); }
+
+size_t TextureStack::reread(const std::function<bool(const std::string& name)>& wanted) {
+    return impl_->system->reread([&](const g64tex::Texture& texture) { return wanted(texture.name()); });
+}
+
+bool TextureStack::takeHandlesToRelease() { return impl_->system->takeHandlesToRelease(); }
+void TextureStack::releaseRemovedHandles() { impl_->services->releaseRemovedHandles(); }
+void TextureStack::collectUploadSubmissions() { impl_->system->collectSubmissions(); }
+bool TextureStack::submitCollectedUploads() { return impl_->system->submitCollected(); }
+void TextureStack::awaitCollectedUploads() { impl_->system->awaitCollected(); }
 
 bool TextureStack::averageColour(const char* name, float rgba[4]) const {
     const std::string file = "materials/" + g64tex::TextureSystem::normalizeName(name) + ".vtf";

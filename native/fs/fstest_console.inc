@@ -160,6 +160,7 @@ void compareGamemodeConsole(const SubsystemContext& context) {
         api->callMain<void>(slot::RemoveSearchPathsByStoreId, 0xa);
         api->callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
     }
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(folder, ignored);
 }
@@ -182,6 +183,7 @@ void checkDepotBaseDirectory(const SubsystemContext& context) {
            "Console: the engine content packs are mounted from the folder the game interface gave");
     context.oursApi.callMain<void>(slot::RemoveSearchPathsByStoreId, 7);
     context.oursApi.callMain<void>(slot::RemoveSearchPathsByStoreId, 10);
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(content, ignored);
 }

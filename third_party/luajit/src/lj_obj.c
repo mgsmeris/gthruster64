@@ -7,6 +7,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lj_gmod.h"
 
 /* Object type names. */
 LJ_DATADEF const char *const lj_obj_typename[] = {  /* ORDER LUA_T */
@@ -36,16 +37,22 @@ int LJ_FASTCALL lj_obj_equal(cTValue *o1, cTValue *o2)
 /* Return pointer to object or its object data. */
 const void * LJ_FASTCALL lj_obj_ptr(global_State *g, cTValue *o)
 {
+  const void *p;
   UNUSED(g);
   if (tvisudata(o))
-    return uddata(udataV(o));
+    p = uddata(udataV(o));
   else if (tvislightud(o))
-    return lightudV(g, o);
+    p = lightudV(g, o);
   else if (LJ_HASFFI && tviscdata(o))
-    return cdataptr(cdataV(o));
+    p = cdataptr(cdataV(o));
   else if (tvisgcv(o))
-    return gcV(o);
+    p = gcV(o);
   else
-    return NULL;
+    p = NULL;
+#if LUAJIT_GMOD
+  /* gthruster64: stock 29940 masks every result (lj_gmod.h). */
+  p = (const void *)((uintptr_t)p | GMOD_PTRMASK);
+#endif
+  return p;
 }
 

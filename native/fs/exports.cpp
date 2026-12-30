@@ -10,6 +10,7 @@
 #include "async.h"
 #include "build_search_paths.h"
 #include "console.h"
+#include "dir_cache.h"
 #include "file_system.h"
 #include "files_ahead.h"
 #include "game_interface.h"
@@ -181,12 +182,19 @@ void beginFilesAhead(const FileWant* wants, uint32_t count) { HeldFiles::instanc
 bool endFilesAhead(FilesAheadStats* stats) { return HeldFiles::instance().end(*stats); }
 FilesAhead g_filesAhead = {sizeof(FilesAhead), &beginFilesAhead, &endFilesAhead};
 
+void setLookupCacheEnabled(bool enabled) { DirCache::instance().setEnabled(enabled); }
+void lookupCacheStats(LookupCacheStats* stats) {
+    if (stats) DirCache::instance().stats(*stats);
+}
+LookupCache g_lookupCache = {sizeof(LookupCache), &setLookupCacheEnabled, &lookupCacheStats};
+
 void* mainQueryInterface(void*, const char* name) {
     if (!name) return nullptr;
     if (equalsNoCase(name, kMainInterfaceName)) return &g_object;
     if (equalsNoCase(name, kBaseInterfaceName)) return &g_object.baseVtable;
     if (equalsNoCase(name, kStreamResolverName)) return const_cast<G64StreamResolver*>(state().async.resolver());
     if (equalsNoCase(name, kFilesAheadName)) return &g_filesAhead;
+    if (equalsNoCase(name, kLookupCacheName)) return &g_lookupCache;
     if (equalsNoCase(name, kQueuedLoaderName)) return queuedLoaderInterface(state().fileSystem);
     return nullptr;
 }
@@ -473,7 +481,10 @@ const char* mainFileTimeToString(void*, char* destination, int capacity, long fi
     return destination;
 }
 
-void mainSetBufferSize(void*, void*, unsigned) {}
+// Stock 231B0 hands this to setvbuf: no buffer for zero bytes, the 32 KiB one for any other size.
+void mainSetBufferSize(void*, void* file, unsigned bytes) {
+    if (file) asFile(file)->setBuffered(bytes != 0);
+}
 bool mainIsOk(void*, void* file) { return file != nullptr; }
 
 int mainFPrintf(void*, void* file, const char* format, ...) {
@@ -488,7 +499,12 @@ int mainFPrintf(void*, void* file, const char* format, ...) {
     if (length >= 0) {
         std::string text(static_cast<size_t>(length) + 1, '\0');
         std::vsnprintf(text.data(), text.size(), format, arguments);
-        written = asFile(file)->write(text.data(), length);
+        // The stock DLL prints into the stream (29B10), which takes the text byte by byte through its buffer. A write does
+        // the same with a block shorter than the buffer of a file being written, and hands part of a longer one to the
+        // file directly.
+        constexpr int kPiece = 0x4000;
+        written = 0;
+        for (int at = 0; at < length; at += kPiece) written += asFile(file)->write(text.data() + at, std::min(kPiece, length - at));
     }
     va_end(arguments);
     return written;
@@ -925,8 +941,8 @@ void reportUnknownInterface(const char* name) {
     static std::unordered_set<std::string> reported;
     std::lock_guard<std::mutex> lock(mutex);
     if (reported.insert(name ? name : "").second)
-        report("filesystem: CreateInterface(%s): this build serves only %s, %s, %s, %s and %s\n", name ? name : "null", kMainInterfaceName, kBaseInterfaceName,
-               kQueuedLoaderName, kStreamResolverName, kFilesAheadName);
+        report("filesystem: CreateInterface(%s): this build serves only %s, %s, %s, %s, %s and %s\n", name ? name : "null", kMainInterfaceName,
+               kBaseInterfaceName, kQueuedLoaderName, kStreamResolverName, kFilesAheadName, kLookupCacheName);
 }
 
 }   // namespace

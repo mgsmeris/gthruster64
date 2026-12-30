@@ -48,11 +48,14 @@ jobs:
         if: steps.version.outputs.exists != 'true'
         shell: pwsh
         run: |
-          $commit = 'de3c38e'
+          # all 40 digits: a short id can be shadowed by a tag or branch of that name, or by a second commit that starts alike
+          $commit = 'de3c38ed8f14749472675837d809bab71322752b'
           git clone --quiet --filter=blob:none --no-checkout https://github.com/Nbc66/source-sdk-2013-ce.git sdk2013
           git -C sdk2013 checkout --quiet $commit
           if ($LASTEXITCODE -ne 0) { throw "SDK checkout failed" }
-          Write-Host "Source SDK 2013 Community Edition at $commit"
+          $head = git -C sdk2013 rev-parse HEAD
+          if ($head -ne $commit) { throw "the SDK checkout is at $head, not at $commit" }
+          Write-Host "Source SDK 2013 Community Edition at $head"
 
       - name: Set up .NET
         if: steps.version.outputs.exists != 'true'
@@ -60,16 +63,23 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Set up the C++ compiler
-        if: steps.version.outputs.exists != 'true'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
+      # native/vcenv.cmd finds the runner's Visual Studio, so no action of a third party runs in this job, whose token
+      # can write to the repository.
       - name: Build
         if: steps.version.outputs.exists != 'true'
         shell: cmd
         run: call native\build.cmd
+
+      # The runner has neither the game nor a graphics card: these are the tests that need neither.
+      - name: Build the tests
+        if: steps.version.outputs.exists != 'true'
+        shell: cmd
+        run: call native\build-tests.cmd nogame
+
+      - name: Test
+        if: steps.version.outputs.exists != 'true'
+        shell: cmd
+        run: call native\run-tests.cmd nogame
 
       - name: Package without debug files
         if: steps.version.outputs.exists != 'true'

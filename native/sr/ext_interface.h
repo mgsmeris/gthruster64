@@ -12,11 +12,10 @@ class ModelBuildService;
 class ModelBuild;
 struct FinishResult;
 struct MdlHeader;
-struct StudioHardwareData;
 
-// What LoadModel leaves behind once the build is ready: the bits the materials add to the header, the version that names the layout of
-// the .vtx, and the model's own copy of it.
-void completeModel(const ModelBuild& build, const FinishResult& finished, MdlHeader* header, const void* vtx, size_t vtxBytes, StudioHardwareData* hardwareData);
+// What LoadModel leaves behind in the header once the build is ready: the bits the materials add to it, and the version that names the
+// layout of the .vtx.
+void completeModel(const ModelBuild& build, const FinishResult& finished, MdlHeader* header);
 
 class StudioRenderExt final : public g64dc::ext::IG64StudioRender {
 public:

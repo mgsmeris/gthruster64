@@ -199,6 +199,7 @@ void compareAddon(const SubsystemContext& context) {
     ours.call<bool>(0);
     expect(!context.oursApi.exists(probe, "GAME"), "Addon: slot 0 unmounts the addons");
 
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(folder, ignored);
 }

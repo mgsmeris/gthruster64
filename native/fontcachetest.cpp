@@ -3,8 +3,12 @@
 // The game's own font manager, fonts and glyph cache run with real Windows fonts; only the texture dictionary (its pages are kept
 // here as pixels) and the file system are stand-ins. A long random script defines fonts, defines them again the same or another way,
 // redefines them as the scheme loader does, adds font files, measures and draws. It runs on the game's code first, then with the
-// patch, then with the patch and glyphlookup.h. Every width, return value, texture number and coordinate, every upload in its order
-// and the pixels of every drawn character have to be the same.
+// patch, then with the patch and glyphlookup.h, then with fonts drawn ahead. Every width, return value, texture number and
+// coordinate, every upload in its order and the pixels of every drawn character have to be the same.
+//
+// Drawn ahead: a spread of fonts, sizes, weights and flags shows several hundred characters each, once on the game's code alone
+// and once after another thread drew them ahead; a mismatch names the font and the character. Fonts of hinted faces, Verdana at
+// 57 high among them, have to be left to the game thread, and what Windows draws for them has to stay what it is without us.
 #include <windows.h>
 
 #include "fontcache.h"
@@ -93,6 +97,8 @@ void* FontManager() { return g_surface + RvaFontManager; }
 int CreateFontNumber() { return Surface<int(void*)>(0x11BC0)(SurfaceObject()); }
 void EmptyCache() { Surface<void(void*)>(0x17210)(SurfaceObject()); }          // what the client calls after surface.CreateFont
 void GiveBackTextures() { Surface<void(void*)>(0x17260)(SurfaceObject()); }    // what the menu calls when the player left a map
+void DeleteGlyphs() { Surface<void(char*)>(0xDA70)(Cache()); }
+void DeleteFonts() { Surface<void(void*)>(0x97280)(FontManager()); }           // every font object, with its device context
 
 struct FontDefinition
 {
@@ -113,8 +119,11 @@ const std::string AddedFiles[] = {
     Game + "garrysmod\\resource\\fonts\\Roboto-Regular.ttf",
     Game + "garrysmod\\resource\\fonts\\Roboto-Bold.ttf",
     Game + "garrysmod\\resource\\fonts\\coolvetica.ttf",
+    Game + "garrysmod\\resource\\fonts\\Roboto-Thin.ttf",          // "Roboto Th": no glyph of it has a hinting program
+    Game + "garrysmod\\resource\\fonts\\Roboto-ThinItalic.ttf",
     Game + "garrysmod\\resource\\fonts\\no such file.ttf",
 };
+constexpr size_t RegularFile = 0, BoldFile = 1, CoolveticaFile = 2, ThinFile = 3, ThinItalicFile = 4;
 
 bool AddFontFile(size_t number)
 {
@@ -126,8 +135,8 @@ bool AddFontFile(size_t number)
 // The state of a new game: no glyphs, no fonts, no added files. The font numbers stay, as in the module.
 void Reset()
 {
-    Surface<void(char*)>(0xDA70)(Cache());
-    Surface<void(void*)>(0x97280)(FontManager());
+    DeleteGlyphs();
+    DeleteFonts();
     for (const std::string& file : AddedFiles)
         while (RemoveFontResourceExA(file.c_str(), FR_PRIVATE, nullptr)) {}
     GiveBackTextures();
@@ -185,13 +194,49 @@ void MeasureCharacter(Trace& trace, int font, wchar_t character)
     trace.Add(static_cast<uint32_t>(c));
 }
 
+// Until the other thread has drawn every font it was given. `eachWait` is called while it has not. A thread that hangs ends the
+// test here: removing the patch would wait for it for ever.
+template <class EachWait>
+void WaitForAhead(EachWait eachWait)
+{
+    constexpr double MostMs = 60000;
+    for (const double start = Milliseconds(); !fontcache::g_ahead->Idle(); Sleep(1))
+    {
+        eachWait();
+        if (Milliseconds() - start < MostMs) continue;
+        std::printf("  FAIL: the other thread does not finish its fonts\nfont cache: FAILED\n");
+        std::fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+}
+void WaitForAhead()
+{
+    WaitForAhead([] {});
+}
+
+// Whether Windows has the face. A case about a face that it does not have is left out, and says so.
+bool HasFace(const char* face)
+{
+    const HDC context = CreateCompatibleDC(nullptr);
+    const HFONT font = CreateFontA(24, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, face);
+    char found[LF_FACESIZE]{};
+    SelectObject(context, font);
+    GetTextFaceA(context, LF_FACESIZE, found);
+    DeleteDC(context);
+    DeleteObject(font);
+    if (!_stricmp(found, face)) return true;
+    std::printf("  SKIPPED: \"%s\" is not installed\n", face);
+    return false;
+}
+
 // ---- The random script ------------------------------------------------------------------------------------------------
 
 enum Flags { Italic = 1, Underline = 2, Strikeout = 4, Symbol = 8, Antialias = 0x10, Rotary = 0x40, DropShadow = 0x80, Additive = 0x100, Outline = 0x200 };
 
 FontDefinition RandomDefinition(std::mt19937& random)
 {
-    static const char* const faces[] = { "Arial", "Tahoma", "Verdana", "Roboto", "Roboto", "Coolvetica", "Marlett", "Webdings", "MS Gothic", "Courier New", "Segoe UI Symbol", "no such face", "" };
+    static const char* const faces[] = { "Arial", "Tahoma", "Verdana", "Roboto", "Roboto", "Roboto Th", "Roboto Th", "Coolvetica", "Marlett", "Webdings", "MS Gothic", "Courier New",
+                                         "Segoe UI Symbol", "no such face", "" };
     static const int flags[] = { Antialias, Antialias, Antialias | Additive, Antialias | Outline, DropShadow, Italic | Underline, Antialias | Rotary, Symbol, Strikeout | Antialias, 0 };
     static const int weights[] = { 0, 400, 500, 700, 800 };
     return { faces[random() % std::size(faces)], static_cast<int>(4 + random() % 60), weights[random() % std::size(weights)],
@@ -210,12 +255,15 @@ wchar_t RandomCharacter(std::mt19937& random)
 
 constexpr int ScriptFonts = 20, ScriptSteps = 3000, Scripts = 8;
 
-Trace RunScript(const std::vector<int>& fonts, unsigned seed)
+// With `waitForAhead`, the script goes on after a font definition only when the other thread has drawn what it was given: the
+// characters drawn next are then found drawn ahead. Without the patch there is nothing to wait for.
+Trace RunScript(const std::vector<int>& fonts, unsigned seed, bool waitForAhead = false)
 {
     Reset();
     std::mt19937 random(seed);
     std::vector<FontDefinition> last(fonts.size(), FontDefinition{ "Arial", 20, 400, 0, 0, Antialias, false });
     Trace trace;
+    trace.Add(AddFontFile(ThinFile));
     for (int step = 0; step < ScriptSteps; step++)
     {
         const auto action = random() % 100;
@@ -245,6 +293,7 @@ Trace RunScript(const std::vector<int>& fonts, unsigned seed)
                 if (action < 40) MeasureCharacter(trace, font, character);
                 else DrawCharacter(trace, font, character);
             }
+        if (waitForAhead && action < 8) WaitForAhead();
         trace.EndStep();
     }
     return trace;
@@ -254,28 +303,29 @@ Trace RunScript(const std::vector<int>& fonts, unsigned seed)
 
 unsigned char* g_lookupStubs;
 
-void Install()
+void Install(bool drawAhead = false)
 {
-    Check(!fontcache::CheckSite(g_surface, g_vgui) && !fontcache::Hook(g_surface, g_vgui), "the patch goes in");
+    Check(!fontcache::CheckSite(g_surface, g_vgui) && !fontcache::Hook(g_surface, g_vgui, drawAhead), "the patch goes in");
 }
 void Remove()
 {
     Check(fontcache::CheckSite(g_surface, g_vgui) != nullptr, "a patched module is not patched again");
-    Check(!fontcache::Unhook() && !fontcache::CheckSite(g_surface, g_vgui), "removal restores both modules");
+    Check(!fontcache::Unhook() && !fontcache::CheckSite(g_surface, g_vgui) && !fontcache::CheckAheadSite(g_surface), "removal restores both modules");
 }
 
 uint64_t DrawnByWindows() { return fontcache::g_report.drawn; }
+uint64_t TakenFromAhead() { return fontcache::g_report.taken; }
 
 void TestScripts(const std::vector<int>& fonts)
 {
-    const auto expectSame = [&fonts](const Trace& game, unsigned seed, const char* with)
+    const auto expectSame = [&fonts](const Trace& game, unsigned seed, const char* with, bool waitForAhead = false)
     {
-        const size_t difference = game.FirstDifference(RunScript(fonts, seed));
+        const size_t difference = game.FirstDifference(RunScript(fonts, seed, waitForAhead));
         Check(difference == SIZE_MAX, "a script sees what the game gives");
         if (difference != SIZE_MAX) std::printf("    %s, script %u: step %zu of %zu\n", with, seed, difference, game.Steps());
     };
     int uploads = 0;
-    uint64_t drawn = 0;
+    uint64_t drawn = 0, taken = 0;
     for (unsigned seed = 1; seed <= Scripts; seed++)
     {
         const Trace game = RunScript(fonts, seed);
@@ -290,10 +340,20 @@ void TestScripts(const std::vector<int>& fonts)
         Install();
         expectSame(game, seed, "patched, with the glyph lookups");
         Remove();
+        Install(true);
+        const uint64_t takenBefore = TakenFromAhead();
+        expectSame(game, seed, "patched, with the glyph lookups and fonts drawn ahead", true);
+        taken += TakenFromAhead() - takenBefore;
+        Remove();
         Check(!glyphlookup::Unhook(g_surface), "the glyph lookups are restored");
+        Install(true);
+        expectSame(game, seed, "patched, with fonts drawn ahead while the script goes on");
+        Remove();
     }
     Check(drawn < static_cast<uint64_t>(uploads), "fewer characters are drawn by Windows");
-    std::printf("  scripts: %d of %d steps each, characters drawn by Windows %d -> %llu\n", Scripts, ScriptSteps, uploads, drawn);
+    Check(taken > 0, "the scripts show characters that were drawn ahead");
+    std::printf("  scripts: %d of %d steps each, characters drawn by Windows %d -> %llu; with fonts drawn ahead %llu came from the other thread\n",
+                Scripts, ScriptSteps, uploads, drawn, taken);
 }
 
 // ---- The cases one by one ---------------------------------------------------------------------------------------------
@@ -317,6 +377,7 @@ void TestCases(const std::vector<int>& fonts)
 {
     Reset();
     Install();
+    Check(!fontcache::g_ahead, "without its option nothing is drawn ahead");
     const int first = fonts[0], second = fonts[1];
     CreateFontLikeLua(first, Plain);
     Check(DrawnFor(first, L"abcd") == 4, "new characters are drawn");
@@ -327,7 +388,7 @@ void TestCases(const std::vector<int>& fonts)
     Check(DrawnFor(second, L"abcd") == 4, "another font has its own");
     CreateFontLikeLua(first, Bold);
     Check(DrawnFor(first, L"abcd") == 0, "a font redefined as another one has that one's");
-    AddFontFile(0);
+    AddFontFile(RegularFile);
     EmptyCache();
     Check(DrawnFor(first, L"abcd") == 4, "an added font file has every font drawn again");
     Remove();
@@ -342,13 +403,13 @@ void TestAddedFile(const std::vector<int>& fonts)
         CreateFontLikeLua(fonts[0], { "Roboto", 40, 700, 0, 0, Antialias, false });
         for (const wchar_t character : { L'a', L'R', L'8' }) DrawCharacter(trace, fonts[0], character);
         trace.EndStep();
-        AddFontFile(1);
+        AddFontFile(BoldFile);
         EmptyCache();
         for (const wchar_t character : { L'a', L'R', L'8' }) DrawCharacter(trace, fonts[0], character);
         trace.EndStep();
         return trace;
     };
-    const auto withRegularFace = [&] { Reset(); AddFontFile(0); return drawBeforeAndAfter(); };
+    const auto withRegularFace = [&] { Reset(); AddFontFile(RegularFile); return drawBeforeAndAfter(); };
     const Trace game = withRegularFace();
     Install();
     Check(game.FirstDifference(withRegularFace()) == SIZE_MAX, "a font looks as in the game after its bold file came");
@@ -446,6 +507,535 @@ void MeasureCreateFont(const std::vector<int>& fonts)
                 (fonts.size() - 1) * 67, gameFrame, ourFrame);
 }
 
+// ---- Drawn ahead: which fonts ------------------------------------------------------------------------------------------
+
+void TestGlyphPrograms()
+{
+    const auto none = [](std::initializer_list<unsigned> bytes)
+    {
+        std::vector<std::byte> glyph;
+        for (const unsigned value : bytes) glyph.push_back(static_cast<std::byte>(value));
+        return fontcache::GlyphHasNoProgram(glyph.data(), glyph.size());
+    };
+    // Two bytes for the number of contours (FFFF: made of other glyphs), eight for the bounds; then the glyph's own part.
+    Check(none({ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, /* last point */ 0, 2, /* program */ 0, 0, /* points */ 1, 1, 1 }), "a glyph without a program");
+    Check(!none({ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, /* program */ 0, 2, 0xB0, 0x00, 1, 1, 1 }), "a glyph with a program");
+    Check(none({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* program */ 0, 0 }), "a glyph without contours");
+    Check(!none({ 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 }) && !none({ 0, 1, 0, 0, 0 }), "a glyph that is cut short counts as one with a program");
+    Check(none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, /* flags */ 0x00, 0x00, /* glyph */ 0, 5, /* place */ 1, 2 }), "a glyph of one other glyph");
+    Check(none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, /* flags: program */ 0x01, 0x00, 0, 5, 1, 2, /* program */ 0, 0 }), "a composite glyph with an empty program");
+    Check(!none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0, 5, 1, 2, /* program */ 0, 4, 1, 2, 3, 4 }), "a composite glyph with a program");
+    Check(none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, /* flags: words, more */ 0x00, 0x21, 0, 5, 0, 1, 0, 2,
+                 /* flags: program, one scale */ 0x01, 0x08, 0, 6, 1, 2, 0x40, 0x00, /* program */ 0, 0 }), "two other glyphs, the second scaled");
+    Check(!none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x21, 0, 5, 0, 1, 0, 2, 0x01, 0x08, 0, 6, 1, 2, 0x40, 0x00, /* program */ 0, 1, 0xB0 }),
+          "two other glyphs and a program");
+    Check(none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, /* flags: matrix */ 0x00, 0x80, 0, 5, 1, 2, 0x40, 0, 0, 0, 0, 0, 0x40, 0 }), "another glyph with a matrix");
+    Check(!none({ 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, /* flags: more */ 0x00, 0x20, 0, 5, 1, 2, 0x00 }), "a composite glyph that is cut short");
+}
+
+bool FaceHasNoPrograms(const char* face, int weight, bool italic)
+{
+    const HDC context = CreateCompatibleDC(nullptr);
+    const HFONT font = CreateFontA(24, 0, 0, 0, weight, italic, 0, 0, ANSI_CHARSET, OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, 0, face);
+    SelectObject(context, font);
+    const bool none = fontcache::HasNoGlyphPrograms(context);
+    DeleteDC(context);
+    DeleteObject(font);
+    return none;
+}
+
+void TestFaces()
+{
+    Reset();
+    for (const size_t file : { RegularFile, ThinFile, ThinItalicFile }) AddFontFile(file);
+    Check(FaceHasNoPrograms("Roboto Th", 400, false) && FaceHasNoPrograms("Roboto Th", 700, false) && FaceHasNoPrograms("Roboto Th", 400, true),
+          "the game's thin Roboto has no glyph programs");
+    Check(!FaceHasNoPrograms("Roboto", 400, false), "the game's regular Roboto is told as a hinted face");
+    for (const char* face : { "Verdana", "Arial" })
+        if (HasFace(face)) Check(!FaceHasNoPrograms(face, 400, false), "a hinted face of Windows is told");
+    if (HasFace("MS Gothic")) Check(!FaceHasNoPrograms("MS Gothic", 400, false), "a face of a collection is left alone");
+    Reset();
+}
+
+// ---- Drawn ahead: the same text ---------------------------------------------------------------------------------------
+
+// Windows keeps the fonts it has set up lately, with their widths, for every program on the desktop. 64 fonts it has not seen push
+// a test's fonts out, so that a run begins like a game that makes its fonts for the first time. Made, measured and drawn with as
+// 987E0, 98B20 and 98E60 do it; the sizes are drawn by lot from more than a run goes through.
+void ForgetFonts()
+{
+    constexpr int Fonts = 64, SmallestTall = 200, Talls = 1000;
+    static const char* const faces[] = { "Georgia", "Calibri", "Consolas", "Cambria", "Candara", "Constantia" };
+    static constexpr MAT2 unchanged = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    static std::mt19937 random(std::random_device{}());
+    for (int i = 0; i < Fonts; i++)
+    {
+        const HDC context = CreateCompatibleDC(nullptr);
+        const HFONT font = CreateFontA(SmallestTall + static_cast<int>(random() % Talls), 0, 0, 0, random() % 2 ? FW_NORMAL : FW_BOLD, random() % 2, 0, 0, ANSI_CHARSET,
+                                       OUT_TT_ONLY_PRECIS, 0, ANTIALIASED_QUALITY, 0, faces[i % std::size(faces)]);
+        BITMAPINFO bitmap{};
+        bitmap.bmiHeader = { sizeof bitmap.bmiHeader, 8, -8, 1, 32, BI_RGB };
+        void* bits;
+        const HBITMAP pixels = CreateDIBSection(context, &bitmap, DIB_RGB_COLORS, &bits, nullptr, 0);
+        TEXTMETRICA metrics;
+        ABC widths;
+        GLYPHMETRICS glyph;
+        SelectObject(context, font);
+        GetTextMetricsA(context, &metrics);
+        SelectObject(context, pixels);
+        GetCharABCWidthsW(context, L'A', L'A', &widths);
+        const DWORD size = GetGlyphOutlineW(context, L'A', GGO_GRAY8_BITMAP, &glyph, 0, nullptr, &unchanged);
+        std::vector<std::byte> outline(size == GDI_ERROR ? 0 : size);
+        GetGlyphOutlineW(context, L'A', GGO_GRAY8_BITMAP, &glyph, static_cast<DWORD>(outline.size()), outline.data(), &unchanged);
+        DeleteDC(context);
+        DeleteObject(pixels);
+        DeleteObject(font);
+    }
+}
+
+// What a server shows: a tab, a space, ASCII, the Western European letters and signs, Greek, Cyrillic and a few signs above them.
+const std::vector<wchar_t>& ShownCharacters()
+{
+    static const std::vector<wchar_t> shown = []
+    {
+        std::vector<wchar_t> characters = { L'\t', L' ', 0x7F };
+        const auto add = [&characters](int first, int last) { for (int character = first; character <= last; character++) characters.push_back(static_cast<wchar_t>(character)); };
+        add(0x21, 0x7E);
+        add(0xA0, 0xFF);
+        add(0x391, 0x3C9);
+        add(0x410, 0x44F);
+        for (const int sign : { 0x2013, 0x2022, 0x2026, 0x20AC, 0x2122, 0x2192, 0xF004 }) characters.push_back(static_cast<wchar_t>(sign));
+        return characters;
+    }();
+    return shown;
+}
+
+// As text drawing does it: the width is asked for before the character is drawn. Windows gives the widths the first time, the font
+// its own the second time.
+void Show(Trace& trace, int font, wchar_t character)
+{
+    MeasureCharacter(trace, font, character);
+    DrawCharacter(trace, font, character);
+    MeasureCharacter(trace, font, character);
+    trace.EndStep();
+}
+
+void ShowText(Trace& trace, int font, size_t first, size_t end)
+{
+    for (size_t i = first; i < end; i++) Show(trace, font, ShownCharacters()[i]);
+}
+
+struct Counts
+{
+    uint64_t taken, ahead, fontsAhead, fontsLeft;
+};
+Counts Count()
+{
+    const fontcache::Report& report = fontcache::g_report;
+    return { report.taken, report.ahead, report.fontsAhead, report.fontsLeft };
+}
+
+enum class Pace
+{
+    Game,        // without the patch
+    Waited,      // with fonts drawn ahead; the text is shown when the other thread is done
+    Meanwhile,   // the text is shown while the other thread draws
+};
+
+struct Shown
+{
+    Trace trace;
+    uint64_t fontsAhead = 0, fontsLeft = 0;   // of the two fonts of the face and the two of "Tahoma" that come with them
+    uint64_t ahead = 0;                       // characters the other thread drew for them
+    uint64_t takenFirst = 0, takenSecond = 0;
+};
+
+constexpr FontDefinition Seed = { "Arial", 13, 400, 0, 0, Antialias, true };
+constexpr int FirstFontTaller = 5;
+constexpr size_t FirstPart = 3;   // a third of the text: the tab, the space and ASCII are in it
+
+// What the other thread has for the game at the least when it drew a font of the game's thin Roboto: of a whole text the 94 of
+// ASCII and the 95 from A1h to FFh, of the text after its first third the 86 from AAh on. A font that is not extended shows nothing
+// above FFh, and of the characters above ASCII only the 128 lowest are drawn ahead. Some less is asked for here.
+constexpr uint64_t WholeTextAhead = 170, RestOfTextAhead = 75, AsciiAhead = 90;
+
+// A game that makes two fonts of a face and shows the whole text in both. A hinted font before them has shown the characters above
+// ASCII, so that the other thread counts them among the likely ones. The first font is the first of its face: Windows draws a third
+// of the text for the game, which judges the face on the way; the rest can come from the other thread. The second font, the one
+// the definition asks for, is given to the other thread when it is made. With each font the game makes one of "Tahoma" for the
+// characters the font has no glyph for, here the tab among others.
+Shown ShowTwoFonts(const std::vector<int>& fonts, const FontDefinition& definition, Pace pace)
+{
+    const std::vector<wchar_t>& characters = ShownCharacters();
+    const size_t part = characters.size() / FirstPart;
+    const bool patched = pace != Pace::Game;
+    Reset();
+    ForgetFonts();
+    for (const size_t file : { RegularFile, BoldFile, CoolveticaFile, ThinFile, ThinItalicFile }) AddFontFile(file);
+    if (patched) Install(true);
+
+    Shown shown;
+    CreateFontLikeLua(fonts[0], Seed);
+    for (const wchar_t character : characters)
+        if (character > L'~') DrawCharacter(shown.trace, fonts[0], character);
+    shown.trace.EndStep();
+    const Counts afterSeed = Count();
+
+    FontDefinition first = definition;
+    first.tall += FirstFontTaller;
+    CreateFontLikeLua(fonts[1], first);
+    ShowText(shown.trace, fonts[1], 0, part);
+    if (patched) WaitForAhead();
+    const Counts afterJudging = Count();
+    ShowText(shown.trace, fonts[1], part, characters.size());
+    const Counts afterFirst = Count();
+
+    CreateFontLikeLua(fonts[2], definition);
+    if (pace == Pace::Waited) WaitForAhead();
+    ShowText(shown.trace, fonts[2], 0, part);
+    if (pace == Pace::Meanwhile) Sleep(static_cast<DWORD>(fontcache::DrawAhead::QuietMs) + 30);
+    ShowText(shown.trace, fonts[2], part, characters.size());
+    if (patched) WaitForAhead();
+    const Counts atEnd = Count();
+    if (patched) Remove();
+
+    shown.fontsAhead = atEnd.fontsAhead - afterSeed.fontsAhead;
+    shown.fontsLeft = atEnd.fontsLeft - afterSeed.fontsLeft;
+    shown.ahead = atEnd.ahead - afterSeed.ahead;
+    shown.takenFirst = afterFirst.taken - afterJudging.taken;
+    shown.takenSecond = atEnd.taken - afterFirst.taken;
+    return shown;
+}
+
+enum class Expect
+{
+    Ahead,    // a face without glyph programs that comes with the game
+    Left,     // a hinted face
+    Either,   // a face that Windows may not have, or that it may not pick
+};
+struct Spread
+{
+    FontDefinition font;
+    Expect expect;
+};
+const Spread Spreads[] = {
+    { { "Roboto Th", 11, 400, 0, 0, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 16, 0, 0, 0, Antialias, false }, Expect::Ahead },
+    { { "Roboto Th", 24, 500, 0, 0, Antialias | Additive, true }, Expect::Ahead },
+    { { "Roboto Th", 37, 700, 0, 0, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 57, 400, 0, 0, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 64, 900, 0, 0, Antialias, false }, Expect::Ahead },
+    { { "Roboto Th", 20, 400, 0, 0, 0, true }, Expect::Ahead },
+    { { "Roboto Th", 33, 700, 0, 0, 0, true }, Expect::Ahead },
+    { { "Roboto Th", 28, 400, 0, 0, Antialias | Italic, true }, Expect::Ahead },
+    { { "Roboto Th", 41, 800, 0, 0, Antialias | Italic, true }, Expect::Ahead },
+    { { "Roboto Th", 22, 400, 0, 0, Antialias | Underline, true }, Expect::Ahead },
+    { { "Roboto Th", 30, 400, 0, 0, Italic | Underline, false }, Expect::Ahead },
+    { { "Roboto Th", 26, 400, 0, 0, Antialias | Strikeout, true }, Expect::Ahead },
+    { { "Roboto Th", 32, 400, 0, 0, Antialias | Outline, true }, Expect::Ahead },
+    { { "Roboto Th", 19, 700, 0, 0, Outline, true }, Expect::Ahead },
+    { { "Roboto Th", 36, 400, 0, 0, Antialias | DropShadow, true }, Expect::Ahead },
+    { { "Roboto Th", 25, 400, 0, 0, DropShadow, false }, Expect::Ahead },
+    { { "Roboto Th", 30, 400, 2, 0, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 44, 500, 5, 0, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 21, 400, 1, 0, Antialias | Outline | DropShadow, true }, Expect::Ahead },
+    { { "Roboto Th", 23, 400, 3, 0, Antialias | Underline | DropShadow, true }, Expect::Ahead },
+    { { "Roboto Th", 34, 400, 0, 2, Antialias, true }, Expect::Ahead },
+    { { "Roboto Th", 40, 700, 3, 3, Antialias | Additive, true }, Expect::Ahead },
+    { { "Roboto Th", 29, 400, 0, 0, Antialias | Rotary, true }, Expect::Ahead },
+    { { "Roboto Th", 27, 400, 0, 0, Symbol, true }, Expect::Either },
+    { { "Ink Free", 30, 400, 0, 0, Antialias, true }, Expect::Either },
+    { { "Ink Free", 18, 700, 1, 0, Antialias | Outline, true }, Expect::Either },
+    { { "Verdana", 57, 400, 0, 0, Antialias, true }, Expect::Left },   // draws another '8' once the yen sign was drawn
+    { { "Verdana", 57, 0, 0, 0, Antialias, true }, Expect::Left },
+    { { "Verdana", 57, 500, 0, 0, Antialias, true }, Expect::Left },
+    { { "Verdana", 20, 400, 0, 0, Antialias, true }, Expect::Left },
+    { { "Trebuchet MS", 38, 700, 0, 0, Antialias | Italic, true }, Expect::Left },
+    { { "Arial", 24, 400, 0, 0, Antialias, true }, Expect::Left },
+    { { "Tahoma", 16, 700, 0, 0, 0, true }, Expect::Left },
+    { { "Roboto", 32, 400, 2, 0, Antialias, true }, Expect::Left },
+    { { "Coolvetica", 40, 400, 0, 0, Antialias | Outline, true }, Expect::Left },
+    { { "MS Gothic", 24, 400, 0, 0, Antialias, true }, Expect::Left },
+};
+
+void TestDrawnAhead(const std::vector<int>& fonts)
+{
+    const size_t characters = ShownCharacters().size();
+    const auto expectSame = [characters](const Shown& game, const Shown& ours, const FontDefinition& d, const char* how)
+    {
+        const size_t step = game.trace.FirstDifference(ours.trace);
+        Check(step == SIZE_MAX, "text is the game's text");
+        if (step == SIZE_MAX) return;
+        std::printf("    \"%s\" %d high, weight %d, blur %d, scanlines %d, flags 0x%X%s, %s: ", d.face, d.tall, d.weight, d.blur, d.scanlines, d.flags, d.extended ? ", extended" : "", how);
+        if (step == 0) std::printf("the font shown before them\n");
+        else std::printf("the %s font of the face, character U+%04X\n", step <= characters ? "first" : "second", static_cast<unsigned>(ShownCharacters()[(step - 1) % characters]));
+    };
+    uint64_t taken = 0, ahead = 0;
+    int facesAhead = 0, facesLeft = 0, number = 0;
+    for (const Spread& spread : Spreads)
+    {
+        const Shown game = ShowTwoFonts(fonts, spread.font, Pace::Game);
+        if (!HasFace(spread.font.face)) continue;   // asked here, where the game's files are added
+        const Shown waited = ShowTwoFonts(fonts, spread.font, Pace::Waited);
+        expectSame(game, waited, spread.font, "shown when the other thread was done");
+        Check(waited.fontsAhead == 0 || waited.fontsAhead == 2, "both fonts of a face are judged alike");
+        const bool drawnAhead = waited.fontsAhead > 0;
+        if (spread.expect == Expect::Ahead)
+        {
+            Check(drawnAhead, "a face without glyph programs is drawn ahead");
+            Check(waited.takenFirst >= RestOfTextAhead && waited.takenSecond >= WholeTextAhead, "the game thread finds the characters that were drawn ahead");
+        }
+        if (spread.expect == Expect::Left) Check(!drawnAhead && waited.fontsLeft >= 2, "a hinted face is left to the game thread");
+        if (drawnAhead)
+        {
+            if (number++ % 3 == 0) expectSame(game, ShowTwoFonts(fonts, spread.font, Pace::Meanwhile), spread.font, "shown while the other thread drew");
+            facesAhead++;
+        }
+        else
+        {
+            Check(waited.ahead == 0 && waited.takenFirst + waited.takenSecond == 0, "the other thread draws nothing of a hinted face");
+            expectSame(game, ShowTwoFonts(fonts, spread.font, Pace::Game), spread.font, "the game again");
+            facesLeft++;
+        }
+        taken += waited.takenFirst + waited.takenSecond;
+        ahead += waited.ahead;
+    }
+    std::printf("  drawn ahead: %d definitions in two sizes with %zu characters each, %d more left to the game thread; %llu characters drawn ahead, %llu of them shown\n",
+                facesAhead, characters, facesLeft, ahead, taken);
+}
+
+// ---- Drawn ahead: a hinted face stays as it is ----------------------------------------------------------------------------
+
+HDC ContextOf(int font)
+{
+    const auto object = static_cast<const char*>(Surface<void*(void*, int, wchar_t)>(0x97990)(FontManager(), font, L'A'));
+    HDC context;
+    memcpy(&context, object + fontcache::FontContext, sizeof context);
+    return context;
+}
+
+// What Windows draws for a character of a font of the game's at this moment.
+std::vector<std::byte> DrawnAtThisMoment(int font, wchar_t character)
+{
+    static constexpr MAT2 unchanged = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
+    const HDC context = ContextOf(font);
+    GLYPHMETRICS glyph;
+    const DWORD size = GetGlyphOutlineW(context, character, GGO_GRAY8_BITMAP, &glyph, 0, nullptr, &unchanged);
+    std::vector<std::byte> pixels(size == GDI_ERROR ? 0 : size);
+    GetGlyphOutlineW(context, character, GGO_GRAY8_BITMAP, &glyph, static_cast<DWORD>(pixels.size()), pixels.data(), &unchanged);
+    return pixels;
+}
+
+constexpr wchar_t Yen = 0xA5;
+
+// The '8' of Verdana at 57 high, asked of Windows after each thing a game does with fonts of the face: the first '8', the yen
+// sign, a second font object of the same font, the same once more when Windows has forgotten the font as 987E0 measures it, and
+// another size. With us the face is judged at the first '8', and the later fonts find it judged.
+std::vector<std::vector<std::byte>> EightsOfVerdana(const std::vector<int>& fonts, bool ahead)
+{
+    constexpr FontDefinition Verdana = { "Verdana", 57, 400, 0, 0, Antialias, true }, Striped = { "Verdana", 57, 400, 0, 2, Antialias, true };
+    constexpr FontDefinition Blurred = { "Verdana", 57, 400, 2, 0, Antialias, true }, Smaller = { "Verdana", 31, 400, 0, 0, Antialias, true };
+    Reset();
+    ForgetFonts();
+    if (ahead) Install(true);
+    std::vector<std::vector<std::byte>> eights;
+    Trace trace;
+    const auto eight = [&] { eights.push_back(DrawnAtThisMoment(fonts[0], L'8')); };
+    CreateFontLikeLua(fonts[0], Verdana);
+    Show(trace, fonts[0], L'8');
+    eight();
+    Show(trace, fonts[0], Yen);
+    eight();
+    CreateFontLikeLua(fonts[1], Striped);
+    eight();
+    Show(trace, fonts[1], L'8');
+    eight();
+    ForgetFonts();
+    CreateFontLikeLua(fonts[2], Blurred);
+    eight();
+    Show(trace, fonts[2], L'8');
+    eight();
+    CreateFontLikeLua(fonts[3], Smaller);
+    eight();
+    Show(trace, fonts[3], L'8');
+    eight();
+    if (ahead) Remove();
+    return eights;
+}
+
+void TestHintedFace(const std::vector<int>& fonts)
+{
+    if (!HasFace("Verdana")) return;
+    const auto game = EightsOfVerdana(fonts, false);
+    Check(game == EightsOfVerdana(fonts, false), "Verdana's '8' comes the same in two runs of the game");
+    const uint64_t leftBefore = fontcache::g_report.fontsLeft, aheadBefore = fontcache::g_report.fontsAhead;
+    Check(game == EightsOfVerdana(fonts, true), "Windows draws a hinted face as in the game while fonts are drawn ahead");
+    Check(fontcache::g_report.fontsLeft - leftBefore == 4 && fontcache::g_report.fontsAhead == aheadBefore, "every font of Verdana is left to the game thread");
+    std::printf("  Verdana at 57 high: Windows draws %s '8' once the yen sign was drawn\n", game[0] != game[1] ? "another" : "the same");
+}
+
+// ---- Drawn ahead: what goes ---------------------------------------------------------------------------------------------
+
+constexpr FontDefinition Herald = { "Roboto Th", 12, 400, 0, 0, Antialias, true };
+
+// A font that the game deletes takes its pictures and its place with the other thread along, also while it is being drawn: the
+// next font can get its context's number. Here that font asks Windows for the same font and so for pictures of the same sizes, but
+// its own pixels differ by the scan lines.
+Trace DeleteAndMakeAnother(const std::vector<int>& fonts, bool ahead, bool waited, bool& sameNumber)
+{
+    constexpr FontDefinition Smooth = { "Roboto Th", 30, 400, 0, 0, Antialias, true }, Striped = { "Roboto Th", 30, 400, 0, 2, Antialias, true };
+    Reset();
+    ForgetFonts();
+    AddFontFile(ThinFile);
+    if (ahead) Install(true);
+    Trace trace;
+    CreateFontLikeLua(fonts[0], Herald);
+    Show(trace, fonts[0], L'A');
+    CreateFontLikeLua(fonts[1], Smooth);
+    if (ahead && waited) WaitForAhead();
+    const HDC deleted = ContextOf(fonts[1]);
+    DeleteGlyphs();
+    DeleteFonts();
+    CreateFontLikeLua(fonts[1], Striped);
+    sameNumber = ContextOf(fonts[1]) == deleted;
+    if (ahead) WaitForAhead();
+    ShowText(trace, fonts[1], 0, ShownCharacters().size());
+    if (ahead) Remove();
+    return trace;
+}
+
+struct AfterFile
+{
+    Trace trace;
+    uint64_t takenOfEarlier = 0, takenOfLater = 0;
+};
+
+// A font file that the game adds can change the file Windows draws a font from; here the italic file of a face that Windows
+// slanted itself until then, or a file of another face. What was drawn ahead before goes, and a font made before is not drawn
+// ahead any more. A font made after it is judged again and drawn ahead.
+AfterFile FontFileComes(const std::vector<int>& fonts, size_t file, bool ahead, bool waited)
+{
+    constexpr FontDefinition SlantedHerald = { "Roboto Th", 12, 400, 0, 0, Antialias | Italic, true }, Earlier = { "Roboto Th", 30, 400, 0, 0, Antialias | Italic, true };
+    constexpr FontDefinition Later = { "Roboto Th", 41, 400, 0, 0, Antialias | Italic, true };
+    const size_t characters = ShownCharacters().size(), part = characters / FirstPart;
+    Reset();
+    ForgetFonts();
+    AddFontFile(ThinFile);
+    if (ahead) Install(true);
+    AfterFile after;
+    CreateFontLikeLua(fonts[0], SlantedHerald);
+    Show(after.trace, fonts[0], L'A');
+    CreateFontLikeLua(fonts[1], Earlier);
+    if (ahead && waited) WaitForAhead();
+    after.trace.Add(AddFontFile(file));
+    EmptyCache();
+    if (ahead) WaitForAhead();
+    const uint64_t beforeEarlier = TakenFromAhead();
+    ShowText(after.trace, fonts[1], 0, characters);
+    after.takenOfEarlier = TakenFromAhead() - beforeEarlier;
+
+    CreateFontLikeLua(fonts[2], Later);
+    ShowText(after.trace, fonts[2], 0, part);
+    if (ahead) WaitForAhead();
+    const uint64_t beforeLater = TakenFromAhead();
+    ShowText(after.trace, fonts[2], part, characters);
+    after.takenOfLater = TakenFromAhead() - beforeLater;
+    if (ahead) Remove();
+    return after;
+}
+
+void TestFontsGone(const std::vector<int>& fonts)
+{
+    bool sameNumber = false, sameNumberWhileDrawn = false, unused = false;
+    const Trace game = DeleteAndMakeAnother(fonts, false, false, unused);
+    Check(game.FirstDifference(DeleteAndMakeAnother(fonts, true, true, sameNumber)) == SIZE_MAX, "a deleted font's pictures are not the next font's");
+    Check(game.FirstDifference(DeleteAndMakeAnother(fonts, true, false, sameNumberWhileDrawn)) == SIZE_MAX, "a font deleted while it waits or is drawn is given up");
+    std::printf("  a font deleted and another made: Windows gave the context's number again: %s, %s\n", sameNumber ? "yes" : "no", sameNumberWhileDrawn ? "yes" : "no");
+
+    for (const size_t file : { CoolveticaFile, ThinItalicFile })
+    {
+        const AfterFile gameAfter = FontFileComes(fonts, file, false, false);
+        for (const bool waited : { true, false })
+        {
+            const AfterFile ours = FontFileComes(fonts, file, true, waited);
+            Check(gameAfter.trace.FirstDifference(ours.trace) == SIZE_MAX, "text looks as in the game after a font file came");
+            Check(ours.takenOfEarlier == 0, "nothing of a font made before a font file came is drawn ahead");
+            Check(ours.takenOfLater >= RestOfTextAhead, "a font made after a font file came is drawn ahead");
+        }
+    }
+}
+
+// More fonts than the other thread may keep pictures of: the bound holds, the fonts drawn longest ago went, and every font shows
+// the game's text.
+struct ManyFonts
+{
+    Trace trace;
+    size_t mostBytes = 0;
+    uint64_t takenOfNewest = 0, takenOfOldest = 0;
+};
+
+constexpr int LargeFonts = 14, LargeTall = 180;   // the ASCII pictures of one are 4 to 4.5 MB
+
+ManyFonts ShowManyLargeFonts(const std::vector<int>& fonts, bool ahead)
+{
+    const size_t characters = ShownCharacters().size();
+    Reset();
+    ForgetFonts();
+    AddFontFile(ThinFile);
+    if (ahead) Install(true);
+    ManyFonts many;
+    CreateFontLikeLua(fonts[0], Herald);
+    Show(many.trace, fonts[0], L'A');
+    for (int i = 1; i <= LargeFonts; i++) CreateFontLikeLua(fonts[i], { "Roboto Th", LargeTall + i, 400, 0, 0, Antialias, false });
+    const auto measure = [&many] { many.mostBytes = std::max(many.mostBytes, fontcache::g_report.aheadBytes.load()); };
+    if (ahead)
+    {
+        WaitForAhead(measure);
+        measure();
+    }
+    const uint64_t beforeNewest = TakenFromAhead();
+    ShowText(many.trace, fonts[LargeFonts], 0, characters);
+    const uint64_t beforeOldest = TakenFromAhead();
+    ShowText(many.trace, fonts[1], 0, characters);
+    many.takenOfNewest = beforeOldest - beforeNewest;
+    many.takenOfOldest = TakenFromAhead() - beforeOldest;
+    if (ahead) Remove();
+    return many;
+}
+
+void TestAheadBound(const std::vector<int>& fonts)
+{
+    const ManyFonts game = ShowManyLargeFonts(fonts, false), ours = ShowManyLargeFonts(fonts, true);
+    Check(game.trace.FirstDifference(ours.trace) == SIZE_MAX, "large fonts show the game's text");
+    Check(ours.mostBytes <= fontcache::DrawAhead::MaxBytes && ours.mostBytes > fontcache::DrawAhead::MaxBytes / 2, "the pictures drawn ahead are bounded");
+    Check(ours.takenOfNewest >= AsciiAhead && ours.takenOfOldest == 0, "the font drawn last is there, the one drawn first went");
+    std::printf("  %d fonts of %d high drawn ahead: %.1f MB at most\n", LargeFonts, LargeTall, static_cast<double>(ours.mostBytes) / (1024.0 * 1024.0));
+}
+
+// What this is for: the frame that first shows text in a font that was made some frames before.
+void MeasureFirstText(const std::vector<int>& fonts)
+{
+    const auto firstText = [&fonts](bool ahead)
+    {
+        Reset();
+        ForgetFonts();
+        AddFontFile(ThinFile);
+        if (ahead) Install(true);
+        Trace trace;
+        CreateFontLikeLua(fonts[0], Herald);
+        Show(trace, fonts[0], L'A');
+        CreateFontLikeLua(fonts[1], { "Roboto Th", 32, 400, 0, 0, Antialias, true });
+        if (ahead) WaitForAhead();
+        const double start = Milliseconds();
+        for (wchar_t character = L'!'; character <= L'~'; character++) Show(trace, fonts[1], character);
+        const double took = Milliseconds() - start;
+        if (ahead) Remove();
+        return took;
+    };
+    const double gameText = firstText(false), ourText = firstText(true);
+    std::printf("  first text in a font made before, 94 characters: %.1f -> %.1f ms\n", gameText, ourText);
+}
+
 bool LoadGame()
 {
     SetDllDirectoryA((Game + "bin\\win64").c_str());
@@ -487,7 +1077,14 @@ int main()
         TestAddedFile(fonts);
         TestReusedContexts();
         TestBounds();
+        TestGlyphPrograms();
+        TestFaces();
+        TestDrawnAhead(fonts);
+        TestHintedFace(fonts);
+        TestFontsGone(fonts);
+        TestAheadBound(fonts);
         MeasureCreateFont(fonts);
+        MeasureFirstText(fonts);
         Reset();
     }
     std::printf(g_failures ? "font cache: FAILED (%d)\n" : "font cache: PASSED\n", g_failures);

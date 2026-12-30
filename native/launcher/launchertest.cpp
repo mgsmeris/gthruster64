@@ -30,6 +30,12 @@ static void RemoveTree(const std::wstring& d)
     SHFileOperationW(&op);
 }
 
+static bool HasOption(const std::vector<Option>& options, const char* key, bool on)
+{
+    for (auto& o : options) if (o.key == key) return o.on == on;
+    return false;
+}
+
 int main()
 {
     std::wstring tmp = TempDir();
@@ -63,6 +69,14 @@ int main()
         auto bad = ReadManifest(Join(root, L"manifest.txt"));
         WriteAll(Join(root, L"evil.txt"), "0000000000000000000000000000000000000000000000000000000000000000 1 ..\\outside.txt\n");
         Check(ReadManifest(Join(root, L"evil.txt")).empty() && bad.size() == 3, "manifest paths cannot leave the install folder");
+        Check(!r0.manifestMissing, "an intact install has its manifest");
+        DeleteFileW(Join(root, L"manifest.txt").c_str());
+        auto r4 = CheckAndRepair(root, L"gthruster64-launcher.exe");
+        BuildCheck testedBuild;
+        testedBuild.known = true;
+        testedBuild.build = "x";
+        Check(r4.manifestMissing && StartStatus(r4, testedBuild, true).find(L"manifest.txt is missing") != std::wstring::npos,
+              "a missing manifest is reported, not taken for an intact install");
     }
 
     // ---- game build: a known build matches; a changed binary means safe mode; the hash cache
@@ -84,7 +98,10 @@ int main()
         Check(!c2.known && c2.changed.size() == 1 && c2.changed[0] == L"bin\\win64\\engine.dll",
               "an updated game binary is found (safe mode)", c2.changed.empty() ? "" : Narrow(c2.changed[0]));
         auto c3 = CheckGameBuild(game, {}, h3);
-        Check(!c3.known, "no tested builds listed: safe mode");
+        Check(!c3.known && c3.listMissing && !c2.listMissing, "no tested builds listed: safe mode");
+        const std::wstring noList = StartStatus({}, c3, true), updated = StartStatus({}, c2, true);
+        Check(noList.find(L"list of tested game builds is missing") != std::wstring::npos && noList.find(L"was updated") == std::wstring::npos &&
+              updated.find(L"was updated") != std::wstring::npos, "a missing list of tested builds is not called a game update");
     }
 
     // ---- Steam launch option
@@ -95,9 +112,19 @@ int main()
         Check(ComposeLaunchOption(L"-dxlevel 95 +mat_queue_mode 2", L) == q + L" -dxlevel 95 +mat_queue_mode 2", "the user's options follow %command%");
         Check(ComposeLaunchOption(L"PROTON_X=1 %command% -console", L) == L"PROTON_X=1 " + q + L" -console", "an existing %command% keeps its place");
         Check(ComposeLaunchOption(q + L" -console", L) == q + L" -console", "setting it twice changes nothing");
-        Check(RemoveLaunchOption(q, L).empty(), "uninstall leaves an empty launch option");
-        Check(RemoveLaunchOption(q + L" -dxlevel 95", L) == L"-dxlevel 95", "uninstall gives back the user's options");
-        Check(RemoveLaunchOption(L"PROTON_X=1 " + q + L" -console", L) == L"PROTON_X=1 %command% -console", "uninstall keeps another wrapper's %command%");
+        Check(RemoveLaunchOption(q).empty(), "uninstall leaves an empty launch option");
+        Check(RemoveLaunchOption(q + L" -dxlevel 95") == L"-dxlevel 95", "uninstall gives back the user's options");
+        Check(RemoveLaunchOption(L"PROTON_X=1 " + q + L" -console") == L"PROTON_X=1 %command% -console", "uninstall keeps another wrapper's %command%");
+        // Steam's registry entry has the folder in lower case, Explorer and uninstall.cmd as it is on the disk
+        const std::wstring lower = L"c:\\program files (x86)\\steam\\steamapps\\common\\GarrysMod\\gthruster64\\gthruster64-launcher.exe";
+        const std::wstring onDisk = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\gthruster64\\gthruster64-launcher.exe";
+        const std::wstring one = L"\"" + lower + L"\" %command% -console";
+        Check(RemoveLaunchOption(one) == L"-console" && RemoveLaunchOption(L"\"" + onDisk + L"\" %command% -console") == L"-console",
+              "uninstall finds the launcher in every spelling of its folder");
+        Check(ComposeLaunchOption(L"\"" + onDisk + L"\" %command% -console", lower) == one, "another spelling of the launcher is replaced, not joined by a second one");
+        Check(ComposeLaunchOption(L"\"" + onDisk + L"\" \"" + lower + L"\" %command% -console", lower) == one, "an option with the launcher twice names it once again");
+        Check(RemoveLaunchOption(L"%command% -novid") == L"%command% -novid" && RemoveLaunchOption(L"\"C:\\my tools\\wrap.exe\"  %command%") == L"\"C:\\my tools\\wrap.exe\"  %command%",
+              "uninstall leaves an option without the launcher alone");
 
         std::string vdf =
             "\"UserLocalConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n"
@@ -141,6 +168,15 @@ int main()
         Check(tricky.size() == 3 && tricky[1] == L"say \"hi\"" && tricky[2] == L"C:\\dir with space\\", "quotes and trailing backslashes survive");
     }
 
+    // ---- the launcher's own arguments: a second launcher in front of the game is not the game
+    {
+        const std::wstring exe = L"C:\\Games\\GarrysMod\\gmod.exe";
+        const GameCommand once = ReadGameCommand({ L"gthruster64-launcher.exe", exe, L"-steam" });
+        const GameCommand twice = ReadGameCommand({ L"gthruster64-launcher.exe", L"c:\\games\\garrysmod\\gthruster64\\GThruster64-Launcher.exe", exe, L"-steam" });
+        Check(once.exe == exe && once.args.size() == 1 && twice.exe == exe && twice.args.size() == 1 && twice.args[0] == L"-steam", "the game command is found behind a second launcher");
+        Check(ReadGameCommand({ L"gthruster64-launcher.exe" }).exe.empty(), "started by hand there is no game command");
+    }
+
     // ---- updates: installed only when newer and the user said yes
     {
         Check(CompareVersions("v1.2.10", "1.2.9") > 0 && CompareVersions("1.0", "1.0.0") == 0 && CompareVersions("0.9", "1.0") < 0, "version order");
@@ -171,22 +207,32 @@ int main()
     }
 
     // ---- the Settings screen: every switch named and grouped; Save turns the retired
-    // translation layer off; recommended means the verified performance switches only
+    // switches off; recommended means the verified performance switches only
     {
         bool named = true;
         for (auto& f : Features()) named &= f.name && *f.name && f.what && *f.what;
-        auto st = FeatureStates({ { "lua_vm", true }, { "render_d3d12", true } });
+        auto st = FeatureStates({ { "lua_vm", true }, { "async_models", true } });
         bool luaOn = false, others = true;
         for (auto& o : st) { if (o.key == "lua_vm") luaOn = o.on; else others &= !o.on; }
         Check(named && st.size() == Features().size() && luaOn && others, "Settings: every switch has a name and a description; missing ones show off");
         auto save = SettingsToSave(st);
         int retiredOff = 0;
         for (auto& o : save) for (const char* r : RetiredSwitches()) retiredOff += o.key == r && !o.on;
-        Check(retiredOff == int(RetiredSwitches().size()), "Settings: saving switches the old translation layer off");
+        Check(retiredOff == int(RetiredSwitches().size()), "Settings: saving switches the retired switches off");
         bool recOk = true;
         for (auto& o : RecommendedStates())
             for (auto& f : Features()) if (o.key == f.key) recOk &= o.on == f.recommended;
         Check(recOk && RecommendedStates().size() == Features().size(), "Use recommended: the verified switches on, untested ones and reports off");
+        // these three start only with a replacement DLL that is off by default: set in the file, not recommended on the screen
+        bool offeredAlone = false;
+        int underParent = 0;
+        for (const char* key : { "prop_pass", "translucency_proxies", "fs_lookup_cache" })
+        {
+            for (auto& f : Features()) offeredAlone |= Offers(f, key);
+            for (auto& d : DependentSwitches())
+                if (std::string(d.key) == key) for (auto& f : Features()) underParent += Offers(f, d.parent) && !f.recommended;
+        }
+        Check(!offeredAlone && underParent == 3, "Settings: a switch that needs one of our DLLs is not recommended without it");
         // a checkbox with several switches: on only when all are on; Save writes every one of them
         auto partial = FeatureStates({ { "light_cache", true }, { "light_styles", true } });
         auto full = FeatureStates({ { "light_cache", true }, { "light_styles", true }, { "disp_shadows", true } });
@@ -196,13 +242,39 @@ int main()
         int lightingSaved = 0;
         for (auto& o : SettingsToSave(full)) lightingSaved += (o.key == "light_cache" || o.key == "light_styles" || o.key == "disp_shadows") && o.on;
         Check(partialOff && fullOn && lightingSaved == 3, "Settings: a combined checkbox shows on only with all its switches, and saves all of them");
+        // one switch of a group off in the file: a Save that changes another checkbox leaves the group as it is
+        {
+            const std::wstring mixed = Join(tmp, L"opts-mixed.txt");
+            WriteAll(mixed, "lookup_cache=1\nloading_readahead=1\npack_cache=0\nlua_files_ahead=1\ngfx_aa=0\n");
+            const auto before = FeatureStates(ReadOptions(mixed));
+            auto screen = before;
+            for (auto& o : screen) if (o.key == "gfx_aa") o.on = true;
+            WriteOptions(mixed, SettingsToSave(screen, before));
+            auto kept = ReadOptions(mixed);
+            Check(HasOption(kept, "gfx_aa", true) && HasOption(kept, "lookup_cache", true) && HasOption(kept, "loading_readahead", true) &&
+                  HasOption(kept, "pack_cache", false) && HasOption(kept, "lua_files_ahead", true), "Settings: Save writes only the checkboxes that were changed");
+            for (auto& o : screen) if (o.key == "lookup_cache") o.on = true;
+            WriteOptions(mixed, SettingsToSave(screen, before));
+            Check(HasOption(ReadOptions(mixed), "pack_cache", true), "Settings: ticking a combined checkbox sets all its switches");
+        }
+        // nothing changed on the screen: the file stays as it is, blank lines and Windows line ends included
+        {
+            const std::wstring asIs = Join(tmp, L"opts-as-is.txt");
+            const std::string installed = "# switches\r\nlua_vm=1\r\n\r\n# retired\r\nasync_models=0\r\ngfx_view_distance=6\r\nown_key=1\r\n";
+            WriteAll(asIs, installed);
+            const auto shown = FeatureStates(ReadOptions(asIs));
+            WriteOptions(asIs, SettingsToSave(shown, shown));
+            std::string after;
+            ReadAll(asIs, after);
+            Check(after == installed, "Settings: Save without a change leaves the file byte for byte");
+        }
+        // the layer that translated Direct3D 9 to 12 is gone and nothing reads its switch: it is the user's line, like any the launcher does not know
         std::wstring f = Join(tmp, L"opts2.txt");
-        WriteAll(f, "lua_vm=1\nrender_d3d12=1\nshaderapi_d3d12=1\n");
+        WriteAll(f, "lua_vm=1\nasync_models=1\nrender_d3d12=1\nshaderapi_d3d12=1\n");
         WriteOptions(f, SettingsToSave(RecommendedStates()));
-        auto back = ReadOptions(f);
-        bool layerOff = true, dx12Off = true;
-        for (auto& o : back) { if (o.key == "render_d3d12") layerOff = !o.on; if (o.key == "shaderapi_d3d12") dx12Off = !o.on; }
-        Check(layerOff && dx12Off, "Use recommended + Save on a file with both renderers on");
+        const auto back = ReadOptions(f);
+        Check(HasOption(back, "async_models", false) && HasOption(back, "shaderapi_d3d12", false) && HasOption(back, "render_d3d12", true),
+              "Use recommended + Save: the retired switch and the untested renderer go off, a switch the launcher does not know stays");
     }
 
     // ---- an update adds its new options with their values and leaves the user's own alone
@@ -255,6 +327,9 @@ int main()
         }
         Check(!shipped.empty() && missing.empty(), "Settings: every shipped switch is offered, retired or depends on an offered one", missing);
         Check(absent.empty() && defaults, "Settings: every offered switch is in the shipped file, with the recommended value", absent);
+        // the switches that wait for one of our DLLs are in the file and on, so they work as soon as the user switches that DLL on
+        Check(HasOption(shipped, "prop_pass", true) && HasOption(shipped, "translucency_proxies", true) && HasOption(shipped, "fs_lookup_cache", true),
+              "Settings: a switch that needs one of our DLLs is shipped on");
         std::wstring f = Join(tmp, L"alloff.txt");
         std::string text; ReadAll(L"launcher\\gthruster-options.txt", text); WriteAll(f, text);
         auto none = FeatureStates(ReadOptions(f));
@@ -296,7 +371,7 @@ int main()
         WriteAll(Join(release, L"manifest.txt"), ManifestText(MakeManifest(release, files)));
         WriteAll(Join(release, L"gthruster-options.txt"), "mod_filesystem=0\n");
         std::wstring target = Join(game, L"gthruster64"), why;
-        Check(InstallFiles(release, target, Join(target, L"gthruster64-launcher.exe"), why), "install: a release with its manifest installs", Narrow(why));
+        Check(InstallFiles(release, target, why), "install: a release with its manifest installs", Narrow(why));
         bool present = true;
         for (const wchar_t* f : { L"bin\\win64\\g64stream.dll", L"bin\\win64\\g64render.dll", L"gthruster64_core.dll" })
             present &= Exists(Join(target, f)) && Exists(Join(Join(target, L"pristine"), f));
@@ -307,8 +382,44 @@ int main()
         auto repaired = CheckAndRepair(target);
         Check(repaired.repaired.size() == 2 && repaired.broken.empty() && Exists(Join(target, L"bin\\win64\\g64stream.dll")),
               "install: a damaged and a missing shared DLL are restored from pristine");
+
+        // an update that cannot replace one file replaces none; without the obstacle it goes through. The file held open is a
+        // pristine copy: those are swapped last, so the shipped files, the two new ones and the manifest all have to go back
+        files.push_back(L"tested-builds.txt");
+        files.push_back(L"version.txt");
+        for (auto& f : files) WriteAll(Join(release, f), "second release's " + Narrow(f));
+        WriteAll(Join(release, L"manifest.txt"), ManifestText(MakeManifest(release, files)));
+        WriteAll(Join(target, L"gthruster-options.txt"), "mod_filesystem=1\n");
+        std::string oldManifest, manifest;
+        ReadAll(Join(target, L"manifest.txt"), oldManifest);
+        HANDLE held = CreateFileW(Join(Join(target, L"pristine"), L"gthruster64_core.dll").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        const bool refused = held != INVALID_HANDLE_VALUE && !InstallFiles(release, target, why);
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        ReadAll(Join(target, L"manifest.txt"), manifest);
+        const auto untouched = CheckAndRepair(target);
+        bool leftovers = false;
+        for (auto& f : files)
+            for (const std::wstring& at : { Join(target, f), Join(Join(target, L"pristine"), f) }) leftovers |= Exists(at + L".new") || Exists(at + L".old");
+        Check(refused && manifest == oldManifest && untouched.ok == int(files.size()) - 2 && untouched.repaired.empty() && untouched.broken.empty() &&
+              !Exists(Join(target, L"version.txt")), "update: a file in use makes it fail with the old release intact", Narrow(why));
+        Check(!leftovers, "update: a failed one leaves no temporary files");
+        const bool updated = InstallFiles(release, target, why);
+        Check(updated && CheckAndRepair(target).ok == int(files.size()) && ReadOptionValue(Join(target, L"gthruster-options.txt"), "mod_filesystem") == "1",
+              "update: the second release is installed and the user's options stay", updated ? "" : Narrow(why));
+        DeleteFileW(Join(target, L"tested-builds.txt").c_str());
+        WriteAll(Join(target, L"version.txt"), "damaged");
+        Check(CheckAndRepair(target).repaired.size() == 2, "install: tested-builds.txt and version.txt in the manifest are restored too");
+        WriteAll(Join(target, L"gthruster64-launcher.exe.old"), "the launcher that ran during the update");
+        DeleteReplacedFiles(target);
+        Check(!Exists(Join(target, L"gthruster64-launcher.exe.old")), "update: the replaced launcher is deleted at the next start");
+
+        Check(ModuleUsable(target, CheckAndRepair(target)), "start: the module is used when it and its DLLs are intact");
+        IntegrityResult damaged;
+        damaged.broken = { L"gthruster64_core.dll" };
+        Check(!ModuleUsable(target, damaged), "start: a damaged core keeps the module out of the game");
+
         WriteAll(Join(release, L"bin\\win64\\g64render.dll"), "tampered");
-        Check(!InstallFiles(release, Join(game, L"second"), L"", why), "install: a file that does not match the manifest refuses the whole release");
+        Check(!InstallFiles(release, Join(game, L"second"), why), "install: a file that does not match the manifest refuses the whole release");
     }
 
     RemoveTree(tmp);

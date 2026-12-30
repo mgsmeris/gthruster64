@@ -96,6 +96,31 @@ static void flagbits_to_strings(lua_State *L, uint32_t flags, uint32_t base,
     if (flags & base)
       setstrV(L, L->top++, lj_str_new(L, str+1, *(uint8_t *)str));
 }
+
+#if LUAJIT_GMOD && LJ_TARGET_X86ORX64
+/* gthruster64: the CPU names of GMod's jit.status (lua_shared 3A270): SSE2,
+** SSE3, SSE4.1, AMD, ATOM, BMI2. This LuaJIT has no flags for SSE2, AMD and
+** ATOM: they are read from the CPU as beta3 did.
+*/
+static void gmod_cpunames(lua_State *L, uint32_t flags)
+{
+  uint32_t vendor[4], features[4];
+  int sse2 = 0, amd = 0, atom = 0;
+  if (lj_vm_cpuid(0, vendor) && lj_vm_cpuid(1, features)) {
+    sse2 = (features[3] >> 26)&1;
+    if (vendor[2] == 0x6c65746e)  /* Intel. */
+      atom = (features[0] & 0x0fff0ff0) == 0x000106c0;
+    else if (vendor[2] == 0x444d4163)  /* AMD. */
+      amd = (features[0] & 0x0ff00f00) >= 0x00000f00;  /* K8, K10. */
+  }
+  if (sse2) setstrV(L, L->top++, lj_str_newlit(L, "SSE2"));
+  if ((flags & JIT_F_SSE3)) setstrV(L, L->top++, lj_str_newlit(L, "SSE3"));
+  if ((flags & JIT_F_SSE4_1)) setstrV(L, L->top++, lj_str_newlit(L, "SSE4.1"));
+  if (amd) setstrV(L, L->top++, lj_str_newlit(L, "AMD"));
+  if (atom) setstrV(L, L->top++, lj_str_newlit(L, "ATOM"));
+  if ((flags & JIT_F_BMI2)) setstrV(L, L->top++, lj_str_newlit(L, "BMI2"));
+}
+#endif
 #endif
 
 LJLIB_CF(jit_status)
@@ -104,7 +129,11 @@ LJLIB_CF(jit_status)
   jit_State *J = L2J(L);
   L->top = L->base;
   setboolV(L->top++, (J->flags & JIT_F_ON) ? 1 : 0);
+#if LUAJIT_GMOD && LJ_TARGET_X86ORX64
+  gmod_cpunames(L, J->flags);
+#else
   flagbits_to_strings(L, J->flags, JIT_F_CPU, JIT_F_CPUSTRING);
+#endif
   flagbits_to_strings(L, J->flags, JIT_F_OPT, JIT_F_OPTSTRING);
   return (int)(L->top - L->base);
 #else
@@ -113,16 +142,21 @@ LJLIB_CF(jit_status)
 #endif
 }
 
+/* gthruster64: stock luaopen_jit (3AB40) has no jit.security. */
+#if !LUAJIT_GMOD
 LJLIB_CF(jit_security)
 {
   int idx = lj_lib_checkopt(L, 1, -1, LJ_SECURITY_MODESTRING);
   setintV(L->top++, ((LJ_SECURITY_MODE >> (2*idx)) & 3));
   return 1;
 }
+#endif
 
 LJLIB_CF(jit_attach)
 {
-#ifdef LUAJIT_DISABLE_VMEVENT
+#if LUAJIT_GMOD || defined(LUAJIT_DISABLE_VMEVENT)
+  /* gthruster64: GMod's jit.attach only raises this (lua_shared 3A390). VM events
+  ** stay on for C code: lib_aux.c and lj_gc.c report finalizer errors by them. */
   luaL_error(L, "vmevent API disabled");
 #else
   GCfunc *fn = lj_lib_checkfunc(L, 1);
@@ -201,8 +235,13 @@ LJLIB_CF(jit_util_funcinfo)
     t = tabV(L->top-1);
     if (!iscfunc(fn))
       setintfield(L, t, "ffid", fn->c.ffid);
+#if LUAJIT_GMOD
+    /* gthruster64: GMod gives no code address: addr is 0 (lua_shared 3A779). */
+    setintptrV(lj_tab_setstr(L, t, lj_str_newlit(L, "addr")), 0);
+#else
     setintptrV(lj_tab_setstr(L, t, lj_str_newlit(L, "addr")),
 	       (intptr_t)(void *)fn->c.f);
+#endif
     setintfield(L, t, "upvalues", fn->c.nupvalues);
   }
   return 1;
@@ -225,9 +264,19 @@ LJLIB_CF(jit_util_funcbc)
   return 0;
 }
 
+/* gthruster64: of jit.util GMod keeps funcinfo and funcbc. Its other functions
+** check no argument and give nothing (lua_shared 3A8C0); tracemc gives three
+** times the number 0 (3A8D0), traceexitstub and ircalladdr once (3A8F0). So a
+** script gets no constants of a function, no trace and no address of the VM.
+*/
+
 /* local k = jit.util.funck(func, idx) */
 LJLIB_CF(jit_util_funck)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCproto *pt = lj_lib_checkLproto(L, 1, 0);
   ptrdiff_t idx = (ptrdiff_t)lj_lib_checkint(L, 2);
   if (idx >= 0) {
@@ -243,11 +292,16 @@ LJLIB_CF(jit_util_funck)
     }
   }
   return 0;
+#endif
 }
 
 /* local name = jit.util.funcuvname(func, idx) */
 LJLIB_CF(jit_util_funcuvname)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCproto *pt = lj_lib_checkLproto(L, 1, 0);
   uint32_t idx = (uint32_t)lj_lib_checkint(L, 2);
   if (idx < pt->sizeuv) {
@@ -255,12 +309,14 @@ LJLIB_CF(jit_util_funcuvname)
     return 1;
   }
   return 0;
+#endif
 }
 
 /* -- Reflection API for traces ------------------------------------------- */
 
 #if LJ_HASJIT
 
+#if !LUAJIT_GMOD
 /* Check trace argument. Must not throw for non-existent trace numbers. */
 static GCtrace *jit_checktrace(lua_State *L)
 {
@@ -276,10 +332,15 @@ static const char *const jit_trlinkname[] = {
   "none", "root", "loop", "tail-recursion", "up-recursion", "down-recursion",
   "interpreter", "return", "stitch"
 };
+#endif
 
 /* local info = jit.util.traceinfo(tr) */
 LJLIB_CF(jit_util_traceinfo)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCtrace *T = jit_checktrace(L);
   if (T) {
     GCtab *t;
@@ -295,11 +356,16 @@ LJLIB_CF(jit_util_traceinfo)
     return 1;
   }
   return 0;
+#endif
 }
 
 /* local m, ot, op1, op2, prev = jit.util.traceir(tr, idx) */
 LJLIB_CF(jit_util_traceir)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCtrace *T = jit_checktrace(L);
   IRRef ref = (IRRef)lj_lib_checkint(L, 2) + REF_BIAS;
   if (T && ref >= REF_BIAS && ref < T->nins) {
@@ -313,11 +379,16 @@ LJLIB_CF(jit_util_traceir)
     return 5;
   }
   return 0;
+#endif
 }
 
 /* local k, t [, slot] = jit.util.tracek(tr, idx) */
 LJLIB_CF(jit_util_tracek)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCtrace *T = jit_checktrace(L);
   IRRef ref = (IRRef)lj_lib_checkint(L, 2) + REF_BIAS;
   if (T && ref >= T->nk && ref < REF_BIAS) {
@@ -338,11 +409,16 @@ LJLIB_CF(jit_util_tracek)
     return 3;
   }
   return 0;
+#endif
 }
 
 /* local snap = jit.util.tracesnap(tr, sn[, getpos]) */
 LJLIB_CF(jit_util_tracesnap)
 {
+#if LUAJIT_GMOD
+  UNUSED(L);
+  return 0;
+#else
   GCtrace *T = jit_checktrace(L);
   SnapNo sn = (SnapNo)lj_lib_checkint(L, 2);
   int getpos = (L->base+2 < L->top && tvistruecond(L->base+2));
@@ -367,11 +443,18 @@ LJLIB_CF(jit_util_tracesnap)
     return 1;
   }
   return 0;
+#endif
 }
 
 /* local mcode, addr, loop = jit.util.tracemc(tr) */
 LJLIB_CF(jit_util_tracemc)
 {
+#if LUAJIT_GMOD
+  setnumV(L->top++, 0);
+  setnumV(L->top++, 0);
+  setnumV(L->top++, 0);
+  return 3;
+#else
   GCtrace *T = jit_checktrace(L);
   if (T && T->mcode != NULL) {
     setstrV(L, L->top-1, lj_str_new(L, (const char *)T->mcode, T->szmcode));
@@ -380,12 +463,16 @@ LJLIB_CF(jit_util_tracemc)
     return 3;
   }
   return 0;
+#endif
 }
 
 /* local addr = jit.util.traceexitstub([tr,] exitno) */
 LJLIB_CF(jit_util_traceexitstub)
 {
-#ifdef EXITSTUBS_PER_GROUP
+#if LUAJIT_GMOD
+  setnumV(L->top++, 0);
+  return 1;
+#elif defined(EXITSTUBS_PER_GROUP)
   ExitNo exitno = (ExitNo)lj_lib_checkint(L, 1);
   jit_State *J = L2J(L);
   if (exitno < EXITSTUBS_PER_GROUP*LJ_MAX_EXITSTUBGR) {
@@ -403,12 +490,18 @@ LJLIB_CF(jit_util_traceexitstub)
     }
   }
 #endif
+#if !LUAJIT_GMOD
   return 0;
+#endif
 }
 
 /* local addr = jit.util.ircalladdr(idx) */
 LJLIB_CF(jit_util_ircalladdr)
 {
+#if LUAJIT_GMOD
+  setnumV(L->top++, 0);
+  return 1;
+#else
   uint32_t idx = (uint32_t)lj_lib_checkint(L, 1);
   if (idx < IRCALL__MAX) {
     ASMFunction func = lj_ir_callinfo[idx].func;
@@ -416,6 +509,7 @@ LJLIB_CF(jit_util_ircalladdr)
     return 1;
   }
   return 0;
+#endif
 }
 
 #endif
@@ -761,9 +855,7 @@ LUALIB_API int luaopen_jit(lua_State *L)
   LJ_LIB_REG(L, LUA_JITLIBNAME, jit);
 #if LUAJIT_GMOD
   /* gthruster64: stock luaopen_jit (3AB40), as beta3: jit.util opened right away
-  ** (field and package.loaded), no jit.profile module, no jit.security. */
-  lua_pushnil(L);
-  lua_setfield(L, -2, "security");
+  ** (field and package.loaded), no jit.profile module. */
   luaopen_jit_util(L);
   lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
   lua_pushvalue(L, -2);

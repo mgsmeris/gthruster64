@@ -12,6 +12,8 @@ extern "C" {
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
+#include <thread>
 
 namespace g64fs {
 namespace {
@@ -45,6 +47,11 @@ constexpr uint32_t kMaxDecompressedSize = 256u * 1024 * 1024;
 
 // LZMA in a zip (appnote 5.8.8): version (2), property size (2), properties, then the raw stream.
 constexpr size_t kZipLzmaHeaderSize = 4;
+
+// Unpacked entries kept in memory: a sixth of the free memory at most, as the cache for the stock DLL's map packs takes.
+constexpr uint64_t kMaxKeptBytes = uint64_t{768} << 20;
+constexpr uint64_t kKeptBytesWhenUnknown = uint64_t{128} << 20;
+constexpr unsigned kMaxAheadThreads = 4;
 
 void* allocate(void*, size_t size) { return std::malloc(size); }
 void release(void*, void* memory) { std::free(memory); }
@@ -86,7 +93,43 @@ std::shared_ptr<BspPack> BspPack::mount(const std::string& path, std::string& er
     }
     if (!pack->parseZip(lump.offset, lump.length, error)) return nullptr;
     pack->index_.finish();
+    pack->kept_.resize(pack->entries_.size());
+    MEMORYSTATUSEX memory = {sizeof memory};
+    pack->keptLimit_ = GlobalMemoryStatusEx(&memory) ? std::min<uint64_t>(kMaxKeptBytes, memory.ullAvailPhys / 6) : kKeptBytesWhenUnknown;
+    startUnpackingAhead(pack);
     return pack;
+}
+
+void BspPack::startUnpackingAhead(const std::shared_ptr<BspPack>& pack) {
+    const size_t compressed = static_cast<size_t>(std::count_if(pack->entries_.begin(), pack->entries_.end(), [](const Entry& entry) { return entry.lzma; }));
+    if (compressed == 0) return;
+    // The threads are not waited for when the pack goes, so their code has to stay.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&BspPack::unpackAhead), &self);
+    const size_t threads = std::min<size_t>(compressed, std::clamp(std::thread::hardware_concurrency() / 2, 1u, kMaxAheadThreads));
+    try {
+        for (size_t i = 0; i < threads; ++i) std::thread(&BspPack::unpackAhead, std::weak_ptr<const BspPack>(pack)).detach();
+    } catch (const std::system_error&) {
+        // Fewer threads than wanted, or none: an entry that is not unpacked ahead is unpacked when it is opened.
+    }
+}
+
+void BspPack::unpackAhead(std::weak_ptr<const BspPack> held) {
+    SetThreadDescription(GetCurrentThread(), L"map pack ahead");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // the opens of the game come first
+    for (;;) {
+        const std::shared_ptr<const BspPack> pack = held.lock();
+        if (!pack) return;
+        const uint32_t id = pack->nextAhead_.fetch_add(1, std::memory_order_relaxed);
+        if (id >= pack->entries_.size()) return;
+        const Entry& entry = pack->entries_[id];
+        if (!entry.lzma) continue;
+        {
+            std::lock_guard<std::mutex> lock(pack->keptMutex_);
+            if (pack->kept_[id] || pack->keptBytes_ + entry.size > pack->keptLimit_) continue;
+        }
+        pack->unpacked(id);
+    }
 }
 
 bool BspPack::parseZip(uint64_t lumpOffset, uint64_t lumpLength, std::string& error) {
@@ -203,35 +246,57 @@ bool BspPack::locateData(const Entry& entry, uint64_t& position) const {
     return true;
 }
 
-bool BspPack::decompress(const Entry& entry, uint64_t position, PackSource& out) const {
+std::shared_ptr<uint8_t[]> BspPack::decompress(const Entry& entry) const {
+    uint64_t position;
+    if (!locateData(entry, position)) return nullptr;
     std::vector<uint8_t> packed(entry.compressedSize);
-    if (file_.readAt(position, packed.data(), packed.size()) != packed.size()) return false;
+    if (file_.readAt(position, packed.data(), packed.size()) != packed.size()) return nullptr;
 
-    if (packed.size() < kZipLzmaHeaderSize + LZMA_PROPS_SIZE || readLittleEndian<uint16_t>(packed.data() + 2) != LZMA_PROPS_SIZE) return false;
+    if (packed.size() < kZipLzmaHeaderSize + LZMA_PROPS_SIZE || readLittleEndian<uint16_t>(packed.data() + 2) != LZMA_PROPS_SIZE) return nullptr;
     const uint8_t* properties = packed.data() + kZipLzmaHeaderSize;
     const uint8_t* stream = properties + LZMA_PROPS_SIZE;
     const size_t streamSize = packed.size() - kZipLzmaHeaderSize - LZMA_PROPS_SIZE;
 
-    std::shared_ptr<uint8_t[]> unpacked(new uint8_t[entry.size]);
+    std::shared_ptr<uint8_t[]> bytes(new uint8_t[entry.size]);
     SizeT outputSize = entry.size;
     SizeT inputSize = streamSize;
     ELzmaStatus status;
     ISzAlloc allocator = {&allocate, &release};
-    const SRes result = LzmaDecode(unpacked.get(), &outputSize, stream, &inputSize, properties, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &status, &allocator);
-    if (result != SZ_OK || outputSize != entry.size) return false;
-    out.preload = unpacked.get();
-    out.preloadLength = entry.size;
-    out.size = entry.size;
-    out.keepAlive = std::move(unpacked);
-    return true;
+    const SRes result = LzmaDecode(bytes.get(), &outputSize, stream, &inputSize, properties, LZMA_PROPS_SIZE, LZMA_FINISH_ANY, &status, &allocator);
+    if (result != SZ_OK || outputSize != entry.size) return nullptr;
+    return bytes;
+}
+
+std::shared_ptr<uint8_t[]> BspPack::unpacked(PackEntryId id) const {
+    {
+        std::lock_guard<std::mutex> lock(keptMutex_);
+        if (kept_[id]) return kept_[id];
+    }
+    std::shared_ptr<uint8_t[]> bytes = decompress(entries_[id]);
+    if (!bytes) return nullptr;
+    std::lock_guard<std::mutex> lock(keptMutex_);
+    if (kept_[id]) return kept_[id];   // another thread unpacked it meanwhile: one copy is kept
+    if (keptBytes_ + entries_[id].size <= keptLimit_) {
+        keptBytes_ += entries_[id].size;
+        kept_[id] = bytes;
+    }
+    return bytes;
 }
 
 bool BspPack::openEntry(PackEntryId id, PackSource& out) const {
     const Entry& entry = entries_[id];
     out = PackSource{};
+    if (entry.lzma) {
+        std::shared_ptr<uint8_t[]> bytes = unpacked(id);
+        if (!bytes) return false;
+        out.preload = bytes.get();
+        out.preloadLength = entry.size;
+        out.size = entry.size;
+        out.keepAlive = std::move(bytes);
+        return true;
+    }
     uint64_t position;
     if (!locateData(entry, position)) return false;
-    if (entry.lzma) return decompress(entry, position, out);
     out.size = entry.size;
     if (entry.size != 0) {
         out.file = &file_;

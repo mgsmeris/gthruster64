@@ -32,8 +32,9 @@ std::atomic<const std::vector<Code>*> g_inside{ nullptr };      // of the part t
 uint64_t g_engine, g_client;
 unsigned long g_gameThread;
 
-int StackOf(void* thread, uint64_t* out, int capacity)
+int StackOf(void* thread, uint64_t* out, int capacity, uint64_t* stoppedTicks)
 {
+    *stoppedTicks = 0;      // the stacks are made up: nobody is stopped for them
     static const std::vector<Code> frame = { { false, 0x1CC9A4 }, { false, 0x1CAB91 }, { false, 0x1DD6B2 }, { false, 0x22C31A } }, idle = { { false, 0x101F20 } };
     const std::vector<Code>* const inside = GetThreadId(thread) == g_gameThread ? g_inside.load() : &idle;
     int n = 0;

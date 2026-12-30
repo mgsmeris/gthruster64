@@ -9,12 +9,14 @@
 //   content      the triangles in the uncompressed buffers equal the triangles of the .vtx and .vvd, group by group
 //   skinning     skinning the buffers' vertices through their palettes gives the CPU skin of the source vertices
 //   compression  the compressed layout decodes to the uncompressed one within the codec's quantisation
-//   publish      finishModel fills the studiohwdata_t, unloadModel releases every geometry
+//   publish      finishModel fills the studiohwdata_t and takes one reference per material and loaded LOD, unloadModel releases every
+//                geometry and every reference
 // Exit code 0 when every check holds; a missing install is reported and fails.
 #include "corpus.h"
 #include "flex.h"
 #include "model_finish.h"
 #include "sr_fake_geometry.h"
+#include "sr_test_compare.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -993,6 +995,7 @@ private:
         if (!checkStaticPropTree(hardware, &problem)) {
         } else if (hardware.rootLod != data_.rootLod || hardware.numLods != data_.numLods || hardware.numStudioMeshes != data_.numMeshes) problem = "hardware data header";
         else if (!result.resident || geometry.live() != result.geometries) problem = "geometry count or residency";
+        else if (materials.held != test::materialHoldsOf(hardware)) problem = "material references";
         else {
             for (int l = 0; l < hardware.numLods && problem.empty(); ++l) {
                 const StudioLodData& lod = hardware.lods[l];
@@ -1007,6 +1010,9 @@ private:
                 for (const GroupData& group : data_.lods[static_cast<size_t>(l)].groups) sourceVertices += group.sourceVertexCount;
                 if (treeVertices != sourceVertices) problem = "stock mesh tree vertex count";
                 if (built.groups.size() != data_.lods[static_cast<size_t>(l)].groups.size() || built.meshes.size() != static_cast<size_t>(data_.numMeshes)) problem = "group table";
+                const LodData& source = data_.lods[static_cast<size_t>(l)];
+                if (built.flexDeltas.size() != source.flexDeltas.size() || built.meshVertexMap != source.meshVertexMap || built.decalBoneRemap != source.decalBoneRemap)
+                    problem = "flex deltas, vertex map or decal bones";
                 for (const HwGroup& group : built.groups) {
                     const GeometryHandle handle = built.geometries[group.geometry];
                     const fake::FakeGeometryService::Stored* stored = geometry.find(handle);
@@ -1021,6 +1027,7 @@ private:
         }
         unloadModel(&hardware);
         if (problem.empty() && (geometry.live() != 0 || geometry.badReleases != 0 || hardware.lods != nullptr)) problem = "unload left geometry";
+        if (problem.empty() && (materials.held != 0 || materials.badReleases != 0)) problem = "unload left material references";
         if (!problem.empty()) {
             ++t_->publishFailures;
             note("publish", problem);

@@ -29,6 +29,8 @@ int luaL_newmetatable_type(lua_State* L, const char* tname, int type);
 int lua_resume_real(lua_State* L, int nargs);
 int gmod_hookflags(lua_State* L);
 }
+#include "obj/luajit/src/lj_gmodapi.h"
+#include "engine/patch.h"
 #include "luavm_sites.h"
 
 namespace luavm
@@ -51,6 +53,79 @@ inline uint8_t g_saved[Count][JumpLen];
 inline void* g_pcallTo;   // when set: lua_pcall's site goes here instead (the module's game-thread hook)
 
 inline uint8_t* At(HMODULE m, uint32_t rva) { return reinterpret_cast<uint8_t*>(m) + rva; }
+
+// ---- the game's type checks in compiled Lua (jit_type_checks) ------------------------------
+// isstring, isnumber, istable, isfunction and isbool are C functions of client.dll, server.dll and
+// menusystem.dll, each DLL with copies of its own. The VM records a call to one as its result
+// when TypeCheck says the function is one of them (lj_ffrecord.c, recff_gmod_typecheck;
+// lj_gmodapi.h says what such a function does). A copy is known by its place and all its bytes
+// in the builds below, those that go with the lua_shared.dll of luavm_sites.h (link times
+// 6B11EBA9, 6B11EBB0, 6B11EB8D). The bytes hold the type it asks for and the address of its
+// DLL's interface pointer; the three methods of CLuaInterface it calls are known the same way.
+// All of it is read each time the recorder asks, so another build of one of these DLLs, another
+// function under the name, or a function or method somebody patched leaves the call as it was.
+struct TypeCheckSite { enginepatch::FunctionSite code; int type; };   // rva, length, FNV-1a of the bytes; the LUA_T* argument 1 is tested for
+struct TypeCheckDll { const wchar_t* name; uint32_t iface; TypeCheckSite sites[5]; };   // iface: rva of the DLL's interface pointer
+inline constexpr TypeCheckDll TypeCheckDlls[] = {   // isstring, isnumber, istable, isfunction, isbool
+    { L"client.dll", 0x8F96B0, {
+        { { 0xCB2F0, 74, 0x3c53d8ce53f9fc21ull }, LUA_TSTRING }, { { 0xCB250, 74, 0x705e8e1eeec1b8aeull }, LUA_TNUMBER },
+        { { 0xCB340, 74, 0xa17e521bb0354c9eull }, LUA_TTABLE }, { { 0xCB1B0, 74, 0x4829294d73e2745dull }, LUA_TFUNCTION },
+        { { 0xCB110, 73, 0x7bed354b0e4891e5ull }, LUA_TBOOLEAN } } },
+    { L"server.dll", 0xDA4DE8, {
+        { { 0x1443F0, 74, 0xa82cd2a1b75fbb4dull }, LUA_TSTRING }, { { 0x144350, 74, 0x2c94da59f3889eaaull }, LUA_TNUMBER },
+        { { 0x144440, 74, 0x8effdee20c1d7bd6ull }, LUA_TTABLE }, { { 0x1442B0, 74, 0xf74a023c95adb2d7ull }, LUA_TFUNCTION },
+        { { 0x144210, 73, 0xd4ab3312670bffcdull }, LUA_TBOOLEAN } } },
+    { L"menusystem.dll", 0x299DD8, {
+        { { 0x261C0, 74, 0x57678dd764a097f7ull }, LUA_TSTRING }, { { 0x26120, 74, 0x882ca4739683f87cull }, LUA_TNUMBER },
+        { { 0x26210, 74, 0xc9661065a2f81c88ull }, LUA_TTABLE }, { { 0x26080, 74, 0x9767c5f6e099488dull }, LUA_TFUNCTION },
+        { { 0x25FE0, 73, 0xe53f3ccae3f62e15ull }, LUA_TBOOLEAN } } },
+};
+
+// CLuaInterface: its vtable, and the methods a type check calls on it.
+constexpr uint32_t IfaceVtableRva = 0x8D8C8;
+struct IfaceMethod { int slot; enginepatch::FunctionSite code; };
+inline constexpr IfaceMethod IfaceMethods[] = {
+    { 31, { 0xEA60, 12, 0x283b2a9471dd293cull } },    // PushBool: lua_pushboolean on its thread
+    { 39, { 0xE5E0, 149, 0x80ff5978e8e17957ull } },   // IsType: lua_type(its thread, index) == type, for the types a Lua value can have
+    { 50, { 0x10950, 5, 0x26ea643056567cc8ull } },    // SetState: the thread its calls work on
+};
+constexpr uint32_t StateIface = 0x78;   // lua_State: the interface of its state
+constexpr uint32_t IfaceState = 8;      // CLuaInterface: the thread SetState stored
+
+inline bool IfaceKnown(HMODULE m)
+{
+    auto vt = reinterpret_cast<uint8_t**>(At(m, IfaceVtableRva));
+    for (const IfaceMethod& f : IfaceMethods)
+        if (vt[f.slot] != At(m, static_cast<uint32_t>(f.code.rva)) || !enginepatch::MatchesBuild(reinterpret_cast<const unsigned char*>(m), f.code)) return false;
+    return true;
+}
+
+// GmodTypeCheckFn (lj_gmodapi.h): the thread that records a trace asks whether the C function f, called on
+// thread L, is a type check of the game.
+inline int TypeCheck(lua_State* L, lua_CFunction f, GmodTypeCheck* tc)
+{
+    if (!g_on) return 0;
+    auto at = reinterpret_cast<uint8_t*>(f);
+    for (const TypeCheckDll& dll : TypeCheckDlls)
+    {
+        auto m = reinterpret_cast<uint8_t*>(GetModuleHandleW(dll.name));
+        if (!m) continue;
+        for (const TypeCheckSite& s : dll.sites)
+        {
+            if (at != m + s.code.rva) continue;
+            // the state's interface must be a CLuaInterface of this lua_shared: then its methods are the three above
+            auto iface = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(L) + StateIface);
+            if (!iface || *reinterpret_cast<uint8_t**>(iface) != At(g_mod, IfaceVtableRva)) return 0;
+            if (!enginepatch::MatchesBuild(m, s.code) || !IfaceKnown(g_mod)) return 0;
+            tc->type = s.type;
+            tc->iface = reinterpret_cast<void**>(m + dll.iface);
+            tc->base = iface;
+            tc->state = reinterpret_cast<lua_State**>(iface + IfaceState);
+            return 1;
+        }
+    }
+    return 0;
+}
 
 // An export's address from the image's export table (no loader call: works while the
 // loader is still mapping the module).

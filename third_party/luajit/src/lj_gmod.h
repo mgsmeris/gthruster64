@@ -43,6 +43,15 @@ static LJ_AINLINE void gmod_msg(void *lb, const char *s, size_t len)
   ((void (*)(void *, const char *, ...))gmod_vtable(lb)[101])(lb, "%.*s", (int)len, s);
 }
 
+/* -- Addresses a script can read -------------------------------------------
+** GMod ORs this into every address that tostring, string.format("%p") and
+** lua_topointer give (stock 29940, lj_obj_ptr) and into the " at %p" of a
+** traceback (stock 1BA07). A script learns which objects differ, not where they
+** are, and such a string is always "0x" and 16 digits. A value that is no
+** object gives the mask itself.
+*/
+#define GMOD_PTRMASK		U64x(80880822,80880822)
+
 /* -- The VM thread -------------------------------------------------------
 ** LuaJIT 2.1 runs __gc finalizers and VM event handlers on a thread of its own
 ** (g->vmthref); beta3, which GMod ships, ran them on the running thread. The VM
@@ -182,6 +191,8 @@ typedef void (*GmodJitEventFn)(const GmodJitEvent *e);
 extern GmodJitEventFn volatile gmod_jitevent;
 /* JIT coverage changes, GMOD_JC_* (gmod_set_jitcov). */
 extern int gmod_jitcov;
+/* Which C functions are type checks of the game (gmod_set_typecheck). */
+extern GmodTypeCheckFn gmod_typecheck;
 /* Most varargs a trace passes on in its base frame (lj_record.c, rec_varg). */
 #define GMOD_VARG_MAX	8
 #if LJ_HASJIT

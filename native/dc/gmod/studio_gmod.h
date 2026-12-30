@@ -88,9 +88,14 @@ constexpr size_t Version = 0, MaxBonesPerStrip = 8, MaxBonesPerTri = 10, MaxBone
 constexpr size_t NumLods = 20, NumBodyParts = 28, BodyPartOffset = 32, VerifySize = 0x24;
 }   // namespace vtx
 
-// The .phy header: four ints, then solidCount blocks of (int size, bytes), then the key values text.
+// The .phy header: four ints, then solidCount blocks of (int size, bytes), then the key values text. The bytes of a block start
+// with 'VPHY' and a 16 bit version in the files the physics module reads today; the stock loader looks at the first block's.
 namespace phy {
 constexpr size_t HeaderSize = 0, Id = 4, SolidCount = 8, Checksum = 12, Size = 16;
+constexpr size_t SolidBytes = 4, SolidVersion = 8;   // of a block, from its size field
+constexpr uint32_t kSolidId = 0x59485056;            // 'VPHY'
+constexpr uint16_t kSolidVersion = 0x100;
+constexpr int kMaxSolids = 10240;                    // the stock loader refuses a file that names more
 }
 
 // virtualmodel_t as GMod x64 allocates it: 0x110 bytes, a mutex and eight CUtlVectors (0x20 bytes each:

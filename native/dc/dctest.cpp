@@ -347,8 +347,8 @@ void testLayouts(StockSetup& stock, const std::vector<std::string>& names) {
         const MdlHandle handle = conform::vcall<MdlHandle>(stock.a.mdl(), mdl::FindMDL, name.c_str());
         const uint8_t* live = static_cast<const uint8_t*>(conform::vcall<void*>(stock.a.mdl(), mdl::GetStudioHdr, handle));
         if (file.empty() || !live) { ++missing; continue; }
-        std::vector<uint8_t> expected;
-        if (g64dc::buildStudioHeaderImage(file.data(), file.size(), handle, expected) != g64dc::HeaderError::None) { ++errors; continue; }
+        std::vector<uint8_t> expected = file;
+        if (g64dc::buildStudioHeaderImage(expected, handle) != g64dc::HeaderError::None) { ++errors; continue; }
         const ByteView liveView(live, hdr::Size);
         const size_t length = static_cast<size_t>(liveView.i32(hdr::Length));
         ++headers;
@@ -677,8 +677,8 @@ StressResult stressCache(void* mdl, const std::vector<std::string>& names, int o
 // Two properties of the cache's bookkeeping, checked on a live image under threads:
 //  - animation blocks are fetched on other threads while the game thread flushes the header they belong to and loads it again
 //    (the table of blocks is replaced each time; a reader that holds the old one must still find valid memory);
-//  - eviction runs when the cache is over its budget although entities hold header locks, and a hardware mesh waits for the end
-//    of a BeginLock bracket instead of being freed under it.
+//  - eviction runs when the cache is over its budget although entities hold header locks, inside a BeginLock bracket too, and
+//    takes vertex files and animation blocks only: no hardware mesh is given back to the renderer for the budget.
 void testRaceAndEviction(void* mdlObject, void* dataCacheObject, g64dc::ext::IG64DataCache* extension, const std::vector<std::string>& names) {
     using namespace g64dc;
     section("animation block fetches against header flushes; eviction under header locks");
@@ -741,33 +741,39 @@ void testRaceAndEviction(void* mdlObject, void* dataCacheObject, g64dc::ext::IG6
         conform::vcall<void>(mdlObject, mdl::MarkFrame);
     }
     conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);
+    const int meshType = static_cast<int>(DataType::StudioHwData);
     ext::DcStats before = {};
     extension->GetStats(&before);
+    const int unloadsBefore = g_unloadModelCalls;
     for (int frame = 0; frame < 8; ++frame) conform::vcall<void>(mdlObject, mdl::MarkFrame);
     ext::DcStats after = {};
     extension->GetStats(&after);
-    std::printf("  with %zu header locks held: evictions %llu -> %llu, mesh %llu bytes, animation blocks %llu bytes (budget 1 MiB)\n", locked.size(),
-                static_cast<unsigned long long>(before.evictions), static_cast<unsigned long long>(after.evictions),
-                static_cast<unsigned long long>(after.bytesModelMesh), static_cast<unsigned long long>(after.bytesAnimBlock));
+    std::printf("  with %zu header locks held: evictions %llu -> %llu, vertex files %llu bytes, animation blocks %llu bytes (budget 1 MiB), %llu meshes\n",
+                locked.size(), static_cast<unsigned long long>(before.evictions), static_cast<unsigned long long>(after.evictions),
+                static_cast<unsigned long long>(after.bytesModelMesh), static_cast<unsigned long long>(after.bytesAnimBlock),
+                static_cast<unsigned long long>(after.loaded[meshType]));
     expect(after.evictions > 0, "eviction ran with header locks held");
     expect(after.bytesModelMesh + after.bytesAnimBlock <= (1u << 20), "eviction brought the cache within its budget (%llu bytes)", static_cast<unsigned long long>(after.bytesModelMesh + after.bytesAnimBlock));
+    expect(before.loaded[meshType] > 0 && after.loaded[meshType] == before.loaded[meshType] && g_unloadModelCalls == unloadsBefore,
+           "the budget gave no hardware mesh back to the renderer (%llu meshes, %d unloads)", static_cast<unsigned long long>(after.loaded[meshType]),
+           g_unloadModelCalls - unloadsBefore);
 
-    // Inside a bracket the hardware meshes stay; the end of the bracket evicts.
+    // A BeginLock bracket does not hold the budget back: what it drops is freed after the bracket.
     for (const MdlHandle handle : all) conform::vcall<void>(mdlObject, mdl::TouchAllData, handle);
     conform::vcall<void>(mdlObject, mdl::FinishPendingLoads);
     conform::vcall<void>(mdlObject, mdl::BeginLock);
     ext::DcStats inside0 = {};
     extension->GetStats(&inside0);
+    const int unloadsInside = g_unloadModelCalls;
     for (int frame = 0; frame < 8; ++frame) conform::vcall<void>(mdlObject, mdl::MarkFrame);
     ext::DcStats inside1 = {};
     extension->GetStats(&inside1);
     conform::vcall<void>(mdlObject, mdl::EndLock);
-    ext::DcStats ended = {};
-    extension->GetStats(&ended);
-    std::printf("  bracket: mesh %llu bytes inside, %llu after EndLock\n", static_cast<unsigned long long>(inside1.bytesModelMesh),
-                static_cast<unsigned long long>(ended.bytesModelMesh));
-    expect(inside1.bytesModelMesh >= inside0.bytesModelMesh, "no hardware mesh was freed inside a BeginLock bracket");
-    expect(ended.bytesModelMesh <= inside1.bytesModelMesh, "the end of the bracket does not grow the cache");
+    std::printf("  bracket: vertex files %llu -> %llu bytes, evictions %llu -> %llu\n", static_cast<unsigned long long>(inside0.bytesModelMesh),
+                static_cast<unsigned long long>(inside1.bytesModelMesh), static_cast<unsigned long long>(inside0.evictions),
+                static_cast<unsigned long long>(inside1.evictions));
+    expect(inside1.evictions > inside0.evictions && inside1.bytesModelMesh + inside1.bytesAnimBlock <= (1u << 20), "vertex files are dropped inside a BeginLock bracket");
+    expect(inside1.loaded[meshType] == inside0.loaded[meshType] && g_unloadModelCalls == unloadsInside, "no hardware mesh was freed inside a BeginLock bracket");
 
     for (const MdlHandle handle : locked) conform::vcall<void>(mdlObject, mdl::UnlockStudioHdr, handle);
     conform::vcall<void>(dataCacheObject, dc::SetSize, 64 << 20);
@@ -836,8 +842,8 @@ void testRuleScenes(const Options& options, const DeepContext& context, const st
 }
 
 // ---------------------------------------------------------------------------------------------
-// The hand-off to our studio renderer and material system, the warm list, the budget and the scaled sets, on our DLL
-// with the fakes of those modules.
+// The hand-off to our studio renderer and material system, the budget and the scaled sets, on our DLL with the fakes of
+// those modules.
 
 struct OurImage {
     CacheInstance image;
@@ -861,7 +867,7 @@ void settleAll(OurImage& ours, int frames) {
 }
 
 void testExtensions(const Options& options, StockSetup& stock, const std::vector<std::string>& names, int& counter) {
-    section("our datacache.dll: studio render hand-off, material prefetch, budget, warm list, scaled sets");
+    section("our datacache.dll: studio render hand-off, material prefetch, budget, scaled sets");
     const size_t count = std::min<size_t>(names.size(), 40);
     const auto handlesOf = [&](OurImage& ours, size_t from, size_t to) {
         std::vector<MdlHandle> handles;
@@ -992,80 +998,32 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
             constexpr int kTinyCache = 64 << 10;
             conform::vcall<void>(ours.image.dataCache(), dc::SetSize, kTinyCache);
             const std::vector<MdlHandle> handles = handlesOf(ours, 0, count);
-            conform::vcall<void>(ours.mdl(), mdl::BeginLock);
             for (MdlHandle h : handles) conform::vcall<void>(ours.mdl(), mdl::TouchAllData, h);
+            conform::vcall<void>(ours.mdl(), mdl::FinishPendingLoads);
+            g64dc::ext::DcStats loaded;
+            ours.extension->GetStats(&loaded);
+            std::vector<bool> hadVertexes;
+            for (MdlHandle h : handles) hadVertexes.push_back(conform::vcall<void*>(ours.mdl(), mdl::GetVertexData, h) != nullptr);
+            const int unloadsBefore = g_unloadModelCalls;
             settleAll(ours, 6);
-            g64dc::ext::DcStats locked;
-            ours.extension->GetStats(&locked);
-            expect(locked.evictions == 0, "nothing is evicted while a lock is held (%llu)", static_cast<unsigned long long>(locked.evictions));
-            conform::vcall<void>(ours.mdl(), mdl::EndLock);
-            settleAll(ours, 6);
-            g64dc::ext::DcStats unlocked;
-            ours.extension->GetStats(&unlocked);
-            std::printf("  budget %d bytes: %llu evictions, mesh bytes %llu -> %llu\n", kTinyCache, static_cast<unsigned long long>(unlocked.evictions),
-                        static_cast<unsigned long long>(locked.bytesModelMesh), static_cast<unsigned long long>(unlocked.bytesModelMesh));
-            expect(unlocked.evictions > 0, "over the budget, unused data is evicted once the lock is gone");
-            expect(unlocked.bytesModelMesh + unlocked.bytesAnimBlock <= static_cast<uint64_t>(kTinyCache) || unlocked.evictions >= locked.evictions,
-                   "the accounted bytes fall to the budget");
-            int again = 0;
+            g64dc::ext::DcStats settled;
+            ours.extension->GetStats(&settled);
+            std::printf("  budget %d bytes: %llu evictions, vertex file bytes %llu -> %llu\n", kTinyCache, static_cast<unsigned long long>(settled.evictions),
+                        static_cast<unsigned long long>(loaded.bytesModelMesh), static_cast<unsigned long long>(settled.bytesModelMesh));
+            expect(settled.evictions > 0, "over the budget, unused data is evicted");
+            expect(settled.bytesModelMesh + settled.bytesAnimBlock <= static_cast<uint64_t>(kTinyCache), "the accounted bytes fall to the budget (%llu)",
+                   static_cast<unsigned long long>(settled.bytesModelMesh + settled.bytesAnimBlock));
+            int kept = 0, vertexFilesAgain = 0;
             for (size_t i = 0; i < handles.size(); ++i) {
-                conform::vcall<void>(ours.mdl(), mdl::TouchAllData, handles[i]);
+                if ((conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, handles[i]) != nullptr) == hasMesh[i]) ++kept;
+                conform::vcall<void*>(ours.mdl(), mdl::GetVertexData, handles[i]);
                 conform::vcall<void>(ours.mdl(), mdl::FinishPendingLoads);
-                if ((conform::vcall<void*>(ours.mdl(), mdl::GetHardwareData, handles[i]) != nullptr) == hasMesh[i]) ++again;
+                if ((conform::vcall<void*>(ours.mdl(), mdl::GetVertexData, handles[i]) != nullptr) == hadVertexes[i]) ++vertexFilesAgain;
             }
-            expect(again == static_cast<int>(handles.size()), "evicted data is loaded again when it is asked for (%d of %zu agree)", again, handles.size());
+            expect(kept == static_cast<int>(handles.size()) && g_unloadModelCalls == unloadsBefore, "the hardware meshes stay when the cache is over its budget (%d of %zu, %d unloads)",
+                   kept, handles.size(), g_unloadModelCalls - unloadsBefore);
+            expect(vertexFilesAgain == static_cast<int>(handles.size()), "an evicted vertex file is loaded again when it is asked for (%d of %zu)", vertexFilesAgain, handles.size());
             ours.image.shutdownAndDisconnect();
-        }
-    }
-
-    // The warm list: the first load of a map records the models, the second reads them ahead.
-    {
-        stock.world.setExtensions(nullptr, nullptr);
-        const fs::path directory = options.scratch / "modeluse";
-        std::error_code error;
-        fs::remove_all(directory, error);
-        const size_t listed = std::min<size_t>(count, 30);
-        uint64_t firstHeaderReads = 0;
-        {
-            OurImage first;
-            if (!bringUp(options, counter, first, "")) { expect(false, "our DLL did not come up for the warm list"); return; }
-            first.extension->SetWarmListDirectory(directory.string().c_str());
-            first.extension->SetMapName("G64 Test/Map");
-            conform::vcall<void>(first.mdl(), mdl::BeginMapLoad);
-            for (MdlHandle h : handlesOf(first, 0, listed)) conform::vcall<void*>(first.mdl(), mdl::GetStudioHdr, h);
-            conform::vcall<void>(first.mdl(), mdl::EndMapLoad);
-            g64dc::ext::DcStats stats;
-            first.extension->GetStats(&stats);
-            firstHeaderReads = stats.d1.count;
-            first.image.shutdownAndDisconnect();
-        }
-        size_t lines = 0;
-        {
-            std::ifstream file(directory / "g64_test_map.gmu");
-            std::string line;
-            while (std::getline(file, line)) ++lines;
-        }
-        // The models the headers include are asked for too, so the list holds at least the ones the scene asked for.
-        expect(lines >= listed + 1, "the warm list of the map has a header line and at least %zu models (%zu lines)", listed, lines);
-        OurImage second;
-        if (bringUp(options, counter, second, "")) {
-            second.extension->SetWarmListDirectory(directory.string().c_str());
-            second.extension->SetMapName("G64 Test/Map");
-            conform::vcall<void>(second.mdl(), mdl::BeginMapLoad);
-            for (int i = 0; i < 20; ++i) conform::vcall<void>(second.mdl(), mdl::MarkFrame);
-            expect(second.extension->WaitIdle(30000), "the read-ahead of the warm list ends");
-            for (MdlHandle h : handlesOf(second, 0, listed)) conform::vcall<void*>(second.mdl(), mdl::GetStudioHdr, h);
-            conform::vcall<void>(second.mdl(), mdl::EndMapLoad);
-            g64dc::ext::DcStats stats;
-            second.extension->GetStats(&stats);
-            std::printf("  warm list: header reads by the engine's own requests %llu then %llu, %llu models read ahead, %llu used\n",
-                        static_cast<unsigned long long>(firstHeaderReads), static_cast<unsigned long long>(stats.d1.count),
-                        static_cast<unsigned long long>(stats.prefetchRequested), static_cast<unsigned long long>(stats.prefetchUsed));
-            expect(firstHeaderReads >= listed && stats.d1.count == 0, "the second load of the map waits for no header (%llu then %llu)",
-                   static_cast<unsigned long long>(firstHeaderReads), static_cast<unsigned long long>(stats.d1.count));
-            expect(stats.prefetchRequested == lines - 1 && stats.prefetchUsed >= listed, "every model of the list was read ahead and the %zu the scene asked for were used (%llu, %llu)", listed,
-                   static_cast<unsigned long long>(stats.prefetchRequested), static_cast<unsigned long long>(stats.prefetchUsed));
-            second.image.shutdownAndDisconnect();
         }
     }
 
@@ -1107,6 +1065,7 @@ void testExtensions(const Options& options, StockSetup& stock, const std::vector
 
 #include "dctest_merge.inc"
 #include "dctest_builds.inc"
+#include "dctest_lifetime.inc"
 
 void testStockScene(const Options& options) {
     section("stock datacache.dll: loaded offline, recorded through the shim, replayed on a second image");
@@ -1258,6 +1217,7 @@ void testStockScene(const Options& options) {
     testExtensions(options, stock, names, imageCounter);
     merge::test(options, stock, imageCounter);
     builds::test(options, stock, names, imageCounter);
+    lifetime::test(options, stock, imageCounter);
 
     // Self test of the harness: each result-bearing slot is mutated in turn on the replay side; the first
     // difference must be reported on that slot.

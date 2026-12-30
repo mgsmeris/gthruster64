@@ -29,6 +29,11 @@ constexpr double PartsWaitMs = 500;         // how long a frame waits for its st
 constexpr double SlowFactor = 2, SlowMs = 8, SampleFactor = 1.5, SampleMs = 4;
 constexpr size_t MedianFrames = 301, MedianFramesNeeded = 60;
 constexpr size_t WholeSlowFrames = 50;      // so many of the worst are kept with everything
+// A session's moments are 32-bit counts of 10 us, which end after 11.9 hours, and a file of any size has to be read whole. A stay
+// that goes on past either limit is continued in a file of its own.
+constexpr double LongestSessionMs = 4 * 3600 * 1000.0;
+constexpr uint64_t LargestSessionBytes = 256ull << 20;
+constexpr ULONGLONG RangesKeptMs = 60000;   // how long a range of memory is believed to be no module's
 constexpr uint32_t NoNumber = 0;
 
 uint32_t Clamp32(double v) { return v <= 0 ? 0 : v >= double(UINT32_MAX) ? UINT32_MAX : uint32_t(v + 0.5); }
@@ -143,7 +148,13 @@ public:
         sampler_.SetThreads(GetCurrentThreadId(), f.totals.renderThread);
 
         const bool changed = f.state != game_.state || strcmp(map, game_.map) != 0;
-        const bool playing = f.state != PlayState::Menu;
+        // in the menu and after the file has failed there is no session that Lua rows or a second's figures could go to
+        const bool playing = f.state != PlayState::Menu && !failed_.load(std::memory_order_relaxed);
+        if (set_.lua.rest && game_.luaRests == playing)
+        {
+            game_.luaRests = !playing;
+            set_.lua.rest(!playing);
+        }
         if (set_.lua.endFrame) set_.lua.endFrame();
         if (playing && set_.lua.frameRows && time - game_.time >= slowFrom_.load(std::memory_order_relaxed))
             if (SlowLua* rows = slowLua_.Claim())
@@ -210,8 +221,9 @@ public:
         rendererKnown_.store(true, std::memory_order_release);
     }
     void HurryUp() { if (hurry_) SetEvent(hurry_); }
-    uint64_t StoppedTicks() const { return sampler_.suspendedTicks.load(std::memory_order_relaxed); }
+    uint64_t StoppedTicks() const { return sampler_.gameStoppedTicks.load(std::memory_order_relaxed); }
     bool Recording() const { return recording_.load(std::memory_order_relaxed); }
+    bool Failed() const { return failed_.load(std::memory_order_relaxed); }
 
     void FinishAtExit()
     {
@@ -273,6 +285,7 @@ private:
     struct Session
     {
         std::string map;
+        uint32_t part = 1;                      // of a stay that takes more than one file
         uint64_t start = 0;                     // __rdtsc
         uint64_t frames = 0, slow = 0, framesLost = 0, presentsLost = 0;
         PlayState state = PlayState::Unknown;
@@ -282,7 +295,7 @@ private:
         std::unordered_map<uint32_t, uint32_t> luaRows;                 // the Lua recorder's number -> the file's
         uint32_t luaRowCount = 0;
         std::vector<double> worst;              // a heap, the least of the worst first
-        uint64_t samplesBefore = 0, suspendedBefore = 0, workerBefore = 0;
+        uint64_t samplesBefore = 0, samplerBefore = 0, workerBefore = 0, stopsBefore = 0, stoppedBefore = 0;
         std::string addressHash;
         uint64_t came[SourceCount] = {};        // from each source
         double playedMs = 0;
@@ -433,8 +446,14 @@ private:
     {
         const char* const map = at.s.map;
         if (at.s.state == PlayState::Menu) return;
-        if (file_.IsOpen() && *map && s_.map != map) CloseSession();       // the server changed the map: a session of its own
-        if (!file_.IsOpen()) OpenSession(map, at.time);
+        const bool full = file_.IsOpen() && (double(int64_t(at.time - s_.start)) >= LongestSessionMs * set_.ticksPerMs || file_.Written() >= LargestSessionBytes);
+        // A stay that goes on in a file of its own, on the map it had when the engine names none just now: both files say so.
+        const bool goesOn = full && (!*map || s_.map == map);
+        const std::string stay = goesOn ? s_.map : std::string();
+        const uint32_t part = goesOn ? s_.part + 1 : 1;
+        if (goesOn) WriteInfo("next_part=" + std::to_string(part) + "\n");
+        if (file_.IsOpen() && ((*map && s_.map != map) || full)) CloseSession();        // another map, or enough for one file: a session of its own
+        if (!file_.IsOpen()) OpenSession(goesOn ? stay.c_str() : map, at.time, part);
         if (!file_.IsOpen()) return;
         if (at.s.state != s_.state)
         {
@@ -461,16 +480,21 @@ private:
         Came(Source::Place, at.s.place[0] || at.s.place[1] || at.s.place[2]);
         row[second::LuaHeapKb] = uint32_t((std::min)(at.s.luaHeapBytes / 1024, uint64_t(UINT32_MAX)));
         const uint64_t framesLost = frames_.Lost(), samples = sampler_.samplesTaken.load(std::memory_order_relaxed),
-                       suspended = sampler_.suspendedTicks.load(std::memory_order_relaxed);
+                       sampler = sampler_.samplerTicks.load(std::memory_order_relaxed), stops = sampler_.gameStops.load(std::memory_order_relaxed),
+                       stopped = sampler_.gameStoppedTicks.load(std::memory_order_relaxed);
         row[second::FramesLost] = Since(framesLostBefore_, framesLost);
         row[second::PresentsLost] = Since(s_.presentsLost, presentsLost_);
         row[second::StackSamples] = Since(s_.samplesBefore, samples);
-        row[second::Suspended] = Units(suspended - s_.suspendedBefore);
+        row[second::Suspended] = Units(sampler - s_.samplerBefore);
         row[second::WorkerTime] = Units(workerTicks_ - s_.workerBefore);
         row[second::Snapshot] = Units(at.snapshotTicks);
+        row[second::GameStops] = Since(s_.stopsBefore, stops);
+        row[second::GameStopped] = Units(stopped - s_.stoppedBefore);
+        row[second::GameLongestStop] = Units(sampler_.TakeLongestStop());
         framesLostBefore_ = framesLost;
         s_.presentsLost = presentsLost_;
-        s_.samplesBefore = samples; s_.suspendedBefore = suspended; s_.workerBefore = workerTicks_;
+        s_.samplesBefore = samples; s_.samplerBefore = sampler; s_.workerBefore = workerTicks_;
+        s_.stopsBefore = stops; s_.stoppedBefore = stopped;
         GpuSecond(at.time);
     }
 
@@ -612,7 +636,7 @@ private:
         if (added)
         {
             newStacks_.Add(at->second).Add(uint8_t(depth)).Raw(key);
-            for (size_t i = 0; i < depth && !modulesDue_; i++) modulesDue_ = !InKnownModule(address[i]);
+            for (size_t i = 0; i < depth && !modulesDue_; i++) modulesDue_ = InUnlistedModule(address[i]);
         }
         return at->second;
     }
@@ -622,7 +646,8 @@ private:
         if (added)
         {
             at->second = ++s_.luaRowCount;
-            newLuaRows_.Add(at->second).Add(uint8_t(r.kind)).Add(uint8_t(r.realm)).Add(uint8_t(r.counted)).Add(NameAt(r.name, true)).Add(NameAt(r.source, true)).Add(r.line);
+            // a place in a module is the recorder's own text: its digits are an address in a file, not somebody's number
+            newLuaRows_.Add(at->second).Add(uint8_t(r.kind)).Add(uint8_t(r.realm)).Add(uint8_t(r.counted)).Add(NameAt(r.name, !r.namedByPlace)).Add(NameAt(r.source, true)).Add(r.line);
         }
         return at->second;
     }
@@ -634,6 +659,26 @@ private:
     {
         const auto after = std::upper_bound(modules_.begin(), modules_.end(), address, [](uint64_t a, const Module& m) { return a < m.base; });
         return after != modules_.begin() && address - std::prev(after)->base < std::prev(after)->size;
+    }
+    // Whether `address` is code of a module the list does not have yet. Code made at run time (Lua's compiled traces) is in no
+    // module however often they are listed, so the piece of memory such an address lies in is kept and asked about once. Not for
+    // ever: memory that was given back may hold a module later.
+    bool InUnlistedModule(uint64_t address)
+    {
+        if (InKnownModule(address)) return false;
+        const ULONGLONG now = GetTickCount64();
+        if (now - rangesAt_ >= RangesKeptMs)
+        {
+            notModules_.clear();
+            rangesAt_ = now;
+        }
+        for (const Module& range : notModules_) if (address - range.base < range.size) return false;
+        MEMORY_BASIC_INFORMATION memory{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &memory, sizeof memory)) return false;
+        if (memory.Type == MEM_IMAGE) return true;
+        const auto base = reinterpret_cast<uint64_t>(memory.BaseAddress);
+        if (memory.State != MEM_FREE) notModules_.push_back({ base, uint32_t((std::min)(uint64_t(memory.RegionSize), uint64_t(UINT32_MAX))) });
+        return false;
     }
     // Inside the game's folder the path from there; a Windows DLL as "windows\..."; any other only its name: a path can hold the user's.
     std::string ModulePath(const std::wstring& path) const
@@ -701,6 +746,13 @@ private:
             Payload p;
             DescribeSlowFrame(p, f, scopes, stacks, Of(luaOf_, f.number));
             blocks_.push_back({ BlockType::SlowFrame, std::move(p) });
+            if (stacks)
+            {
+                const GameThreadSeen& game = stacks->game;
+                Payload seen;
+                seen.Add(GameThreadCells{ f.number, game.stops, Units(game.stoppedTicks), Units(game.longestStop), Units(game.watchedTicks), Units(game.ranTicks) });
+                blocks_.push_back({ BlockType::GameThread, std::move(seen) });
+            }
             slow_.pop_front();
         }
         // A part can come before its frame is looked at, so what belongs to frames yet to come stays.
@@ -745,7 +797,7 @@ private:
             }
         const uint32_t luaRows = lua ? (std::min)(lua->count, mostLuaRows) : 0;
 
-        p.Add(SlowFrameHeader{ f.number, f.frameTime, stacks ? Units(stacks->suspendedTicks) : 0, uint8_t(f.whole), uint16_t(kept.size()), uint16_t(threads.size()),
+        p.Add(SlowFrameHeader{ f.number, f.frameTime, stacks ? Units(stacks->samplerTicks) : 0, uint8_t(f.whole), uint16_t(kept.size()), uint16_t(threads.size()),
                                uint16_t(luaRows) });
         for (const ScopeCells& s : kept) p.Add(s);
         for (size_t t = 0; t < threads.size(); t++)
@@ -789,7 +841,8 @@ private:
             b = { r.calls, (std::max)(b.inclusive, r.inclusiveNs), (std::max)(b.exclusive, r.exclusiveNs), (std::max)(b.interpreted, r.interpretedNs), r.allocBytes, r.samples };
             if (cells.calls || cells.inclusive || cells.bytes) changed.push_back({ &r, cells });
         }
-        if (!file_.IsOpen() || changed.empty()) return;
+        // what a snapshot from the session's start holds was done before the session: the next one is compared with it
+        if (!file_.IsOpen() || snapshot.time <= s_.start || changed.empty()) return;
         Came(Source::LuaRows, changed.size());
         std::sort(changed.begin(), changed.end(), [](const Changed& a, const Changed& b) { return a.cells.exclusive > b.cells.exclusive; });
 
@@ -897,9 +950,10 @@ private:
         file_.Write(BlockType::Columns, p, !exiting_);
     }
 
-    void OpenSession(const char* map, uint64_t time)
+    // `part`: which file of a stay this is; over 1 when the file before it was closed for its length or size.
+    void OpenSession(const char* map, uint64_t time, uint32_t part)
     {
-        if (openFailed_) return;
+        if (Failed()) return;
         LimitFolder(set_.folder, set_.folderLimit);
         std::string safe = *map ? map : "unknown";
         for (char& c : safe) if (!isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') c = '_';
@@ -913,20 +967,22 @@ private:
             constexpr int MostCopies = 9;
             if (GetLastError() == ERROR_FILE_EXISTS && copy <= MostCopies) { path = set_.folder + name + L"-" + std::to_wstring(copy) + FileExtension; continue; }
             set_.log("session: no file could be made in the sessions folder (error %lu); this start of the game is not recorded", GetLastError());
-            openFailed_ = true;
+            failed_.store(true, std::memory_order_relaxed);
             return;
         }
         s_ = {};
         s_.map = map;
+        s_.part = part;
         s_.start = time;
         s_.presentsLost = presentsLost_;
         s_.samplesBefore = sampler_.samplesTaken.load(std::memory_order_relaxed);
-        s_.suspendedBefore = sampler_.suspendedTicks.load(std::memory_order_relaxed);
+        s_.samplerBefore = sampler_.samplerTicks.load(std::memory_order_relaxed);
+        s_.stopsBefore = sampler_.gameStops.load(std::memory_order_relaxed);
+        s_.stoppedBefore = sampler_.gameStoppedTicks.load(std::memory_order_relaxed);
+        sampler_.TakeLongestStop();
         s_.workerBefore = workerTicks_;
         modulesDue_ = true;
         modulesAt_ = 0;
-        luaBefore_.assign(luacost::MaxRows, LuaBefore{});
-        luaGeneration_ = 0;
         recentCount_ = 0;
         median_ = 0;
         for (Payload* p : { &newNames_, &newStacks_, &newLuaRows_, &newMoments_ }) p->Clear();
@@ -940,7 +996,7 @@ private:
         WriteColumns(Table::Seconds, second::Cells, SecondColumn);
         char own[160];
         snprintf(own, sizeof own, "scope_ns=%.1f\nslow_factor=%.1f\nslow_ms=%.0f\n", scopeNs_, SlowFactor, SlowMs);
-        WriteInfo(set_.info + "map=" + safe + "\n" + own);
+        WriteInfo(set_.info + "map=" + safe + "\n" + own + (part > 1 ? "part=" + std::to_string(part) + "\n" : std::string()));
         recording_.store(true, std::memory_order_relaxed);
         set_.log("session: recording to sessions\\%s", Narrow(path.substr(set_.folder.size())).c_str());
         LookAtSources(true, true);
@@ -973,12 +1029,13 @@ private:
         }
         for (const Block& b : blocks_) file_.Write(b.type, b.payload, !exiting_);
         blocks_.clear();
-        if (file_.Failed() && !openFailed_)
+        if (file_.Failed() && !Failed())
         {
-            openFailed_ = true;
+            failed_.store(true, std::memory_order_relaxed);
             set_.log("session: the file could not be written further (disk full?); this start of the game is not recorded any more");
             file_.Close();
             recording_.store(false, std::memory_order_relaxed);
+            SetLimits(false);
         }
     }
 
@@ -1015,11 +1072,13 @@ private:
         uint64_t time = 0, secondAt = 0;
         uint32_t ownTicks = 0;
         bool interrupted = false;
+        bool luaRests = false;          // what the Lua recorder was last told
     } game_;
 
     // Between the threads.
     std::atomic<uint64_t> slowFrom_{ StackSampler::NoLimit };
     std::atomic<bool> recording_{ false }, working_{ false }, rendererKnown_{ false };
+    std::atomic<bool> failed_{ false };                                 // no file could be made, or the open one not written: for good
     RenderSource renderSource_{};                                       // written before rendererKnown_
     Ring<GameFrame, 4096> frames_;
     Ring<StageTimes, 4096> stages_;
@@ -1033,9 +1092,9 @@ private:
 
     // The worker's own.
     double scopeNs_ = 0;
-    ULONGLONG wroteAt_ = 0, flushedAt_ = 0, modulesAt_ = 0;
+    ULONGLONG wroteAt_ = 0, flushedAt_ = 0, modulesAt_ = 0, rangesAt_ = 0;
     uint64_t workerTicks_ = 0, framesLostBefore_ = 0, presentsLost_ = 0;
-    bool unfocused_ = false, openFailed_ = false, exiting_ = false, modulesDue_ = false;
+    bool unfocused_ = false, exiting_ = false, modulesDue_ = false;
     GameFrame lastFrame_{};
     std::deque<SlowFrame> slow_;
     std::vector<std::unique_ptr<SlowScopes>> scopesOf_;
@@ -1044,10 +1103,11 @@ private:
     float recent_[MedianFrames] = {};
     uint64_t recentCount_ = 0, medianAt_ = 0;
     double median_ = 0;
-    std::vector<LuaBefore> luaBefore_;
+    std::vector<LuaBefore> luaBefore_ = std::vector<LuaBefore>(luacost::MaxRows);      // what each row had at the snapshot before, with or without a file
     uint32_t luaGeneration_ = 0;
     G64GpuPasses gpuBefore_{};
     std::vector<Module> modules_;
+    std::vector<Module> notModules_;                                    // pieces of memory found to be no module's (InUnlistedModule)
     Session s_;
     SessionFile file_;
     RowBuffer rows_{ frame::Cells }, presents_{ present::Cells }, seconds_{ second::Cells };
@@ -1074,5 +1134,6 @@ void Mark(Recorder& r) { r.Mark(); }
 void HurryUp(Recorder& r) { r.HurryUp(); }
 uint64_t StoppedTicks(const Recorder& r) { return r.StoppedTicks(); }
 bool Recording(const Recorder& r) { return r.Recording(); }
+bool Failed(const Recorder& r) { return r.Failed(); }
 void FinishAtExit(Recorder& r) { r.FinishAtExit(); }
 }

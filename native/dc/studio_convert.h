@@ -19,8 +19,9 @@ enum class HeaderError {
     Truncated,        // a header or table that does not fit the file
 };
 
-// Builds the in-memory header image of the model whose file bytes are given. Returns None and the image,
-// or the reason the file is refused.
-HeaderError buildStudioHeaderImage(const uint8_t* file, size_t fileSize, MdlHandle handle, std::vector<uint8_t>& image);
+// Turns the bytes of a model's file, given in `image`, into its in-memory header image, in place: the file is read
+// into the vector the header is published from, and no second copy of it is made. Returns None, or the reason the
+// file is refused; the vector is then of no use.
+HeaderError buildStudioHeaderImage(std::vector<uint8_t>& image, MdlHandle handle);
 
 }   // namespace g64dc

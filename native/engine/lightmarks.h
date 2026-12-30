@@ -8,10 +8,16 @@
 // out. The arithmetic and the outcome of every comparison, also with a NaN, are the engine's.
 //
 // What is copied is written during a map load only: the planes, texture vectors, extents and the tree by Map_LoadModel
-// (11D600), the displacements and their bounds by the function at DEA60, which R_LevelInit calls after it, and again when the
-// graphics device was lost. Both drop the copy, and the second makes the new one. As a check of that, one walk in 61 is
-// followed or preceded by the engine's, and the second of the two must find nothing left to mark. If it does, the engine's
-// walk stays in use.
+// (11D600), the displacements by the function at DEA60, which R_LevelInit calls after it, and again when the graphics device
+// was lost. Its last step computes their bounds from their vertices (D6F60, called from nowhere else). Both drop the copy,
+// and the second makes the new one. As a check of that, the first walks over a new copy and one walk in 61 after them are
+// followed or preceded by the engine's, in turns for each light, and the second of the two must find nothing left to mark.
+// If it does, the engine's walk stays in use. The surfaces of a compared walk have the marks of both.
+//
+// The leaves' list of displacements has no count in the engine: the function at 18F6A0 allocates one entry for every
+// displacement a leaf holds, all leaves together, and keeps the pointer only. The count beside it, which Mod_LoadLeafs
+// (120000) copies to the world at +1ACh with the pointer and each leaf's first entry and number, is never set. The sum of
+// the leaves' numbers is therefore the length of the list, and the bound for what a leaf may name in it.
 //
 // Game thread only.
 #pragma once
@@ -40,6 +46,8 @@ constexpr FunctionSite DisplacementSurface = { 0xDB220, 0x08, 0xf77b18d221d0e8a5
 constexpr FunctionSite LoadDisplacements = { 0x1161A0, 0x68, 0x149cb9ac3575a173ull };
 constexpr FunctionSite LoadModel = { 0x11D000, 0x2EA, 0xed12c7373d021ea5ull };
 constexpr FunctionSite LoadNodes = { 0x120E30, 0x3D4, 0xfa9d4510eb4acb68ull };
+constexpr FunctionSite LoadLeaves = { 0x120000, 0x24A, 0x10d87af4ad790b9cull };
+constexpr FunctionSite ListLeafDisplacements = { 0x18F6A0, 0x21F, 0x431bcf16de98c58aull };
 constexpr size_t RvaWalkCall = 0xEB2E5;                              // in PushLights: WalkNodes(light, bit, root)
 constexpr size_t RvaMapLoadCall = 0x11D248, RvaMapLoad = 0x11D600;   // in LoadModel: Map_LoadModel(loader, model)
 constexpr size_t RvaDisplacementCall = 0x1161EE, RvaDisplacementLoad = 0xDEA60;   // in LoadDisplacements: (model, restoring)
@@ -50,7 +58,7 @@ namespace model { constexpr size_t World = 0x60; }
 namespace world
 {
 constexpr size_t LeafCount = 0x10, Leaves = 0x18, NodeCount = 0x90, Nodes = 0x98, TexinfoCount = 0xA8, Texinfos = 0xB0;
-constexpr size_t DisplacementCount = 0xC8, DisplacementList = 0xD0, ReferenceCount = 0x1AC, References = 0x1B0;
+constexpr size_t DisplacementCount = 0xC8, DisplacementList = 0xD0, References = 0x1B0;
 constexpr size_t SurfaceCount = 0xD8, Surfaces = 0xE8, Lighting = 0xF0, MarkCount = 0x110, MarkSurfaces = 0x118;
 }
 namespace node
@@ -76,6 +84,7 @@ namespace light { constexpr size_t Origin = 0x04, Radius = 0x10; }
 
 constexpr float FarthestBehind = -15.0f;   // a light further behind a surface does not reach it
 constexpr uint32_t CheckInterval = 61;     // a prime: every light has its turn, however many there are
+constexpr uint32_t FirstChecks = 2 * 32;   // walks over a new copy that are all compared: each light there can be, in either order
 
 template <class T> T& At(char* base, size_t offset) { return *reinterpret_cast<T*>(base + offset); }
 template <class T> const T& At(const char* base, size_t offset) { return *reinterpret_cast<const T*>(base + offset); }
@@ -136,7 +145,7 @@ struct WorldData
     char* const* markSurfaces;
     const char* displacements;
     const uint16_t* references;
-    int nodeCount, leafCount, surfaceCount, texinfoCount, markCount, displacementCount, referenceCount;
+    int nodeCount, leafCount, surfaceCount, texinfoCount, markCount, displacementCount;
 
     static WorldData Of(char* from)
     {
@@ -155,8 +164,7 @@ struct WorldData
                  .surfaceCount = At<int>(from, world::SurfaceCount),
                  .texinfoCount = At<int>(from, world::TexinfoCount),
                  .markCount = At<int>(from, world::MarkCount),
-                 .displacementCount = list ? At<int>(from, world::DisplacementCount) : 0,
-                 .referenceCount = At<int>(from, world::ReferenceCount) };
+                 .displacementCount = list ? At<int>(from, world::DisplacementCount) : 0 };
     }
     bool operator==(const WorldData&) const = default;
 };
@@ -170,6 +178,7 @@ public:
         Drop();
         source_ = WorldData::Of(from);
         displacementVtable_ = engine + RvaDisplacementVtable;
+        for (int i = 0; i < source_.leafCount; i++) referenceCount_ += At<uint16_t>(source_.leaves + i * leaf::Size, leaf::ReferenceCount);
         try
         {
             root_ = AddBranch(source_.nodes);
@@ -193,6 +202,7 @@ public:
     {
         Release();
         source_ = {};
+        referenceCount_ = 0;
         refused_ = nullptr;
     }
 
@@ -291,9 +301,10 @@ private:
     {
         if (At<int>(from, node::Contents) < 0) return Refuse("a leaf looks like a node");
         const uint32_t firstDisplacement = Size(displacements_), firstTest = Size(tests_);
-        const int firstReference = At<uint16_t>(from, leaf::FirstReference), references = At<uint16_t>(from, leaf::ReferenceCount);
-        if (references && firstReference + references > source_.referenceCount) return Refuse("a leaf lists more displacements than the map");
-        for (int i = firstReference; i < firstReference + references; i++) AddDisplacement(source_.references[i]);
+        // The engine adds the leaf's first entry and a counter the same way, both taken from 16 bits (EB020).
+        const uint32_t firstReference = At<uint16_t>(from, leaf::FirstReference), references = At<uint16_t>(from, leaf::ReferenceCount);
+        if (references && (!source_.references || firstReference + references > referenceCount_)) return Refuse("a leaf lists more displacements than the map");
+        for (uint32_t i = firstReference; i < firstReference + references; i++) AddDisplacement(source_.references[i]);
         const int first = At<uint16_t>(from, leaf::FirstMark), count = At<uint16_t>(from, leaf::MarkCount);
         if (count && first + count > source_.markCount) return Refuse("a leaf lists more surfaces than the map");
         for (int i = first; i < first + count; i++)
@@ -427,6 +438,7 @@ private:
     }
 
     WorldData source_ = {};
+    uint32_t referenceCount_ = 0;   // entries in source_.references: what all leaves list together
     const char* displacementVtable_ = nullptr;
     const char* refused_ = nullptr;
     Branch root_ = Empty;
@@ -456,8 +468,9 @@ inline uint32_t g_reachKnown;               // the lights in g_lastReach, one bi
 inline Report g_report;
 inline const char* g_refused;               // why the engine's walk is used on this map
 inline bool g_differs;                      // a check failed: the engine's walk is used from then on
+inline uint32_t g_firstChecks;              // walks left that are compared because the copy is new
 inline uint32_t g_untilCheck = CheckInterval;
-inline bool g_checkEngineFirst;
+inline uint32_t g_checkEngineFirst;         // per light, one bit each: the engine's walk came first in its last check
 
 inline void DropWorld()
 {
@@ -470,14 +483,16 @@ inline void TakeWorld(char* from)
 {
     DropWorld();
     g_refused = g_walk.Build(g_engine, from);
+    g_firstChecks = FirstChecks;
 }
 
-// The second walk must find every surface marked by the first.
+// The second walk must find every surface marked by the first. A walk that marks too little is noticed when it is the
+// first, one that marks too much when it is the second, so the order changes with every check of a light.
 inline int CheckedMark(char* light, uint32_t bit, char* root, int frame)
 {
-    g_checkEngineFirst = !g_checkEngineFirst;
+    g_checkEngineFirst ^= bit;
     int marked, missing;
-    if (g_checkEngineFirst)
+    if (g_checkEngineFirst & bit)
     {
         marked = g_shippedWalk(light, bit, root);
         missing = g_walk.Mark(light, bit, frame);
@@ -512,9 +527,10 @@ inline int MarkWorld(char* light, uint32_t bit, char* root)
 
     const int frame = At<int>(g_engine, RvaFrame);
     int marked;
-    if (--g_untilCheck == 0)
+    if (g_firstChecks || --g_untilCheck == 0)
     {
-        g_untilCheck = CheckInterval;
+        if (g_firstChecks) g_firstChecks--;
+        else g_untilCheck = CheckInterval;
         marked = CheckedMark(light, bit, root, frame);
     }
     else
@@ -560,7 +576,7 @@ inline const char* Remove()
 inline const char* Install(unsigned char* engine)
 {
     for (const FunctionSite& site : { PushLights, WalkNodes, WalkLeaf, TestSurface, RectInReach, SphereInReach, DisplacementAt, DisplacementBounds, DisplacementSurface,
-                                      LoadDisplacements, LoadModel, LoadNodes })
+                                      LoadDisplacements, LoadModel, LoadNodes, LoadLeaves, ListLeafDisplacements })
         if (!enginepatch::MatchesBuild(engine, site)) return "a function differs from the known build (or is already rewritten)";
     if (!enginepatch::CallsFunction(engine, RvaWalkCall, WalkNodes.rva) || !enginepatch::CallsFunction(engine, RvaMapLoadCall, RvaMapLoad) ||
         !enginepatch::CallsFunction(engine, RvaDisplacementCall, RvaDisplacementLoad))

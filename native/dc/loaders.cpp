@@ -28,16 +28,16 @@ namespace {
 constexpr size_t kMaxDecodedBytes = size_t{1} << 30;
 constexpr int kBuildWaitMilliseconds = 10000;       // the files of a model or an include walk that has not finished by then is given up
 constexpr int kMeshWaitMilliseconds = 3600000;      // the wait for a mesh that is being built ends when the build does, as in LoadModel
+constexpr int kMapLoadMeshWaitMilliseconds = 60000; // a map load's ends sooner: no build takes that long unless the waiting itself holds it up
 constexpr int kFinishAllMilliseconds = 60000;
-constexpr double kIdleCallbackIntervalMs = 100.0;
 constexpr double kFrameFinishBudgetMs = 1.0;
 constexpr double kMapLoadBuildPauseMs = 2.0;         // between two rounds over the builds during a map load, whose getters call thousands of times
-constexpr int kLongBuildFrames = 60;                 // a mesh that took longer to appear is logged
+constexpr int kLongBuildFrames = 60;                 // a mesh that took longer to appear in play is counted for the log
+constexpr double kLateMeshLogIntervalMs = 30000.0;   // the late meshes of a backlog that does not end get a line this often
 constexpr uint64_t kWholeStep = ext::kFinishAndWait - 1;   // a budget without a limit that still waits for no material
 constexpr int kDxSupportLevelHardwareMesh90 = 90;
 constexpr int kDxSupportLevelHardwareMesh80 = 80;
 constexpr int kDxSupportLevelTangents = 79;
-constexpr uint32_t kPhyHeaderSize = 16;
 
 // The file name a model's side file is read from: the model's name with its extension replaced.
 std::string sideFile(const std::string& modelName, const char* extension) {
@@ -70,6 +70,39 @@ double ticksPerMillisecond() {
 }
 
 constexpr double kNoDeadline = std::numeric_limits<double>::infinity();
+
+// The checks the stock loader makes on a .phy before the physics module reads it (datacache 104B8 to 10543), with the lines it
+// prints, and one it does not make: every solid lies inside the file. The physics module walks the solids by their size fields
+// and never looks at the end of the buffer.
+bool collisionFileLoads(const uint8_t* bytes, size_t count, const char* modelName) {
+    const ByteView view(bytes, count);
+    if (count < phy::Size) {
+        g64fs::report("MDLCache: Failed load of .PHY data for %s (File too small)\n", modelName);
+        return false;
+    }
+    const int solids = view.i32(phy::SolidCount);
+    if (solids < 1 || solids > phy::kMaxSolids) {
+        g64fs::report("MDLCache: Failed load of .PHY data for %s (invalid solid count)\n", modelName);
+        return false;
+    }
+    if (view.u32(phy::HeaderSize) != phy::Size) return false;   // the stock loader leaves such a file alone without a word
+    uint16_t version = 0;
+    if (view.contains(phy::Size + phy::SolidVersion, sizeof version)) std::memcpy(&version, bytes + phy::Size + phy::SolidVersion, sizeof version);
+    if (view.u32(phy::Size + phy::SolidBytes) == phy::kSolidId && version != phy::kSolidVersion) {
+        g64fs::report("MDLCache: Failed load of .PHY data for %s (Invalid format)\n", modelName);
+        return false;
+    }
+    size_t at = phy::Size;
+    for (int solid = 0; solid < solids; ++solid) {
+        const int32_t size = view.i32(at);
+        if (!view.contains(at, sizeof size) || size < 0 || !view.contains(at + sizeof size, static_cast<size_t>(size))) {
+            g64fs::report("datacache: the collision file of %s is damaged: solid %d of %d does not end inside it\n", modelName, solid, solids);
+            return false;
+        }
+        at += sizeof size + static_cast<size_t>(size);
+    }
+    return true;
+}
 
 }   // namespace
 
@@ -182,8 +215,8 @@ void MdlCache::requestData(MdlHandle handle, Entry& e, DataType type, int blockI
     const int dxLevel = dxSupportLevel();
     job->withTangents = dxLevel > kDxSupportLevelTangents;
     const bool callerWaits = !asyncFor(type);
-    job->priority = requestOverridesPriority_ ? requestPriority_ : callerWaits ? G64_FRAME : G64_LOAD;
-    job->rank = requestOverridesPriority_ ? 0 : callerWaits ? 2 : 1;
+    job->priority = callerWaits ? G64_FRAME : G64_LOAD;
+    job->rank = callerWaits ? 2 : 1;
 
     switch (type) {
     case DataType::Vertexes: job->path = sideFile(modelName, ".vvd"); break;
@@ -250,7 +283,11 @@ void MdlCache::decodeEntry(G64StreamRequest* request, void* context) {
         const uint8_t* bytes = nullptr;
         size_t count = 0;
         const char* name = job->modelName.c_str();
-        bool good = inflate(static_cast<const uint8_t*>(data), static_cast<size_t>(size), storage, bytes, count);
+        // An animation block is a range of its file. A file that ends inside the range is cut: the stream gives what there is, and
+        // bone setup would follow the block's offsets past it.
+        const bool cut = job->type == DataType::AnimBlock && size < static_cast<uint64_t>(job->bytes);
+        if (cut) g64fs::report("datacache: %s ends inside an animation block of %s\n", job->path.c_str(), name);
+        bool good = !cut && inflate(static_cast<const uint8_t*>(data), static_cast<size_t>(size), storage, bytes, count);
         if (good) {
             switch (job->type) {
             case DataType::Vertexes: {
@@ -269,12 +306,10 @@ void MdlCache::decodeEntry(G64StreamRequest* request, void* context) {
                 if (good) job->result.assign(bytes, bytes + count);
                 break;
             }
-            case DataType::VCollide: {
-                const ByteView view(bytes, count);
-                good = count >= kPhyHeaderSize && view.u32(phy::HeaderSize) >= kPhyHeaderSize && view.u32(phy::HeaderSize) <= count && view.i32(phy::SolidCount) > 0;
+            case DataType::VCollide:
+                good = collisionFileLoads(bytes, count, name);
                 if (good) job->result.assign(bytes, bytes + count);
                 break;
-            }
             default:
                 job->result.assign(bytes, bytes + count);
                 break;
@@ -355,20 +390,42 @@ bool MdlCache::advanceBuild(LoadJob* job, uint64_t ticks) {
     const int frames = frame_.load(std::memory_order_relaxed) - job->buildFrame;
     stats_.buildFrames += static_cast<uint64_t>(frames);
     stats_.maxBuildFrames = std::max(stats_.maxBuildFrames, static_cast<uint64_t>(frames));
-    if (frames >= kLongBuildFrames && !mapLoading_ && core_) core_->Log("datacache: the mesh of %s was ready after %d frames", job->modelName.c_str(), frames);
-    settle(job->handle, *entry(job->handle), job);
+    longestBuildSinceLogged_ = std::max(longestBuildSinceLogged_, static_cast<uint64_t>(frames));
+    Entry& e = *entry(job->handle);
+    if (frames >= kLongBuildFrames && !mapLoading_) {
+        if (lateMeshes_.count++ == 0) lateMeshes_.sinceMs = nowMilliseconds();
+        if (frames > lateMeshes_.longestFrames) {
+            lateMeshes_.longestFrames = frames;
+            lateMeshes_.longestName = e.name;   // of a missing model too, whose files are the error model's
+        }
+    }
+    settle(job->handle, e, job);
     freeJob(job);
     return true;
 }
 
-// One round over the builds within the budget, oldest first. The first gets its step whole, however long it takes, so every round
-// brings a build further.
+// The meshes that came late in play, in one line: when the backlog they waited in has ended, and every half minute of one that
+// does not end.
+void MdlCache::logLateMeshes() {
+    if (lateMeshes_.count == 0 || (!building_.empty() && nowMilliseconds() - lateMeshes_.sinceMs < kLateMeshLogIntervalMs)) return;
+    if (core_)
+        core_->Log("datacache: %d meshes were ready %d frames or more after their files were, the slowest after %d (%s); %zu are still being built",
+                   lateMeshes_.count, kLongBuildFrames, lateMeshes_.longestFrames, lateMeshes_.longestName.c_str(), building_.size());
+    lateMeshes_ = {};
+}
+
+// One round over the builds within the budget. A mesh a caller asked for in this frame or the one before and did not get is of
+// something on screen: those come first, then the others, oldest first. The first of the round gets its step whole, however long
+// it takes, so every round brings a build further.
 void MdlCache::advanceBuilds(double budgetMs) {
     if (building_.empty() || !onGameThread()) return;
     const double start = nowMilliseconds();
     const double deadline = start + budgetMs;
+    std::vector<LoadJob*> round(building_);
+    const int frame = frame_.load(std::memory_order_relaxed);
+    std::stable_partition(round.begin(), round.end(), [frame](const LoadJob* job) { return frame - job->wantedFrame < kWantedFrames; });
     bool first = true;
-    for (LoadJob* job : std::vector<LoadJob*>(building_)) {
+    for (LoadJob* job : round) {
         const double leftMs = deadline - nowMilliseconds();
         if (!first && leftMs <= 0.0) break;
         advanceBuild(job, first ? kWholeStep : static_cast<uint64_t>(leftMs * ticksPerMillisecond()));
@@ -426,8 +483,7 @@ void MdlCache::settle(MdlHandle handle, Entry& e, LoadJob* job) {
                 built = callHost<bool>(studioRender_, kStudioRenderLoadModel, header->bytes.data(), job->result.data(), &block->hardware);
                 loadingVtx_ = outer;
             }
-            ok = acceptHardware(built, *block);
-            block->accountedBytes = job->result.size();   // the mesh files stand for the renderer's footprint, which only it knows
+            ok = acceptHardware(built, *block);   // the mesh is the renderer's memory: it counts in no section, as in the stock cache
         }
         break;
     case DataType::VCollide:
@@ -601,17 +657,9 @@ void MdlCache::completeNow(LoadJob* job) {
 
 void MdlCache::finishAllPending() {
     const double started = nowMilliseconds();
-    double lastIdle = started;
     const bool hadWork = !active_.empty();
     while (!active_.empty() && nowMilliseconds() - started < kFinishAllMilliseconds) {
-        const std::vector<LoadJob*> jobs = active_;
-        for (LoadJob* job : jobs) {
-            waitFor(job);
-            if (idleCallback_ && nowMilliseconds() - lastIdle >= kIdleCallbackIntervalMs) {
-                idleCallback_(idleContext_);
-                lastIdle = nowMilliseconds();
-            }
-        }
+        for (LoadJob* job : std::vector<LoadJob*>(active_)) waitFor(job);
         pump(true);
         std::this_thread::yield();
     }
@@ -620,49 +668,6 @@ void MdlCache::finishAllPending() {
 
 void MdlCache::finishPendingLoads() {
     if (onGameThread()) finishAllPending();
-}
-
-bool MdlCache::waitIdle(int timeoutMs) {
-    if (!onGameThread()) return false;
-    const double deadline = nowMilliseconds() + timeoutMs;
-    while (nowMilliseconds() < deadline) {
-        while (!prefetchQueue_.empty()) {
-            const std::string name = std::move(prefetchQueue_.front());
-            prefetchQueue_.pop_front();
-            prefetchModel(name.c_str(), G64_STREAM);
-        }
-        pump(true);
-        if (active_.empty() && deferred_.empty()) return true;
-        for (LoadJob* job : std::vector<LoadJob*>(active_)) waitFor(job);
-        std::this_thread::yield();
-    }
-    return active_.empty() && deferred_.empty() && prefetchQueue_.empty();
-}
-
-// ---------------------------------------------------------------------------------------------
-// Prefetch (the warm list and G64DataCache002::Prefetch)
-
-void MdlCache::prefetchModel(const char* name, G64Priority priority) {
-    if (!name || !*name || !core_ || !onGameThread()) return;
-    requestOverridesPriority_ = true;
-    requestPriority_ = priority;
-    const MdlHandle handle = findMdl(name);
-    if (handle != kInvalidMdlHandle) {
-        touchAllData(handle);
-        release(handle);
-    }
-    requestOverridesPriority_ = false;
-}
-
-// The warm list is read ahead a few models per frame, inside the finish budget.
-void MdlCache::stepPrefetch() {
-    if (prefetchQueue_.empty() || !onGameThread()) return;
-    const double deadline = nowMilliseconds() + (mapLoading_ ? kMapLoadFinishBudgetMs : kFrameFinishBudgetMs);
-    while (!prefetchQueue_.empty() && nowMilliseconds() < deadline) {
-        const std::string name = std::move(prefetchQueue_.front());
-        prefetchQueue_.pop_front();
-        prefetchModel(name.c_str(), G64_STREAM);
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -706,8 +711,19 @@ const void* MdlCache::getData(MdlHandle handle, DataType type, int blockIndex, b
         const double started = nowMilliseconds();
         while (data.state.load() == LoadState::Reading) {
             const bool building = data.job && data.job->build;
-            if (nowMilliseconds() - started > (building ? kMeshWaitMilliseconds : kBuildWaitMilliseconds)) {
-                if (building) break;   // it goes on, and is there later
+            const int longest = !building ? kBuildWaitMilliseconds : mapLoading_ ? kMapLoadMeshWaitMilliseconds : kMeshWaitMilliseconds;
+            if (nowMilliseconds() - started > longest) {
+                if (building) {   // it goes on, and is there later
+                    // A build that does not end while the game thread stands here waits for this thread (the render thread creates its
+                    // geometry, and may itself wait for model draws that only this thread completes), and so would the next one: the
+                    // load waits for no mesh any more, as after EndMapLoad.
+                    if (mapLoading_) {
+                        g64fs::report("datacache: the mesh of %s was not built within %d seconds; this map load waits for no mesh any more\n", e->name.c_str(),
+                                      kMapLoadMeshWaitMilliseconds / 1000);
+                        endMapLoad();
+                    }
+                    break;
+                }
                 g64fs::report("datacache: giving up on %s of %s\n", type == DataType::VCollide ? "the collision set" : "a model file", e->name.c_str());
                 cancelJob(data);
                 data.state.store(LoadState::Failed);
@@ -730,13 +746,14 @@ const void* MdlCache::getData(MdlHandle handle, DataType type, int blockIndex, b
 void* MdlCache::getVertexData(MdlHandle handle) { return const_cast<void*>(getData(handle, DataType::Vertexes, 0, false)); }
 
 void* MdlCache::getHardwareData(MdlHandle handle) {
-    const void* ready = getData(handle, DataType::StudioHwData, 0, false);
-    // The engine lights the static props while it loads a map, from the meshes it finds then (engine 224CA0, 10AD40). A mesh whose files
-    // are here is there for it, as it is when LoadModel builds it.
-    if (!ready && mapLoading_ && onGameThread()) {
+    // The engine lights the static props while it loads a map, from the meshes it finds then (engine 224CA0, 10AD40), and never asks
+    // again: during a map load the mesh is read and built for the caller, however far its files have come, as LoadModel builds it.
+    const bool gameThread = onGameThread();
+    const void* ready = getData(handle, DataType::StudioHwData, 0, gameThread && mapLoading_);
+    if (!ready && gameThread) {
+        // In play the answer is null until MarkFrame has finished the build: the caller draws without the mesh, so its build goes first.
         const Entry* e = entry(handle);
-        const LoadJob* job = e ? e->types[static_cast<int>(DataType::StudioHwData)].job : nullptr;
-        if (job && job->build) ready = getData(handle, DataType::StudioHwData, 0, true);
+        if (LoadJob* job = e ? e->types[static_cast<int>(DataType::StudioHwData)].job : nullptr) job->wantedFrame = frame_.load(std::memory_order_relaxed);
     }
     return const_cast<void*>(ready);
 }

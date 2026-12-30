@@ -394,6 +394,13 @@ void emit_lib(BuildCtx *ctx)
 	  ok = LJ_HASFFI;
 	else if (!strcmp(buf, "#if LJ_HASBUFFER"))
 	  ok = LJ_HASBUFFER;
+#if LUAJIT_GMOD
+	/* gthruster64: functions GMod lacks get no fast function ID, so that the
+	** others have the IDs of the stock VM (scripts see them). The line in the
+	** library must be exactly this one. */
+	else if (!strcmp(buf, "#if !LUAJIT_GMOD"))
+	  ok = 0;
+#endif
 	if (!ok) {
 	  int lvl = 1;
 	  while (fgets(buf, sizeof(buf), fp) != NULL) {

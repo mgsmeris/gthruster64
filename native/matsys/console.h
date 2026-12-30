@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "../gamesdk/convar.h"
@@ -41,9 +42,6 @@ public:
     virtual void dumpTextures() = 0;
     virtual bool hdrEnabled() = 0;
     virtual int hwMorphMemoryBytes() = 0;
-    // mat_texture_list_txlod_sync: the run-time LOD overrides of the texture list.
-    virtual void resetTextureLodOverrides() = 0;
-    virtual void saveTextureLodOverrides() = 0;
 };
 
 // One "convar.<name>" entry of the dxsupport "config" section.
@@ -131,6 +129,9 @@ private:
     ConsoleHost& host_;
     ICvar* cvar_ = nullptr;
     std::vector<std::unique_ptr<ConVar>> conVars_;
+    // conVars_ by name, the key being the variable's own: the engine asks for the configuration every frame (UpdateConfig), which
+    // reads some fifty of them by name.
+    std::unordered_map<std::string_view, ConVar*> byName_;
     std::vector<std::unique_ptr<ConCommand>> commands_;
     std::vector<std::unique_ptr<CommandHandler>> handlers_;
     std::deque<std::string> ownedStrings_;    // names and values of the dxsupport-created variables

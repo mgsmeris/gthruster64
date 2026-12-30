@@ -63,12 +63,13 @@ IoFile& IoFile::operator=(IoFile&& other) noexcept {
     return *this;
 }
 
-bool IoFile::open(const char* path) {
+bool IoFile::open(const char* path, uint32_t shareMode) {
     close();
     const G64Stream* const api = streamApi();
     if (!api) return false;
+    const bool sharingNamed = api->size >= offsetof(G64Stream, OpenFileShared) + sizeof api->OpenFileShared;
     const GameReadTimer timer;
-    file_ = api->OpenFile(path);
+    file_ = sharingNamed ? api->OpenFileShared(path, shareMode) : api->OpenFile(path);
     timer.done(0);
     if (!file_) return false;
     size_ = api->FileSize(file_);

@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 #include "ifilelist.h"
@@ -48,13 +49,11 @@ private:
     void printUsedTextures() override { system_.DebugPrintUsedTextures(); }
     void reloadMaterials(const char* substring) override { system_.ReloadMaterials(substring); }
     void reloadTextures() override { system_.ReloadTextures(); }
-    void reloadTexture(const char*) override { system_.ReloadTextures(); }
+    void reloadTexture(const char* substring) override { system_.reloadTexturesNamed(substring); }
     void dumpMaterials(bool) override { system_.DebugPrintUsedMaterials(nullptr, true); }
     void dumpTextures() override { system_.DebugPrintUsedTextures(); }
-    bool hdrEnabled() override { return false; }
+    bool hdrEnabled() override { return system_.hardware_ && system_.hardware_->GetHDREnabled(); }
     int hwMorphMemoryBytes() override { return system_.live() ? system_.live()->morphs().hardwareMemoryBytes() : 0; }
-    void resetTextureLodOverrides() override {}
-    void saveTextureLodOverrides() override {}
 
     MaterialSystem& system_;
     MaterialConsole console_;
@@ -205,20 +204,37 @@ void MaterialSystem::UncacheAllMaterials() {
             material.Uncache(false);
         },
         nullptr);
+    removeUnusedTextures();
 }
 
+// Stock 0x24B40. The argument is no word on the variables: every material nobody holds loses them.
 void MaterialSystem::UncacheUnusedMaterials(bool recomputeStateSnapshots) {
-    struct Request {
-        bool recompute;
-    } request{recomputeStateSnapshots};
     waitForRenderQueue();
+    bool uncached = false;
     forEachMaterial(
         [](Material& material, void* context) {
             if (material.GetReferenceCount() > 0) return;
             material.cancelLoad();   // a prefetch nobody used is taken back, not run here only to be dropped
-            material.Uncache(static_cast<Request*>(context)->recompute);
+            material.Uncache(false);
+            *static_cast<bool*>(context) = true;
         },
-        &request);
+        &uncached);
+    // Stock then makes the shader state of every material in use again, from its variables as they are now (0x24BD0). One whose
+    // load job still runs gets its state from that job.
+    if (recomputeStateSnapshots && uncached) {
+        forEachMaterial(
+            [](Material& material, void*) {
+                if (material.GetReferenceCount() > 0 && !material.loadPending()) material.RecomputeStateSnapshots();
+            },
+            nullptr);
+    }
+    removeUnusedTextures();
+}
+
+// Stock ends both calls by destroying every texture nobody holds (0x57100). The caller has waited for the render queue: no recorded
+// draw is left that names a texture, the references the frames held are given back, and the handles can go with the render thread idle.
+void MaterialSystem::removeUnusedTextures() {
+    if (live()) live()->textures().removeUnused();
 }
 
 // Every material in use is complete when this returns. The load jobs are queued for all of them first, so that they run side by side
@@ -237,8 +253,19 @@ void MaterialSystem::CacheUsedMaterials() {
         &prefetch_);
 }
 
+// Stock reads every texture's file again in the call (0x56FA0). Here the files are read in the background while each texture draws
+// what it holds, and take their place at a later frame, as for a new picmip.
 void MaterialSystem::ReloadTextures() {
-    if (live()) live()->textures().releaseUnusedHandles();
+    if (live()) live()->textures().reread([](const std::string&) { return true; });
+}
+
+// mat_reloadtexture: every texture whose name contains the argument, whatever its case (stock 0x569F0).
+void MaterialSystem::reloadTexturesNamed(const char* substring) {
+    if (!live() || !substring) return;
+    // As the texture library spells its names: lower case, forward slashes.
+    std::string wanted = substring;
+    for (char& c : wanted) c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    live()->textures().reread([&](const std::string& name) { return name.find(wanted) != std::string::npos; });
 }
 
 void MaterialSystem::ReloadMaterials(const char* subString) {
@@ -260,6 +287,10 @@ void MaterialSystem::ReloadFilesInList(IFileList* filesToReload) {
             if (static_cast<::IFileList*>(context)->IsFileInList(path.c_str())) material.Refresh();
         },
         filesToReload);
+    // The textures of the list too, as stock (0x57010).
+    ::IFileList* const list = reinterpret_cast<::IFileList*>(filesToReload);
+    if (live())
+        live()->textures().reread([&](const std::string& name) { return list->IsFileInList(("materials/" + name + ".vtf").c_str()); });
 }
 
 // Both calls take the tree over, as the stock ones do: the material keeps it (here: reads it into its own document and frees it), and
@@ -320,8 +351,7 @@ ITexture* MaterialSystem::FindTexture(char const* textureName, const char* textu
         Warn("Texture %s asked for before the device exists\n", textureName ? textureName : "");
         return nullptr;
     }
-    return live()->textures().services().load(textureName, textureGroupName ? textureGroupName : "",
-                                                additionalCreationFlags);
+    return live()->textures().services().find(textureName, textureGroupName ? textureGroupName : "", additionalCreationFlags);
 }
 
 bool MaterialSystem::IsTextureLoaded(char const* textureName) const { return live() && live()->textures().isLoaded(textureName); }
@@ -469,7 +499,11 @@ void MaterialSystem::FlushIfRenderQueueTooLarge() { if (tail_) tail_->flushIfRen
 bool MaterialSystem::IsMissing(const char* name) { return tail_ && tail_->isMissing(name); }
 IMaterial* MaterialSystem::GetErrorMaterialRealTimeVersion() { return tail_ ? tail_->errorMaterialRealTimeVersion() : nullptr; }
 void MaterialSystem::NoteMissing(const char* name) { if (tail_) tail_->noteMissing(name); }
-void MaterialSystem::ClearMissing(bool unloadUnreferenced) { if (tail_) tail_->clearMissing(unloadUnreferenced); }
+// The game calls this when it has mounted or unmounted content: a texture nobody holds that was read before may be another file's now.
+void MaterialSystem::ClearMissing(bool unloadUnreferenced) {
+    if (live()) live()->textures().noteMount();
+    if (tail_) tail_->clearMissing(unloadUnreferenced);
+}
 void MaterialSystem::SetFlag(bool value) { if (tail_) tail_->setFlag(value); }
 
 // ---- IMaterialSystemInternal

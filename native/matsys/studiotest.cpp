@@ -94,7 +94,7 @@ std::vector<sr::FlexDelta> flexDeltas() {
     return deltas;
 }
 
-// Two quads in one geometry: the vertices of the second are reached through a base vertex of four, the way the model packer addresses the
+// Two quads in one geometry: the vertices of the second are reached through a base vertex, the way the model packer addresses the
 // groups of a shared buffer. Positions are clip space, so the matrices stay the identity.
 struct TestGeometry {
     std::vector<float> positions;    // three floats per vertex
@@ -104,12 +104,18 @@ struct TestGeometry {
     std::vector<uint8_t> blob;
 };
 
-TestGeometry makeGeometry(g64ms::IMaterial* material) {
+// `secondBase` is the base vertex of the second quad: the vertices between the quads, if there are any, belong to no triangle. `flexed`
+// gives the second quad its flex.
+TestGeometry makeGeometry(g64ms::IMaterial* material, uint32_t secondBase = kVerticesPerQuad, bool flexed = true) {
     TestGeometry g;
-    for (const float centerX : kQuadCenters) {
+    g.positions.assign((static_cast<size_t>(secondBase) + kVerticesPerQuad) * 3, 0.0f);
+    const uint32_t bases[2] = {0, secondBase};
+    for (int quad = 0; quad < 2; ++quad) {
         const float corners[kVerticesPerQuad][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
-        for (const auto& corner : corners) {
-            g.positions.insert(g.positions.end(), {centerX + corner[0] * kQuadHalfWidth, corner[1] * kQuadHalfHeight, 0.0f});
+        for (int corner = 0; corner < kVerticesPerQuad; ++corner) {
+            float* position = &g.positions[(static_cast<size_t>(bases[quad]) + static_cast<size_t>(corner)) * 3];
+            position[0] = kQuadCenters[quad] + corners[corner][0] * kQuadHalfWidth;
+            position[1] = corners[corner][1] * kQuadHalfHeight;
         }
         g.indices.insert(g.indices.end(), std::begin(kQuadIndices), std::end(kQuadIndices));
     }
@@ -120,16 +126,18 @@ TestGeometry makeGeometry(g64ms::IMaterial* material) {
     g.desc.vertexCount = static_cast<uint32_t>(g.positions.size() / 3);
     g.desc.indexCount = static_cast<uint32_t>(g.indices.size());
     g.desc.indexOffset = static_cast<size_t>(g.desc.vertexCount) * g.layout.stride;
-    sr::RangeMorph morph;
-    morph.group = kFlexedGroup;
-    morph.baseVertex = kVerticesPerQuad;
-    morph.firstTarget = kFlexTarget;
-    morph.endTarget = kFlexTarget + 1;
-    morph.fixedScale = 32000.0f / std::fabs(kFlexShift);
-    for (const sr::FlexDelta& delta : flexDeltas()) {
-        morph.vertices.push_back({delta.vertex, delta.record, delta.speed, delta.side, {delta.position.x, delta.position.y, delta.position.z}, {}, 0.0f});
+    if (flexed) {
+        sr::RangeMorph morph;
+        morph.group = kFlexedGroup;
+        morph.baseVertex = secondBase;
+        morph.firstTarget = kFlexTarget;
+        morph.endTarget = kFlexTarget + 1;
+        morph.fixedScale = 32000.0f / std::fabs(kFlexShift);
+        for (const sr::FlexDelta& delta : flexDeltas()) {
+            morph.vertices.push_back({delta.vertex, delta.record, delta.speed, delta.side, {delta.position.x, delta.position.y, delta.position.z}, {}, 0.0f});
+        }
+        g.desc.morphs.push_back(std::move(morph));
     }
-    g.desc.morphs.push_back(std::move(morph));
     g.blob.assign(g.desc.indexOffset + g.indices.size() * sizeof(uint16_t), 0);
     for (uint32_t v = 0; v < g.desc.vertexCount; ++v) {
         std::memcpy(g.blob.data() + static_cast<size_t>(v) * g.layout.stride + static_cast<size_t>(g.layout.position), &g.positions[v * 3], sizeof(float) * 3);
@@ -584,6 +592,40 @@ int main(int argc, char** argv) {
             check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)) == describe(pixelAt(stock.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)),
                   "the modulated quad has the stock path's colour");
         }
+    }
+
+    // The model packer puts every group of a LOD and vertex format into one vertex buffer, so a group of a detailed model starts past
+    // vertex 65,536, where the stream of vertex numbers that only the morphing shaders read ends.
+    {
+        std::printf("scene: a range past vertex 65,536\n");
+        constexpr uint32_t kFarBase = 70000;
+        const TestGeometry large = makeGeometry(flat, kFarBase, false);
+        const sr::GeometryHandle largeHandle = geometryService.createGeometry(large.desc, std::vector<uint8_t>(large.blob));
+        const sr::GeometryHandle largeStockHandle = stockFront.createGeometry(large.desc, std::vector<uint8_t>(large.blob));
+        for (int wait = 0; wait < 1000 && !geometryService.isResident(largeHandle); ++wait) {
+            system->BeginFrame(0.015f);
+            system->EndFrame();
+            system->SwapBuffers();
+            system->Flush(true);
+        }
+        check(largeHandle != sr::kNoGeometry && geometryService.isResident(largeHandle), "a geometry of 70,004 vertices becomes resident");
+        const Scene scene = {"both ranges of a large geometry",
+                             [&](sr::SubStream& stream, sr::BindToken bind, sr::GeometryHandle geometryHandle) {
+                                 stream.setModelMatrix(kIdentity);
+                                 stream.bind(bind);
+                                 stream.drawGeometry(geometryHandle, 0, 0, kIndicesPerQuad);
+                                 stream.drawGeometry(geometryHandle, kFarBase, kIndicesPerQuad, kIndicesPerQuad);
+                             }};
+        const Result stock = run(scene, stockFront, largeStockHandle, false);
+        const Result viaServices = run(scene, front, largeHandle, false);
+        const Result viaWorker = run(scene, front, largeHandle, true);
+        check(stock.color == viaServices.color && stock.color == viaWorker.color, "the three paths give the same image");
+        check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 4, kTargetSize / 2)) == "255,0,0", "the first quad of the large geometry is red");
+        check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)) == "255,0,0", "the quad whose base vertex lies past 65,536 is drawn",
+              describe(pixelAt(viaServices.color, kTargetSize, kTargetSize * 3 / 4, kTargetSize / 2)));
+        check(describe(pixelAt(viaServices.color, kTargetSize, kTargetSize / 2, kTargetSize / 2)) == "10,20,30", "between the quads the clear colour stays");
+        geometryService.releaseGeometry(largeHandle);
+        stockFront.releaseGeometry(largeStockHandle);
     }
 
     std::printf("stock-interface services\n");

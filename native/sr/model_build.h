@@ -1,8 +1,8 @@
 // The asynchronous model build (docs/studiorender-rewrite.md 4.3): the stock LoadModel split into a part that needs no
 // front object and runs on workers, and a part that talks to the material system and runs on the game thread in small steps.
 //
-//   prepare()  any thread  reads the three files and builds ModelData (a G64_LOAD job); the files stay alive through the
-//                          shared pointers the build holds, so the caller can drop its own at once
+//   prepare()  any thread  reads the three files, builds ModelData and copies the .vtx for the model to keep (a G64_LOAD job);
+//                          the files stay alive through the shared pointers the build holds, so the caller can drop its own at once
 //   finish()   game thread resolves materials a few at a time within a time budget, queues the geometry jobs, and when
 //                          every geometry reports resident publishes the studiohwdata_t; returns Pending until then, also while a
 //                          material it needs is still being loaded
@@ -55,7 +55,8 @@ public:
     std::shared_ptr<ModelBuild> prepare(const PrepareInputs& inputs, G64Priority priority = G64_LOAD, G64Counter* done = nullptr);
 
     // Advances `build` for at most about `budget` (one material that is loaded is always resolved, so a call makes progress). On
-    // Ready, `hardwareData` and `*result` are filled and the build holds nothing more; on Failed `*error` says why.
+    // Ready, `hardwareData` and `*result` are filled, the model has its copy of the .vtx and the build holds nothing more; on Failed
+    // `*error` says why.
     BuildStatus finish(ModelBuild& build, StudioHardwareData* hardwareData, std::chrono::nanoseconds budget, FinishResult* result, std::string* error);
 
     // With a counter given to prepare() no job of the build runs any more when this returns.
@@ -64,6 +65,7 @@ public:
 private:
     void submitGeometryJobs(const std::shared_ptr<ModelBuild>& build);
     bool resolveNextMaterial(ModelBuild& build, bool wait);
+    void releaseMaterials(ModelBuild& build);
 
     JobSystem& jobs_;
     MaterialSource& materials_;
@@ -95,8 +97,11 @@ private:
     VvdView vvd_;
     VtxView vtx_;
     ModelData data_;
+    std::vector<uint8_t> optimizedData_;   // the copy of the .vtx the model keeps (HardwareModel::optimizedData), which finish() only moves
 
     // Game thread only.
+    // One per texture, filled as the textures are resolved. The build spans frames, so it holds a reference on every material in here
+    // until the model has its own or the build ends without one; the list is empty from then on.
     std::vector<MaterialInfo> infos_;
     uint32_t headerFlags_ = 0;
     int nextTexture_ = 0;

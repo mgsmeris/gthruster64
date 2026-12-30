@@ -410,6 +410,8 @@ private:
     uint32_t alphaBits() const;
     void rebuildParamPointers();
     void closeBlockPool();
+    // Empties the list of variables (Uncache).
+    void discardVars();
     // The variable at `index` has another value: one with the change id `changeId`, or the next when no change was reported.
     void noteVarWritten(size_t index, uint32_t changeId) {
         if (index < varWrites_.size()) varWrites_[index] = changeId;

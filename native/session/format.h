@@ -50,7 +50,8 @@ constexpr uint8_t UnknownStage = 0xFF;          // of a moment: the profiler's s
 // Strings in payloads: u16 length, then UTF-8 bytes.
 enum class BlockType : uint16_t
 {
-    Info = 1,       // text, "key=value" lines: version, options in use, clock and cost figures. Later ones add to or replace earlier ones
+    Info = 1,       // text, "key=value" lines: version, options in use, clock and cost figures. Later ones add to or replace earlier ones.
+                    // A stay that takes several files: "part" in every file after the first, "next_part" in every one that is followed
     Columns = 2,    // u8 table, u16 count, {string name, u8 unit}
     Rows = 3,       // u8 table, u32 rows, then the cells
     Names = 4,      // {u32 id, string}
@@ -63,7 +64,8 @@ enum class BlockType : uint16_t
     GpuPasses = 11, // u32 time, u32 frames, u16 count, {u32 name, u32 time per frame}: sampled frames since the block before
     End = 12,       // empty: the session was closed, not cut off
     Sources = 13,   // u32 time, u8 count, {string name, string label, u8 SourceState, u32 what came, string reason}: the last one counts
-    Moments = 14    // {u32 time, u8 stage, u32 name, u32 stack}: what the game thread was in at moments chosen at random during play
+    Moments = 14,   // {u32 time, u8 stage, u32 name, u32 stack}: what the game thread was in at moments chosen at random during play
+    GameThread = 15 // GameThreadCells: the game thread while a slow frame was sampled; after that frame's SlowFrame block
 };
 
 enum class EventKind : uint8_t
@@ -153,6 +155,7 @@ enum Cell : size_t
 {
     Time, TickRate, Ping, Players, MaxPlayers, Entities, Npcs, Props, X, Y, Z, LuaHeapKb,
     FramesLost, PresentsLost, StackSamples, Suspended, WorkerTime, Snapshot,
+    GameStops, GameStopped, GameLongestStop,
     Cells
 };
 }
@@ -163,7 +166,10 @@ inline Column SecondColumn(size_t cell)
         { "entities", Unit::Count }, { "npcs", Unit::Count }, { "props", Unit::Count },
         { "x256", Unit::Signed }, { "y256", Unit::Signed }, { "z256", Unit::Signed },      // the player's place in steps of 256 units
         { "lua_heap_kb", Unit::Count }, { "frames_lost", Unit::Count }, { "presents_lost", Unit::Count },       // since the row before
-        { "stack_samples", Unit::Count }, { "suspended", Unit::Time }, { "worker_time", Unit::Time }, { "lua_snapshot", Unit::Time } };
+        // "suspended" is the sampler's own time on its stacks, of all threads and with the unwinding: what the stacks cost the
+        // game thread are the three columns of its stops, measured from before each suspend until after the resume
+        { "stack_samples", Unit::Count }, { "suspended", Unit::Time }, { "worker_time", Unit::Time }, { "lua_snapshot", Unit::Time },
+        { "game_stops", Unit::Count }, { "game_stopped", Unit::Time }, { "game_longest_stop", Unit::Time } };
     static_assert(sizeof columns / sizeof *columns == second::Cells);
     return columns[cell];
 }
@@ -175,7 +181,7 @@ struct SlowFrameHeader
 {
     uint32_t number;
     uint32_t frame;             // time
-    uint32_t suspended;         // time the sampler kept threads stopped
+    uint32_t suspended;         // the sampler's own time on the frame's stacks, of all threads, the unwinding included
     uint8_t whole;              // among the worst so far: nothing is left out but what is under a thousandth of the frame
     uint16_t scopes;            // ScopeCells each, parents first
     uint16_t threads;           // ThreadCells each, followed by its stacks as {u32 stack, u16 samples}
@@ -198,6 +204,13 @@ struct ThreadCells
 struct LuaCells
 {
     uint32_t calls, inclusive, exclusive, worst, interpreted, samples, bytes;
+};
+struct GameThreadCells
+{
+    uint32_t number;            // the slow frame's
+    uint32_t stops;             // by the sampler
+    uint32_t stopped, longest;  // time: all its stops, and the longest
+    uint32_t watched, ran;      // time: from the thread's first stack in the frame to its last, and the processor time it had of it
 };
 #pragma pack(pop)
 enum class ThreadKind : uint8_t { Game, Render, DrawWorker, Count };

@@ -46,6 +46,18 @@ void MdlCache::requestCollision(MdlHandle handle, Entry& e) {
     completed_.push_back(raw);
 }
 
+// True when the include walk of `from`, or the walk that one waits for and so on, waits for the set of `target`.
+bool MdlCache::walkWaitsFor(MdlHandle from, MdlHandle target) const {
+    for (MdlHandle steps = 0; steps < nextHandle_; ++steps) {   // a ring of walks that does not hold the target ends here
+        const Entry* e = entry(from);
+        const LoadJob* walk = e ? e->types[static_cast<int>(DataType::VCollide)].job : nullptr;
+        if (!walk || !walk->chain || walk->waitingOn == kInvalidMdlHandle) return false;
+        if (walk->waitingOn == target) return true;
+        from = walk->waitingOn;
+    }
+    return false;
+}
+
 // Advances the include walk. Returns true when it has decided (the job is finished and freed): the model shares an
 // included set, or its own file is read now. False while an included model's set is still loading.
 bool MdlCache::finishCollisionChain(LoadJob* job, Entry& e) {
@@ -60,6 +72,12 @@ bool MdlCache::finishCollisionChain(LoadJob* job, Entry& e) {
         if (set.state.load() == LoadState::Absent) requestCollision(member, *included);
         const LoadState state = set.state.load();
         if (state == LoadState::Reading) {
+            // Models that include each other: the included one's walk waits for this set, which waits for it. This walk passes it by,
+            // as it passes the model itself, so the ring ends with one of them reading its own file.
+            if (walkWaitsFor(member, job->handle)) {
+                ++job->chainIndex;
+                continue;
+            }
             job->waitingOn = member;
             return false;
         }

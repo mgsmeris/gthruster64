@@ -141,6 +141,14 @@ ITexture* StreamingTextureServices::load(const char* wantedName, const char* tex
     return wrap(texture);
 }
 
+// The count goes back without the rule of a texture that is removed when its last reference goes (TextureSystem::release): the
+// caller has had no chance to take its own yet.
+ITexture* StreamingTextureServices::find(const char* name, const char* textureGroup, int creationFlags) {
+    ITexture* texture = load(name, textureGroup, creationFlags);
+    if (g64tex::TextureFront* front = g64tex::TextureFront::from(reinterpret_cast<g64tex::gmod::ITexture*>(texture))) front->texture().release();
+    return texture;
+}
+
 ITexture* StreamingTextureServices::loadCubeMap(const char* name, int) {
     std::string real = realName(name);
     if (ITexture* page = lightmapPage(real)) return page;
@@ -243,7 +251,7 @@ ShaderApiTextureHandle StreamingTextureServices::bindNullTarget(g64tex::Texture&
         return 0;
     }
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
-    if (textureIsNew) source.addRef();
+    if (textureIsNew) source.bindingMade();
     Binding& binding = textureEntry->second[0];
     if (binding.handle && binding.target == Sa12NullColour && binding.version == version) return binding.handle;
     if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
@@ -263,7 +271,7 @@ ShaderApiTextureHandle StreamingTextureServices::bindNullTarget(g64tex::Texture&
         textureEntry->second.erase(0);
         if (textureEntry->second.empty()) {
             bindings_.erase(textureEntry);
-            system_.release(&source);
+            source.bindingReleased();
         }
         return 0;
     }
@@ -325,7 +333,7 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
         return 0;
     }
     auto [textureEntry, textureIsNew] = bindings_.try_emplace(&source);
-    if (textureIsNew) source.addRef();   // keeps the texture alive for as long as sa12 holds handles over its resources
+    if (textureIsNew) source.bindingMade();   // the texture is not freed for as long as sa12 holds handles over its resources
     auto [entry, isNew] = textureEntry->second.try_emplace(frameKey);
     Binding& binding = entry->second;
     rememberBinding(&source, frameKey, &binding);
@@ -335,7 +343,7 @@ ShaderApiTextureHandle StreamingTextureServices::bind(g64tex::Texture& source, u
             textureEntry->second.erase(entry);
             if (textureEntry->second.empty()) {
                 bindings_.erase(textureEntry);
-                system_.release(&source);
+                source.bindingReleased();
             }
             return 0;
         }
@@ -423,8 +431,16 @@ void StreamingTextureServices::applySampler(const g64tex::Texture& texture, cons
 }
 
 void StreamingTextureServices::releaseUnusedHandles() {
+    releaseHandlesWhere([](const g64tex::Texture& texture) { return texture.refCount() == 0; });
+}
+
+void StreamingTextureServices::releaseRemovedHandles() {
+    releaseHandlesWhere([](const g64tex::Texture& texture) { return texture.removed() && texture.refCount() == 0; });
+}
+
+void StreamingTextureServices::releaseHandlesWhere(bool (*gone)(const g64tex::Texture& texture)) {
     for (auto it = bindings_.begin(); it != bindings_.end();) {
-        if (it->first->refCount() > 1) {
+        if (!gone(*it->first)) {
             ++it;
             continue;
         }
@@ -434,11 +450,11 @@ void StreamingTextureServices::releaseUnusedHandles() {
     }
 }
 
+// The last thing this object does with the texture: the texture library may free it from here on.
 void StreamingTextureServices::releaseBindings(g64tex::Texture& texture, FrameBindings& frames) {
     for (auto& [frame, binding] : frames)
         if (binding.handle) Sa12ReleaseImportedTexture(binding.handle);
     texture.bindingReleased();
-    system_.release(&texture);
 }
 
 }   // namespace g64ms

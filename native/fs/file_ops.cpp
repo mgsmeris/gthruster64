@@ -2,6 +2,7 @@
 // the search path list, path fix-up and module loading.
 #include "file_system.h"
 
+#include "dir_cache.h"
 #include "path.h"
 
 #include <algorithm>
@@ -34,6 +35,17 @@ void makeDirectories(const std::string& osPath) {
     }
 }
 
+// The lookup cache keeps folders open, and Windows refuses to remove or rename a folder that is open or has an open folder
+// under it. When `call` fails the way that refusal shows, the folders are closed and it is made once more, so that it gives
+// what it gives without the cache.
+template <class Call>
+bool withoutOpenFolders(Call&& call) {
+    if (call()) return true;
+    const DWORD error = GetLastError();
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) return false;
+    return DirCache::instance().runWithFoldersClosed(call);
+}
+
 // A VPK is listed by the name of its set: the stock list drops the "_dir" of the directory file.
 std::string packPathForListing(const SearchPath& entry) {
     constexpr std::string_view kDirectorySuffix = "_dir.vpk";
@@ -52,7 +64,8 @@ bool FileSystem::removeFile(std::string_view name, const char* pathId) const {
     DWORD attributes;
     if (target.empty() || !attributesOf(target, attributes)) return false;
     const HeldFiles::Change change(target);
-    return ((attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(target.c_str()) : DeleteFileA(target.c_str())) != FALSE;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileA(target.c_str()) != FALSE;
+    return withoutOpenFolders([&target] { return RemoveDirectoryA(target.c_str()) != FALSE; });
 }
 
 bool FileSystem::renameFile(std::string_view from, std::string_view to, const char* pathId) const {
@@ -66,7 +79,7 @@ bool FileSystem::renameFile(std::string_view from, std::string_view to, const ch
     if (target.empty()) return false;
     const size_t lastSeparator = target.find_last_of('\\');
     if (lastSeparator != std::string::npos) makeDirectories(target.substr(0, lastSeparator));
-    const bool moved = MoveFileA(sourcePath.c_str(), target.c_str()) != FALSE;
+    const bool moved = withoutOpenFolders([&] { return MoveFileA(sourcePath.c_str(), target.c_str()) != FALSE; });
     HeldFiles::instance().dropAll();   // a folder may have moved, with all that is in it
     return moved;
 }

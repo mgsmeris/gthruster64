@@ -16,6 +16,10 @@ std::shared_ptr<ModelBuild> ModelBuildService::prepare(const PrepareInputs& inpu
         const bool ok = build->mdl_.open(in.mdl.get(), in.mdlSize, &build->error_) && build->vvd_.open(in.vvd.get(), in.vvdSize, &build->error_) &&
                         build->vtx_.open(in.vtx.get(), in.vtxSize, build->mdl_, &build->error_) &&
                         prepareModel(build->mdl_, build->vvd_, build->vtx_, in.options, &build->data_, &build->error_);
+        if (ok) {
+            const auto* bytes = static_cast<const uint8_t*>(in.vtx.get());
+            build->optimizedData_.assign(bytes, bytes + in.vtxSize);
+        }
         Stage expected = Stage::Preparing;   // anything else: the build was cancelled in the meantime and stays so
         build->stage_.compare_exchange_strong(expected, ok ? Stage::Prepared : Stage::PreparingFailed, std::memory_order_release, std::memory_order_relaxed);
     }, priority, done);
@@ -45,9 +49,17 @@ bool ModelBuildService::resolveNextMaterial(ModelBuild& build, bool wait) {
     MaterialInfo& info = build.infos_[static_cast<size_t>(build.nextTexture_)];
     if (wait) info = resolveMaterial(build.mdl_, materials_, build.nextTexture_, &build.headerFlags_);
     else if (!tryResolveMaterial(build.mdl_, materials_, build.nextTexture_, &build.search_, &info, &build.headerFlags_)) return false;
+    if (info.material) materials_.retain(info.material);
     build.search_ = TextureSearch();
     ++build.nextTexture_;
     return true;
+}
+
+// Gives back what resolveNextMaterial() took. Not from the build's destructor, which may run on a worker.
+void ModelBuildService::releaseMaterials(ModelBuild& build) {
+    for (const MaterialInfo& info : build.infos_)
+        if (info.material) materials_.release(info.material);
+    build.infos_.clear();
 }
 
 BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* hardwareData, std::chrono::nanoseconds budget, FinishResult* result, std::string* error) {
@@ -108,11 +120,13 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
 
     *result = FinishResult();
     result->headerFlagsToSet = build.headerFlags_;
-    const bool published = publishModel(build.mdl_, std::move(build.data_), build.infos_, build.geometryJobs_, std::move(outputs), geometry_, hardwareData, result, error);
+    const bool published = publishModel(build.mdl_, std::move(build.data_), build.infos_, build.geometryJobs_, std::move(outputs), materials_, geometry_, hardwareData, result, error);
+    releaseMaterials(build);   // after the model took its own: no material is without a reference in between
     if (!published) {
         build.stage_.store(Stage::Cancelled, std::memory_order_release);
         return BuildStatus::Failed;
     }
+    hardwareModelOf(hardwareData)->optimizedData = std::move(build.optimizedData_);
     build.stage_.store(Stage::Done, std::memory_order_release);
     return BuildStatus::Ready;
 }
@@ -121,6 +135,7 @@ void ModelBuildService::cancel(ModelBuild& build) {
     if (build.stage_.load(std::memory_order_acquire) == ModelBuild::Stage::Done) return;
     build.dropped_.store(true, std::memory_order_release);
     if (build.done_) jobs_.wait(*build.done_, build.priority_);
+    releaseMaterials(build);
     std::lock_guard<std::mutex> lock(build.mutex_);
     build.cancelled_ = true;
     for (GeometryOutput& output : build.outputs_)

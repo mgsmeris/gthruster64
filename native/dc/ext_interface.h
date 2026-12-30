@@ -1,4 +1,4 @@
-// G64DataCache002, the datacache's interface for our other modules (docs/datacache-rewrite.md 4.5).
+// G64DataCache003, the datacache's interface for our other modules (docs/datacache-rewrite.md 4.5).
 #pragma once
 #include "gmod/g64_ext.h"
 

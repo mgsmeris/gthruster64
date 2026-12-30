@@ -2,11 +2,18 @@
 // rewritten in place. What the map's visibility (PVS) and the server's entity list hold is unchanged, and so is the fog a map or
 // Lua sets: the far plane moves out to the distance chosen and the fade-outs by distance go.
 //
-//   FarPlane        CViewRender::GetZFar (rva 2F3540, slot 28 of the view render vtable at 6F2710): the far plane of every
-//                   game view; stock it is the map's env_fog_controller farz, else r_mapextents * sqrt(3) (28377). The engine
-//                   builds the frustum, and so culls the world, from this value. The entry jumps to ZFarHook, which runs the
-//                   stock function (its first three instructions moved to a trampoline) and returns the larger of its value
-//                   and the distance chosen: a map's own far plane is never shortened. The distance changes without a write.
+//   FarPlane        CViewRender::SetUpViews (rva 2F5750) takes the far plane of the game's view, and of the view model, from
+//                   GetZFar (2F3540: the map's env_fog_controller farz, else r_mapextents * sqrt(3), 28377) and then hands
+//                   the view to g_pClientMode->OverrideView (2F5983), which gives Lua's CalcView hook that far plane as its
+//                   zfar argument and takes the one it returns. The engine builds the frustum, and so culls the world, from
+//                   what SetUpViews leaves in the view. The call of OverrideView is replaced by one of OverrideViewHook, which
+//                   makes the stock call and afterwards moves both far planes out to the distance chosen where they still hold
+//                   what GetZFar gives and that is less. So a CalcView hook is given the number the game gives it without
+//                   this file, a far plane a script returns is kept (one equal to the number it was given counts as not
+//                   returned), and a map's own far plane is never shortened. GetZFar is not written: its other caller (1C9284)
+//                   gets what it always got. The distance changes without a write. What a script reads from the view after
+//                   the set-up (render.GetViewSetup) is the far plane the frame is drawn with. The one path of SetUpViews
+//                   without that call, the camera of a SourceTV relay (2F5868), keeps the map's far plane.
 //   StaticPropFade  CRendering3dView::UpdateRenderablesOpacity, inlined at 307CBE: the factor it passes to the engine's
 //                   IStaticPropMgrClient::ComputePropOpacity is -1 while cl_leveloverview is above 0, which the engine
 //                   (221A08, below) reads as "every static prop fully opaque": no distance fade (m_FadeMinDist/m_FadeMaxDist)
@@ -19,7 +26,7 @@
 // and the per-prop opacity (2219EF) gives a prop alpha 255 when that factor is below 0 (221A08 -> 221C57).
 //
 // Every site is compared with the installed build first (whole-function hashes and the bytes around each write) and written
-// back from the same arrays on Remove. The writes are made on the game thread between frames, the only thread these functions run on.
+// back from the same arrays on Remove. The writes are made on the game thread, the only thread these functions run on.
 #pragma once
 #include <windows.h>
 #include <bit>
@@ -27,6 +34,7 @@
 #include <cstdint>
 #include <cstring>
 #include <atomic>
+#include <initializer_list>
 
 #include "engine/patch.h"
 
@@ -48,19 +56,36 @@ inline constexpr DistanceStep Steps[] = {
 };
 constexpr int StepCount = int(sizeof Steps / sizeof Steps[0]);
 
-// The far plane asked for (set from any thread, read by GetZFar on the game thread) and the stock GetZFar, through the trampoline.
+// CViewRender: its view (m_View, what OverrideView is handed) and that view's zFar and zFarViewmodel; g_pClientMode and the slot
+// of OverrideView in its vtable.
+constexpr size_t ViewSetup = 0x10, ViewZFar = 0x6C, ViewZFarViewmodel = 0x74;
+constexpr size_t RvaClientMode = 0xA47C88, SlotOverrideView = 0x80 / 8;
+
+// The far plane asked for (set from any thread, read on the game thread), and of the client.dll written to: its GetZFar, which
+// reads the settings and the player's fog and writes nothing, and its g_pClientMode.
 inline std::atomic<float> g_farZ{ 0.0f };
 using ZFarFn = float (*)(void* viewRender);
 inline ZFarFn g_stockZFar = nullptr;
-inline float ZFarHook(void* viewRender)
+inline void** g_clientMode = nullptr;
+
+// In place of SetUpViews' g_pClientMode->OverrideView(&m_View).
+inline void OverrideViewHook(unsigned char* viewRender)
 {
-    const float stock = g_stockZFar(viewRender);
-    const float want = g_farZ.load(std::memory_order_relaxed);
-    return want > stock ? want : stock;
+    void* mode = *g_clientMode;
+    using OverrideViewFn = void (*)(void* mode, unsigned char* view);
+    (*reinterpret_cast<OverrideViewFn**>(mode))[SlotOverrideView](mode, viewRender + ViewSetup);
+    const float stock = g_stockZFar(viewRender), want = g_farZ.load(std::memory_order_relaxed);
+    if (want <= stock) return;
+    for (size_t field : { ViewZFar, ViewZFarViewmodel })
+    {
+        float& plane = *reinterpret_cast<float*>(viewRender + field);
+        if (plane == stock) plane = want;
+    }
 }
 
 // client.dll, Dec 2026 build (sha256 405619a2...)
-constexpr enginepatch::FunctionSite ZFarFunction = { 0x2F3540, 0xEE, 0x48198282FB353D69ull };
+constexpr enginepatch::FunctionSite ZFarFunction = { 0x2F3540, 0xEE, 0x48198282FB353D69ull };   // GetZFar: called, not written
+constexpr enginepatch::FunctionSite SetUpViews = { 0x2F5750, 0xA59, 0x364797686887879Cull };
 constexpr enginepatch::FunctionSite OpacityBlock = { 0x307CBE, 0x8D, 0x9F2B4CD747190B15ull };   // the inlined UpdateRenderablesOpacity
 constexpr enginepatch::FunctionSite FadeHead = { 0x209D20, 0xBA, 0x3AA54638153A428Eull };       // UTIL_ComputeEntityFade up to the distance fade
 constexpr size_t RvaFadeOpaque = 0x20A098;                                                      // mov al,0FFh: the return of 255
@@ -81,34 +106,22 @@ struct Write
     size_t size;
 };
 
-// GetZFar's entry: sub rsp,38h; mov rax,[rip+7455BDh]; the first byte of mov rdx,[rax+78h] (2F354B), overwritten by
-// mov rax,ZFarHook; jmp rax. The trampoline runs the three instructions (the load from its absolute address) and goes on at 2F354F.
-constexpr size_t RvaZFarLoad = 0x2F3544, RvaZFarNext = 0x2F354B, RvaZFarResume = 0x2F354F, ZFarEntrySize = 12;
-inline const unsigned char ZFarEntry[ZFarEntrySize] = { 0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x05, 0xBD, 0x55, 0x74, 0x00, 0x48 };
-inline unsigned char* g_trampoline = nullptr;   // one executable page for the process, never freed (a hook may be mid-call)
+// SetUpViews' call of OverrideView, 2F5983 to 2F5997, where r14 holds the view render from the function's entry to its end:
+// mov rcx,[g_pClientMode]; lea rdx,[r14+10h]; mov rax,[rcx]; call [rax+80h]. In its place: mov rcx,r14; mov rax,OverrideViewHook;
+// a five-byte nop; call rax. The call ends the span as the stock one does, so both return to 2F5997: Lua's CalcView runs inside
+// that call and may be where the span is written or put back. No branch lands inside the span, and the code after it reads no
+// register a call may change.
+constexpr size_t RvaOverrideViewCall = 0x2F5983, OverrideViewCallSize = 20;
+inline const unsigned char OverrideViewCall[OverrideViewCallSize] = { 0x48, 0x8B, 0x0D, 0xFE, 0x22, 0x75, 0x00, 0x49, 0x8D, 0x56,
+                                                                      0x10, 0x48, 0x8B, 0x01, 0xFF, 0x90, 0x80, 0x00, 0x00, 0x00 };
 
-inline void ZFarJump(unsigned char out[ZFarEntrySize])
+inline void HookCall(unsigned char out[OverrideViewCallSize])
 {
-    const uint64_t hook = reinterpret_cast<uint64_t>(&ZFarHook);
-    out[0] = 0x48; out[1] = 0xB8; memcpy(out + 2, &hook, 8); out[10] = 0xFF; out[11] = 0xE0;
-}
-
-// The trampoline for the GetZFar of the client.dll at `cl`; false when no executable page could be had.
-inline bool MakeTrampoline(unsigned char* cl)
-{
-    if (!g_trampoline) g_trampoline = static_cast<unsigned char*>(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (!g_trampoline) return false;
-    int32_t disp;
-    memcpy(&disp, cl + RvaZFarLoad + 3, 4);
-    const uint64_t loadFrom = reinterpret_cast<uint64_t>(cl + RvaZFarNext) + int64_t(disp), resume = reinterpret_cast<uint64_t>(cl + RvaZFarResume);
-    unsigned char* p = g_trampoline;
-    const unsigned char head[] = { 0x48, 0x83, 0xEC, 0x38, 0x48, 0xB8 };            // sub rsp,38h; mov rax,imm64
-    memcpy(p, head, sizeof head); p += sizeof head; memcpy(p, &loadFrom, 8); p += 8;
-    const unsigned char load[] = { 0x48, 0x8B, 0x00, 0x48, 0x8B, 0x50, 0x78, 0xFF, 0x25, 0, 0, 0, 0 };   // mov rax,[rax]; mov rdx,[rax+78h]; jmp [rip]
-    memcpy(p, load, sizeof load); p += sizeof load; memcpy(p, &resume, 8);
-    FlushInstructionCache(GetCurrentProcess(), g_trampoline, 64);
-    g_stockZFar = reinterpret_cast<ZFarFn>(g_trampoline);
-    return true;
+    const uint64_t hook = reinterpret_cast<uint64_t>(&OverrideViewHook);
+    const unsigned char head[] = { 0x49, 0x8B, 0xCE, 0x48, 0xB8 }, tail[] = { 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xFF, 0xD0 };
+    memcpy(out, head, sizeof head);
+    memcpy(out + sizeof head, &hook, sizeof hook);
+    memcpy(out + sizeof head + sizeof hook, tail, sizeof tail);
 }
 
 inline constexpr Write Writes[] = {
@@ -121,7 +134,8 @@ inline constexpr Write Writes[] = {
 // nullptr when client.dll is the known build with every site unwritten, else why not.
 inline const char* CheckClient(const unsigned char* cl)
 {
-    if (!enginepatch::MatchesBuild(cl, ZFarFunction)) return "GetZFar differs from the known build (or is already rewritten)";
+    if (!enginepatch::MatchesBuild(cl, ZFarFunction)) return "GetZFar differs from the known build";
+    if (!enginepatch::MatchesBuild(cl, SetUpViews)) return "SetUpViews differs from the known build (or is already rewritten)";
     if (!enginepatch::MatchesBuild(cl, OpacityBlock)) return "the static prop opacity call differs from the known build (or is already rewritten)";
     if (!enginepatch::MatchesBuild(cl, FadeHead) || memcmp(cl + RvaFadeOpaque, FadeOpaqueCode, sizeof FadeOpaqueCode))
         return "UTIL_ComputeEntityFade differs from the known build (or is already rewritten)";
@@ -142,9 +156,11 @@ inline bool Apply(unsigned char* cl, unsigned parts)
 {
     if (parts & FarPlane)
     {
-        unsigned char jump[ZFarEntrySize];
-        ZFarJump(jump);
-        if (!MakeTrampoline(cl) || !enginepatch::WriteCode(cl + ZFarFunction.rva, jump, ZFarEntrySize)) return false;
+        unsigned char call[OverrideViewCallSize];
+        HookCall(call);
+        g_stockZFar = reinterpret_cast<ZFarFn>(cl + ZFarFunction.rva);
+        g_clientMode = reinterpret_cast<void**>(cl + RvaClientMode);
+        if (!enginepatch::WriteCode(cl + RvaOverrideViewCall, call, OverrideViewCallSize)) return false;
     }
     for (const Write& w : Writes)
         if ((parts & w.part) && !enginepatch::WriteCode(cl + w.rva, w.replacement, w.size)) return false;
@@ -154,9 +170,10 @@ inline bool Apply(unsigned char* cl, unsigned parts)
 // Puts back the original bytes of every part that is written.
 inline void Remove(unsigned char* cl, unsigned parts)
 {
-    unsigned char jump[ZFarEntrySize];
-    ZFarJump(jump);
-    if ((parts & FarPlane) && !memcmp(cl + ZFarFunction.rva, jump, ZFarEntrySize)) enginepatch::WriteCode(cl + ZFarFunction.rva, ZFarEntry, ZFarEntrySize);
+    unsigned char call[OverrideViewCallSize];
+    HookCall(call);
+    if ((parts & FarPlane) && !memcmp(cl + RvaOverrideViewCall, call, OverrideViewCallSize))
+        enginepatch::WriteCode(cl + RvaOverrideViewCall, OverrideViewCall, OverrideViewCallSize);
     for (const Write& w : Writes)
         if ((parts & w.part) && !memcmp(cl + w.rva, w.replacement, w.size)) enginepatch::WriteCode(cl + w.rva, w.original, w.size);
 }

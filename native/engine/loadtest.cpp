@@ -1,5 +1,10 @@
 // Offline tests of the engine load (engine/load.h): the patch sites against the real engine.dll on
 // disk, the graph against a fake scheduler, and the lump cache against a fake file.
+//
+//   loadtest.exe [engine.dll] [folder of the maps] [--no-game]
+//
+// Exit code 0 when every check holds, 1 when one fails. A part that compares with the installed game says "skip" when the
+// game is not found. The run then ends with 3, or with 0 when --no-game says that the game may be missing.
 #include <windows.h>
 #include <atomic>
 #include <chrono>
@@ -29,6 +34,8 @@
 namespace
 {
 int g_failed = 0;
+int g_skipped = 0;                 // parts left out because the installed game was not found
+constexpr int ExitSkipped = 3;     // neither a pass nor a failed check
 
 void Check(bool ok, const char* what)
 {
@@ -231,6 +238,46 @@ void TestProgressWeights()
     Check(graph.Progress() == 1.0f, "progress is exactly 1 when every node finished");
 }
 
+// A scheduler that has finished a job when Submit returns, which is what Start meets when the workers are faster than its
+// walk over the nodes. The graph has the shape of a map load: the header, the lumps and a step the engine has reported
+// already, then what needs all of them.
+void TestStartWithFinishedJobs()
+{
+    G64Core core{};
+    core.size = sizeof core;
+    core.Submit = [](G64JobFn fn, void* ctx, G64Priority, G64Counter*) { fn(ctx); };
+    core.Wait = [](G64Counter*, G64Priority) {};
+    load::Graph graph(core, IsGameThread, Clock);
+    std::atomic<int> sequence{ 0 };
+    constexpr int Lumps = 30, Bodies = Lumps + 3;
+    std::vector<Probe> probes(Bodies);
+    for (Probe& probe : probes) probe.sequence = &sequence;
+    Probe& header = probes[Lumps];
+    Probe& plan = probes[Lumps + 1];
+    Probe& tail = probes[Lumps + 2];
+    const load::NodeId headerNode = graph.Add("header", load::Where::Worker, 1.0f, RunProbe, &header);
+    const load::NodeId reported = graph.Add("reported", load::Where::Signal, 1.0f, nullptr, nullptr);
+    const load::NodeId planNode = graph.Add("plan", load::Where::Worker, 1.0f, RunProbe, &plan);
+    const load::NodeId tailNode = graph.Add("tail", load::Where::Game, 1.0f, RunProbe, &tail);
+    graph.After(reported, headerNode);
+    graph.After(planNode, reported);
+    graph.After(tailNode, planNode);
+    for (int i = 0; i < Lumps; i++)
+    {
+        const load::NodeId lump = graph.Add("lump", load::Where::Worker, 1.0f, RunProbe, &probes[i]);
+        graph.After(lump, headerNode);
+        graph.After(planNode, lump);
+    }
+    graph.Signal(reported);
+    graph.Start();
+    const bool done = graph.Pump(1.0);   // once: a graph with a node that ran twice never becomes done
+    bool lumpsBetween = true;
+    for (int i = 0; i < Lumps; i++) lumpsBetween &= probes[i].ranAt.load() > header.ranAt.load() && probes[i].ranAt.load() < plan.ranAt.load();
+    Check(done && graph.Finished() == graph.Count(), "jobs that finish inside Submit: the graph is done after one pump, every node finished once");
+    Check(sequence.load() == Bodies, "jobs that finish inside Submit: no node ran twice");
+    Check(header.ranAt.load() == 0 && lumpsBetween && tail.ranAt.load() == Bodies - 1, "jobs that finish inside Submit: every node ran after its dependencies");
+}
+
 // ---- lumps ----------------------------------------------------------------------------------
 
 struct FakeBsp
@@ -376,7 +423,7 @@ std::vector<uint8_t> MapImage(const std::vector<uint8_t>& file)
 void TestRealEngine(const char* enginePath)
 {
     auto file = ReadFileBytes(enginePath);
-    if (file.empty()) { printf("skip  engine.dll not found at %s\n", enginePath); return; }
+    if (file.empty()) { printf("skip  engine.dll not found at %s\n", enginePath); g_skipped++; return; }
     auto image = MapImage(file);
     Check(load::CheckEngine(image.data()) == nullptr, "the patch sites match the engine.dll on disk");
 
@@ -404,7 +451,7 @@ void TestRealLzma(const char* mapsDir)
     std::string pattern = std::string(mapsDir) + "*.bsp";
     WIN32_FIND_DATAA found;
     HANDLE find = FindFirstFileA(pattern.c_str(), &found);
-    if (find == INVALID_HANDLE_VALUE) { printf("skip  no maps in %s\n", mapsDir); return; }
+    if (find == INVALID_HANDLE_VALUE) { printf("skip  no maps in %s\n", mapsDir); g_skipped++; return; }
     int mapsChecked = 0, lumpsUnpacked = 0;
     bool allOk = true;
     do
@@ -923,7 +970,7 @@ void TestRealMapNames(const char* mapsDir)
     std::string pattern = std::string(mapsDir) + "*.bsp";
     WIN32_FIND_DATAA found;
     HANDLE find = FindFirstFileA(pattern.c_str(), &found);
-    if (find == INVALID_HANDLE_VALUE) { printf("skip  no maps in %s\n", mapsDir); return; }
+    if (find == INVALID_HANDLE_VALUE) { printf("skip  no maps in %s\n", mapsDir); g_skipped++; return; }
     int maps = 0, withProps = 0;
     bool geometry = true, listsOk = true, namesOk = true, issuedOk = true;
     size_t totalProps = 0, totalModels = 0, totalMaterials = 0, totalLists = 0;
@@ -1539,7 +1586,7 @@ void TestErrorLog(const std::string& binDir)
         text[logged].assign(bytes.begin(), bytes.end());
     }
     DeleteFileA(file);
-    if (exits[0] == 3) { printf("skip  the game's tier0.dll could not be loaded\n"); return; }
+    if (exits[0] == 3) { printf("skip  the game's tier0.dll could not be loaded\n"); g_skipped++; return; }
     printf("      exit codes %lu without, %lu with the log\n", exits[0], exits[1]);
     Check(exits[0] == exits[1] && exits[0] != 6 && exits[0] < 90 && text[0].empty() && text[1] == "Map has no collision data: 7",
           "tier0's Error ends the process with the same exit code, and the text is on disk before it does");
@@ -1873,7 +1920,12 @@ void TestRealSites(const std::string& binDir, const std::string& gameBinDir)
     auto materials = LoadRelocated(binDir + "materialsystem.dll");
     auto luaShared = LoadRelocated(gameBinDir + "lua_shared.dll");
     auto client = LoadRelocated(gameBinDir + "client.dll");
-    if (engine.empty() || materials.empty() || luaShared.empty() || client.empty()) { printf("skip  the game's modules were not found in %s\n", binDir.c_str()); return; }
+    if (engine.empty() || materials.empty() || luaShared.empty() || client.empty())
+    {
+        printf("skip  the game's modules were not found in %s\n", binDir.c_str());
+        g_skipped++;
+        return;
+    }
 
     // the call sites of the long loops
     bool sitesOk = true, inside = true, distinct = true;
@@ -2034,10 +2086,18 @@ int main(int argc, char** argv)
 {
     if (argc == 5 && !strcmp(argv[1], "fatal-error")) return FatalErrorChild(argv[2], argv[3], argv[4][0] == '1');
     setvbuf(stdout, nullptr, _IONBF, 0);   // a crashing case still shows the cases before it
+    bool gameMayBeMissing = false;
+    std::vector<const char*> named;        // engine.dll, then the folder of the maps
+    for (int i = 1; i < argc; i++)
+    {
+        if (!strcmp(argv[i], "--no-game")) gameMayBeMissing = true;
+        else named.push_back(argv[i]);
+    }
     g_gameThread = std::this_thread::get_id();
     TestOrderAndThreads();
     TestCancel();
     TestProgressWeights();
+    TestStartWithFinishedJobs();
     TestLumpCache();
     TestLzmaRoundTrip();
     TestSearchSignature();
@@ -2055,13 +2115,16 @@ int main(int argc, char** argv)
     TestCancelDuringFrames();
     TestTickSites();
     TestNotResponding();
-    const std::string enginePath = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
+    const std::string enginePath = !named.empty() ? named[0] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
+    const char* const mapsDir = named.size() > 1 ? named[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\";
     const std::string binDir = enginePath.substr(0, enginePath.find_last_of("\\/") + 1);
     TestErrorLog(binDir);
     TestRealSites(binDir, binDir + "..\\..\\garrysmod\\bin\\win64\\");
     TestRealEngine(enginePath.c_str());
-    TestRealLzma(argc > 2 ? argv[2] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\");
-    TestRealMapNames(argc > 2 ? argv[2] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\");
-    printf(g_failed ? "%d FAILED\n" : "all passed\n", g_failed);
-    return g_failed ? 1 : 0;
+    TestRealLzma(mapsDir);
+    TestRealMapNames(mapsDir);
+    if (g_failed) { printf("%d FAILED\n", g_failed); return 1; }
+    if (!g_skipped) { printf("all passed\n"); return 0; }
+    printf("%d parts that need the installed game were SKIPPED\n", g_skipped);
+    return gameMayBeMissing ? 0 : ExitSkipped;
 }

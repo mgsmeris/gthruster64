@@ -37,6 +37,8 @@
 
 #define LJLIB_MODULE_os
 
+/* gthruster64: stock luaopen_os (38F80) has only clock, date, difftime, time. */
+#if !LUAJIT_GMOD
 LJLIB_CF(os_execute)
 {
 #if LJ_NO_SYSTEM
@@ -121,6 +123,7 @@ LJLIB_CF(os_exit)
   exit(status);
   return 0;  /* Unreachable. */
 }
+#endif
 
 LJLIB_CF(os_clock)
 {
@@ -263,6 +266,7 @@ LJLIB_CF(os_difftime)
 
 /* ------------------------------------------------------------------------ */
 
+#if !LUAJIT_GMOD
 LJLIB_CF(os_setlocale)
 {
 #if LJ_TARGET_PSVITA
@@ -282,6 +286,7 @@ LJLIB_CF(os_setlocale)
 #endif
   return 1;
 }
+#endif
 
 /* ------------------------------------------------------------------------ */
 
@@ -290,15 +295,6 @@ LJLIB_CF(os_setlocale)
 LUALIB_API int luaopen_os(lua_State *L)
 {
   LJ_LIB_REG(L, LUA_OSLIBNAME, os);
-#if LUAJIT_GMOD
-  /* gthruster64: stock luaopen_os (38F80) has only clock, date, difftime, time. */
-  {
-    static const char *const drop[] = { "execute", "exit", "getenv", "remove", "rename",
-					 "setlocale", "tmpname", NULL };
-    const char *const *k;
-    for (k = drop; *k; k++) { lua_pushnil(L); lua_setfield(L, -2, *k); }
-  }
-#endif
   return 1;
 }
 

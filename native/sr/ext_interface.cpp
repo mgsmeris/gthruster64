@@ -13,8 +13,6 @@ namespace g64dc::ext {
 struct ModelBuild {
     std::shared_ptr<sr::ModelBuild> build;   // null once the renderer has gone
     sr::MdlHeader* header;
-    const void* vtx;
-    size_t vtxBytes;
     std::string name;
 };
 
@@ -40,14 +38,10 @@ std::chrono::nanoseconds durationOf(uint64_t ticks) {
 
 }   // namespace
 
-void completeModel(const ModelBuild& build, const FinishResult& finished, MdlHeader* header, const void* vtx, size_t vtxBytes, StudioHardwareData* hardwareData) {
+void completeModel(const ModelBuild& build, const FinishResult& finished, MdlHeader* header) {
     header->flags |= static_cast<int32_t>(finished.headerFlagsToSet);
     // As the game does: from here on the version says which layout the .vtx has (0x61DA0).
     if (build.shortVtxLayout()) header->version = (std::min)(header->version, kLastShortVtxVersion);
-    if (HardwareModel* model = hardwareModelOf(hardwareData)) {
-        const auto* bytes = static_cast<const uint8_t*>(vtx);
-        model->optimizedData.assign(bytes, bytes + vtxBytes);
-    }
 }
 
 void StudioRenderExt::attach(ModelBuildService& service, int hardwareBones, std::function<void(const char*)> report) {
@@ -83,7 +77,7 @@ g64dc::ext::ModelBuild* StudioRenderExt::PrepareModel(const g64dc::ext::PrepareD
     inputs.vtx = borrowed(desc.vtxData);
     inputs.vtxSize = desc.vtxBytes;
     inputs.options.hardwareBones = hardwareBones_;
-    auto* handle = new g64dc::ext::ModelBuild{service_->prepare(inputs, G64_LOAD, done), header, desc.vtxData, desc.vtxBytes, desc.name ? desc.name : ""};
+    auto* handle = new g64dc::ext::ModelBuild{service_->prepare(inputs, G64_LOAD, done), header, desc.name ? desc.name : ""};
     builds_.push_back(handle);
     return handle;
 }
@@ -99,7 +93,7 @@ g64dc::ext::FinishResult StudioRenderExt::FinishModel(g64dc::ext::ModelBuild* ha
     const auto budget = budgetTicks == g64dc::ext::kFinishAndWait ? kNoBudget : durationOf(budgetTicks);
     const BuildStatus status = service_->finish(*handle->build, hardwareData, budget, &finished, &error);
     if (status == BuildStatus::Pending) return g64dc::ext::FinishResult::Pending;
-    if (status == BuildStatus::Ready) completeModel(*handle->build, finished, handle->header, handle->vtx, handle->vtxBytes, hardwareData);
+    if (status == BuildStatus::Ready) completeModel(*handle->build, finished, handle->header);
     else if (report_) report_(("the mesh of " + handle->name + " could not be built: " + error).c_str());
     forget(handle);
     return status == BuildStatus::Ready ? g64dc::ext::FinishResult::Ready : g64dc::ext::FinishResult::Failed;

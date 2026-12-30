@@ -1,14 +1,17 @@
 // JIT coverage of GMod-style Lua on the new VM (docs/luajit-swap.md, "JIT coverage").
 // A small GMod-like world (entities, players, Vector userdata with a C __index, net,
 // surface, sql, hooks and timers as GMod's own Lua writes them) runs representative
-// workloads three ways:
+// workloads four ways:
 //   interp   jit.off(): the reference results
 //   jit      the VM as shipped before the coverage changes (gmod_set_jitcov(0))
 //   jit+cov  with the coverage changes (gmod_set_jitcov(GMOD_JC_ALL))
+//   +checks  and with calls to the game's type checks (isstring and the like) recorded as
+//            their results (gmod_set_typecheck; jit_type_checks in the game)
 // Each workload's result string and the hash of every C call it made (name and
-// arguments, in order) must be identical in all three. The recorder events (trace
-// stops, aborts by reason, stitches, C calls that end a trace and why) are counted
-// per workload, with the places that cost most.
+// arguments, in order) must be identical in all four. The recorder events (trace
+// stops, aborts by reason, stitches, C calls that end a trace and why, type checks
+// recorded as results) are counted per workload, with the places that cost most.
+// The hook.Call workloads give what one call costs with 1, 4 and 16 handlers.
 //   jitcov.exe        run, print the summary; exit 0 when every result matches
 //   jitcov.exe -v     also the top places per workload
 //   jitcov.exe -r N   time the best of N runs (default 5)
@@ -169,12 +172,35 @@ static int G_Vector(lua_State* L) { PushVector(L, luaL_optnumber(L, 1, 0), luaL_
 static int G_CurTime(lua_State* L) { lua_pushnumber(L, g_frame * 0.015); return 1; }
 static int G_FrameTime(lua_State* L) { lua_pushnumber(L, 0.015); return 1; }
 static int G_SysTime(lua_State* L) { lua_pushnumber(L, g_frame * 0.016 + 100); return 1; }
-static int G_IsType(lua_State* L, int t) { lua_pushboolean(L, lua_type(L, 1) == t); return 1; }
+// The type checks do what the game's do (luavm.h): the calling thread goes into the Lua interface of the state,
+// then the interface answers. Of the interface there are two cells here: the pointer the game's DLL keeps to it,
+// which is the state's own always, and the thread it works on.
+static void* g_iface = &g_iface;
+static lua_State* g_ifaceThread;
+static int G_IsType(lua_State* L, int t) { g_ifaceThread = L; lua_pushboolean(L, lua_type(L, 1) == t); return 1; }
 static int G_isstring(lua_State* L) { return G_IsType(L, LUA_TSTRING); }
 static int G_isnumber(lua_State* L) { return G_IsType(L, LUA_TNUMBER); }
 static int G_istable(lua_State* L) { return G_IsType(L, LUA_TTABLE); }
 static int G_isfunction(lua_State* L) { return G_IsType(L, LUA_TFUNCTION); }
 static int G_isbool(lua_State* L) { return G_IsType(L, LUA_TBOOLEAN); }
+// A stand-in for the game's CompileString(text, name): the text as a function. GMod's base library has no loadstring.
+static int G_CompileString(lua_State* L)
+{
+    size_t size;
+    const char* text = luaL_checklstring(L, 1, &size);
+    if (luaL_loadbuffer(L, text, size, luaL_optstring(L, 2, "=text"))) return lua_error(L);
+    return 1;
+}
+// GmodTypeCheckFn: the five above, for the VM to record a call to one as its result.
+static int KnownTypeCheck(lua_State*, lua_CFunction f, GmodTypeCheck* tc)
+{
+    tc->type = f == G_isstring ? LUA_TSTRING : f == G_isnumber ? LUA_TNUMBER : f == G_istable ? LUA_TTABLE
+             : f == G_isfunction ? LUA_TFUNCTION : f == G_isbool ? LUA_TBOOLEAN : LUA_TNONE;
+    tc->iface = &g_iface;
+    tc->base = g_iface;
+    tc->state = &g_ifaceThread;
+    return tc->type != LUA_TNONE;
+}
 static int PushEntList(lua_State* L, bool players, double* c = nullptr, double r2 = 0)
 {
     lua_createtable(L, players ? g_nPlayers : static_cast<int>(g_ents.size()), 0);
@@ -310,7 +336,7 @@ static void World(lua_State* L)
     lua_pop(L, 1);
     const luaL_Reg g[] = { { "CurTime", G_CurTime }, { "FrameTime", G_FrameTime }, { "SysTime", G_SysTime }, { "Vector", G_Vector },
         { "isstring", G_isstring }, { "isnumber", G_isnumber }, { "istable", G_istable }, { "isfunction", G_isfunction }, { "isbool", G_isbool },
-        { "Entity", G_Entity }, { "MsgN", G_MsgN }, { nullptr, nullptr } };
+        { "CompileString", G_CompileString }, { "Entity", G_Entity }, { "MsgN", G_MsgN }, { nullptr, nullptr } };
     Reg(L, nullptr, g);
     luaL_newmetatable(L, "O");
     const luaL_Reg om[] = { { "__index", O_Index }, { "__newindex", O_NewIndex }, { "__add", O_Arith }, { "__sub", O_Arith },
@@ -469,7 +495,10 @@ end
 )LUA";
 
 // ---- workloads: each body runs once per frame and returns a value folded into the result --
-struct Work { const char* name; const char* setup; const char* frame; };
+// calls: for the hook.Call workloads, how many calls a frame makes (the global hook_calls). Their result is the
+// time per call, and they stay out of the totals.
+struct Work { const char* name; const char* setup; const char* frame; int calls; };
+static const char* const HookFrame = "for i = 1, hook_calls do hook.Call('Tick', GAMEMODE, i) end return acc";
 static const Work Works[] = {
     { "think hooks", R"(
 for i = 1, 30 do
@@ -591,6 +620,11 @@ for _, ply in ipairs(player.GetAll()) do
   if v:LengthSqr() > 1 then ply:SetPos(ply:GetPos() + v * FrameTime()) end
 end
 return acc )" },
+    // hook.Call by the number of handlers, each a function of its own as an addon's are; the game makes about
+    // 150 calls a frame
+    { "hook.Call, 1 handler", "hook.Add('Tick', 'h1', function(n) acc = acc + n end)", HookFrame, 150 },
+    { "hook.Call, 4 handlers", "for i = 1, 4 do hook.Add('Tick', 'h' .. i, CompileString('return function(n) acc = acc + n end', 'h' .. i)()) end", HookFrame, 150 },
+    { "hook.Call, 16 handlers", "for i = 1, 16 do hook.Add('Tick', 'h' .. i, CompileString('return function(n) acc = acc + n end', 'h' .. i)()) end", HookFrame, 150 },
     // edge cases, not timed for the summary
     { "edge: varargs", R"(
 function vsum(...)
@@ -683,6 +717,12 @@ static void OnEvent(const GmodJitEvent* e)
         g_sites[b]++;
         return;
     }
+    if (e->kind == GMOD_JE_TYPECHECK)
+    {
+        snprintf(b, sizeof b, "check  %-26s %s:%d -> %s", e->aux ? "recorded as true" : "recorded as false", e->chunk, e->line, CName(e->cfunc));
+        g_sites[b]++;
+        return;
+    }
     const char* what = e->kind == GMOD_JE_ABORT ? (e->reason < 35 ? ErrName[e->reason] : "?")
                      : e->kind == GMOD_JE_STITCH ? (e->aux ? "stitch (metamethod)" : "stitch") : CstopName[e->reason];
     snprintf(b, sizeof b, "%-6s %-26s %s:%d%s%s", e->kind == GMOD_JE_ABORT ? (e->aux ? "abort*" : "abort") : e->kind == GMOD_JE_STITCH ? "stitch" : "cstop",
@@ -694,17 +734,18 @@ struct Result { std::string value; uint64_t hash; double ms; uint32_t traces; ui
 
 static int g_frames = 600, g_warm = 60, g_reps = 5, g_covMask = GMOD_JC_ALL;
 
-static Result RunWork(const Work& w, int mode)   // 0 interp, 1 jit, 2 jit + coverage changes
+static Result RunWork(const Work& w, int mode)   // 0 interp, 1 jit, 2 jit + coverage changes, 3 and type checks recorded as results
 {
     Result r{};
     lua_State* L = luaL_newstate();
     luaL_openlibs(L);
-    gmod_set_jitcov(mode == 2 ? g_covMask : 0);
+    gmod_set_jitcov(mode >= 2 ? g_covMask : 0);
+    gmod_set_typecheck(mode == 3 ? KnownTypeCheck : nullptr);
     World(L);
     luaL_getmetatable(L, "Entity"); luaL_getmetatable(L, "Player");
     if (luaL_loadbuffer(L, GmodLua, strlen(GmodLua), "=gmodlua") || (lua_insert(L, -3), lua_pcall(L, 2, 0, 0)))
     { r.value = std::string("error: ") + lua_tostring(L, -1); lua_close(L); return r; }
-    std::string setup = std::string("acc = 0 g_frame = 0 ") + w.setup;
+    std::string setup = "acc = 0 g_frame = 0 hook_calls = " + std::to_string(w.calls) + " " + w.setup;
     std::string frame = std::string("g_frame = ...\n") + w.frame;
     if (luaL_loadbuffer(L, setup.c_str(), setup.size(), "=setup") || lua_pcall(L, 0, 0, 0)) { r.value = std::string("error: ") + lua_tostring(L, -1); lua_close(L); return r; }
     if (luaL_loadbuffer(L, frame.c_str(), frame.size(), (std::string("=") + w.name).c_str())) { r.value = std::string("error: ") + lua_tostring(L, -1); lua_close(L); return r; }
@@ -730,7 +771,8 @@ static Result RunWork(const Work& w, int mode)   // 0 interp, 1 jit, 2 jit + cov
     }
     QueryThreadCycleTime(GetCurrentThread(), &t1);
     gmod_set_jitevent(nullptr);
-    gmod_set_jitcov(GMOD_JC_ALL);   // the VM's default
+    gmod_set_jitcov(GMOD_JC_ALL);   // the VM's defaults
+    gmod_set_typecheck(nullptr);
     r.ms = (t1 - t0) / 1e6;   // million cycles
     r.value = out; r.hash = g_hash ^ g_netsum;
     GmodJitState js; gmod_jitstate(L, &js); r.traces = js.alive;
@@ -747,7 +789,8 @@ static void Names()
         { P_Nick, "Player:Nick" }, { P_SteamID, "Player:SteamID" }, { P_Alive, "Player:Alive" }, { P_Team, "Player:Team" }, { P_IsAdmin, "Player:IsAdmin" },
         { V_Index, "Vector.__index" }, { V_NewIndex, "Vector.__newindex" }, { V_Add, "Vector.__add" }, { V_Sub, "Vector.__sub" }, { V_Mul, "Vector.__mul" },
         { V_Length, "Vector:Length" }, { V_LengthSqr, "Vector:LengthSqr" }, { V_Distance, "Vector:Distance" }, { V_Unpack, "Vector:Unpack" },
-        { G_Vector, "Vector" }, { G_CurTime, "CurTime" }, { G_FrameTime, "FrameTime" }, { G_isstring, "isstring" }, { G_PlayerGetAll, "player.GetAll" },
+        { G_Vector, "Vector" }, { G_CurTime, "CurTime" }, { G_FrameTime, "FrameTime" }, { G_isstring, "isstring" }, { G_isnumber, "isnumber" },
+        { G_istable, "istable" }, { G_isfunction, "isfunction" }, { G_isbool, "isbool" }, { G_PlayerGetAll, "player.GetAll" },
         { G_EntsGetAll, "ents.GetAll" }, { G_Entity, "Entity" }, { N_Generic, "net.*" }, { N_WriteVector, "net.WriteVector" }, { N_WriteEntity, "net.WriteEntity" },
         { S_SetDrawColor, "surface.SetDrawColor" }, { S_Generic, "surface.*" }, { S_GetTextSize, "surface.GetTextSize" }, { U_TraceLine, "util.TraceLine" },
         { Q_Query, "sql.Query" }, { Q_SQLStr, "sql.SQLStr" } };
@@ -756,10 +799,14 @@ static void Names()
 
 static void Summ(const Result& r, char* b, size_t n)
 {
-    uint64_t ab = 0, st = 0, cs = 0, tr = 0;
-    for (int i = 0; i < 64; i++) { ab += r.ev[GMOD_JE_ABORT][i]; st += r.ev[GMOD_JE_STITCH][i]; cs += r.ev[GMOD_JE_CSTOP][i]; tr += r.ev[GMOD_JE_TRACE][i]; }
-    snprintf(b, n, "%7.1f Mcyc %5u alive, %5llu compiled, %5llu aborts, %5llu stitches, %5llu C stops", r.ms, r.traces,
-             (unsigned long long)tr, (unsigned long long)ab, (unsigned long long)st, (unsigned long long)cs);
+    uint64_t ab = 0, st = 0, cs = 0, tr = 0, tc = 0;
+    for (int i = 0; i < 64; i++)
+    {
+        ab += r.ev[GMOD_JE_ABORT][i]; st += r.ev[GMOD_JE_STITCH][i]; cs += r.ev[GMOD_JE_CSTOP][i]; tr += r.ev[GMOD_JE_TRACE][i];
+        tc += r.ev[GMOD_JE_TYPECHECK][i];
+    }
+    snprintf(b, n, "%7.1f Mcyc %5u alive, %5llu compiled, %5llu aborts, %5llu stitches, %5llu C stops, %4llu type checks", r.ms, r.traces,
+             (unsigned long long)tr, (unsigned long long)ab, (unsigned long long)st, (unsigned long long)cs, (unsigned long long)tc);
 }
 
 int main(int argc, char** argv)
@@ -776,47 +823,56 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) gmod_set_pairsorder(atoi(argv[++i]));
     Names();
     int bad = 0;
-    uint64_t tot[3][GMOD_JE__MAX][64] = {};
-    double ms[3] = {};
-    std::map<std::string, uint64_t> allSites[3];
+    constexpr int Modes = 4;
+    uint64_t tot[Modes][GMOD_JE__MAX][64] = {};
+    double ms[Modes] = {};
+    std::map<std::string, uint64_t> allSites[Modes];
     for (const Work& w : Works)
     {
         if (only && !strstr(w.name, only)) continue;
-        Result r[3];
-        for (int m = 0; m < 3; m++) r[m] = RunWork(w, m);
+        Result r[Modes];
+        for (int m = 0; m < Modes; m++) r[m] = RunWork(w, m);
         for (int rep = 1; rep < g_reps; rep++)   // timing: the best of g_reps runs, modes interleaved
-            for (int m = 0; m < 3; m++) { Result x = RunWork(w, m); r[m].ms = std::min(r[m].ms, x.ms); if (x.value != r[m].value || x.hash != r[m].hash) r[m].value += " (run differs)"; }
-        bool same = r[0].value == r[1].value && r[0].value == r[2].value && r[0].hash == r[1].hash && r[0].hash == r[2].hash
-                    && r[0].value.find("error") == std::string::npos;
+            for (int m = 0; m < Modes; m++) { Result x = RunWork(w, m); r[m].ms = std::min(r[m].ms, x.ms); if (x.value != r[m].value || x.hash != r[m].hash) r[m].value += " (run differs)"; }
+        bool same = r[0].value.find("error") == std::string::npos;
+        for (int m = 1; m < Modes; m++) same = same && r[m].value == r[0].value && r[m].hash == r[0].hash;
         if (!same) bad++;
         printf("%-18s %s\n", w.name, same ? "same results" : "DIFFERENT RESULTS");
-        if (!same) for (int m = 0; m < 3; m++) printf("   mode %d: %016llx %s\n", m, (unsigned long long)r[m].hash, r[m].value.c_str());
-        const char* label[3] = { "interp ", "jit    ", "jit+cov" };
-        for (int m = 0; m < 3; m++)
+        if (!same) for (int m = 0; m < Modes; m++) printf("   mode %d: %016llx %s\n", m, (unsigned long long)r[m].hash, r[m].value.c_str());
+        const char* label[Modes] = { "interp ", "jit    ", "jit+cov", "+checks" };
+        for (int m = 0; m < Modes; m++)
         {
             char b[200]; Summ(r[m], b, sizeof b);
             printf("   %s %s\n", label[m], b);
-            if (strncmp(w.name, "edge", 4)) ms[m] += r[m].ms;
+            if (strncmp(w.name, "edge", 4) && !w.calls) ms[m] += r[m].ms;
             for (int k = 0; k < GMOD_JE__MAX; k++) for (int i = 0; i < 64; i++) tot[m][k][i] += r[m].ev[k][i];
             for (auto& s : r[m].sites) allSites[m][s.first] += s.second;
         }
+        if (w.calls)
+        {
+            const double perCall = 1e6 / (double(g_frames - g_warm) * w.calls);   // million cycles over the timed frames, to cycles per call
+            printf("   cycles per hook.Call: interp %.0f, jit %.0f, jit+cov %.0f, +checks %.0f\n", r[0].ms * perCall, r[1].ms * perCall,
+                   r[2].ms * perCall, r[3].ms * perCall);
+        }
         if (verbose)
-            for (int m = 1; m < 3; m++)
+            for (int m = 1; m < Modes; m++)
             {
                 std::vector<std::pair<uint64_t, std::string>> v;
                 for (auto& s : r[m].sites) v.push_back({ s.second, s.first });
                 std::sort(v.rbegin(), v.rend());
-                for (size_t i = 0; i < v.size() && i < (g_traceSites ? 40u : 6u); i++) printf("      %s %6llu  %s\n", m == 1 ? "jit" : "cov", (unsigned long long)v[i].first, v[i].second.c_str());
+                for (size_t i = 0; i < v.size() && i < (g_traceSites ? 40u : 6u); i++) printf("      %s %6llu  %s\n", m == 1 ? "jit" : m == 2 ? "cov" : "chk", (unsigned long long)v[i].first, v[i].second.c_str());
             }
     }
-    for (int m = 1; m < 3; m++)
+    for (int m = 1; m < Modes; m++)
     {
-        printf("\n%s, all workloads: %.1f Mcyc (interpreter %.1f Mcyc)\n", m == 1 ? "jit" : "jit+cov", ms[m], ms[0]);
+        printf("\n%s, all workloads: %.1f Mcyc (interpreter %.1f Mcyc)\n", m == 1 ? "jit" : m == 2 ? "jit+cov" : "jit+cov+checks", ms[m], ms[0]);
         printf("   aborts by reason:");
         for (int i = 0; i < 35; i++) if (tot[m][GMOD_JE_ABORT][i]) printf(" %s %llu,", ErrName[i], (unsigned long long)tot[m][GMOD_JE_ABORT][i]);
         printf("\n   C calls that ended a trace:");
         for (int i = 0; i < GMOD_CSTOP__MAX; i++) printf(" %s %llu,", CstopName[i], (unsigned long long)tot[m][GMOD_JE_CSTOP][i]);
-        printf(" stitched %llu\n   traces by link:", (unsigned long long)tot[m][GMOD_JE_STITCH][0]);
+        uint64_t checks = 0;
+        for (int i = 0; i < 64; i++) checks += tot[m][GMOD_JE_TYPECHECK][i];
+        printf(" stitched %llu; type checks recorded as results %llu\n   traces by link:", (unsigned long long)tot[m][GMOD_JE_STITCH][0], (unsigned long long)checks);
         for (int i = 0; i < 9; i++) if (tot[m][GMOD_JE_TRACE][i]) printf(" %s %llu,", LinkName[i], (unsigned long long)tot[m][GMOD_JE_TRACE][i]);
         printf("\n");
         std::vector<std::pair<uint64_t, std::string>> v;

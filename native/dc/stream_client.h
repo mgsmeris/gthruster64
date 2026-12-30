@@ -18,6 +18,7 @@ struct StreamRead {
     uint32_t flags = 0;                    // G64StreamFlags
     G64Priority cls = G64_LOAD;
     int rank = 0;
+    void* (*alloc)(void* ctx, uint64_t bytes) = nullptr;   // gives the buffer the file is read into, once its size is known
     G64StreamStage decode = nullptr;       // runs on a core worker (inline for a synchronous read)
     G64Priority decodeCls = G64_LOAD;
     void* ctx = nullptr;
@@ -49,6 +50,7 @@ public:
         desc.pathId = "GAME";
         desc.offset = spec.offset;
         desc.bytes = spec.bytes;
+        desc.Alloc = spec.alloc;
         desc.flags = spec.flags;
         desc.cls = spec.cls;
         desc.rank = spec.rank;
@@ -102,5 +104,28 @@ private:
     uint64_t size_ = 0;
     int status_ = G64_STREAM_FAILED;
 };
+
+// A whole file read on the calling thread straight into `bytes`: the stream sizes the vector once it knows the file, so the
+// vector is the only buffer the file ever lies in. False, with `bytes` empty, when there is no such file or nothing was read.
+inline bool readWholeFile(const StreamClient& client, const char* path, std::vector<uint8_t>& bytes) {
+    StreamRead spec;
+    spec.path = path;
+    spec.flags = G64_STREAM_SYNC;
+    spec.cls = G64_FRAME;
+    spec.alloc = [](void* target, uint64_t size) -> void* {
+        auto& buffer = *static_cast<std::vector<uint8_t>*>(target);
+        buffer.resize(static_cast<size_t>(size));
+        return buffer.data();
+    };
+    spec.ctx = &bytes;
+    G64StreamRequest* request = nullptr;
+    int status = client.read(spec, &request);
+    void* data = nullptr;
+    uint64_t size = 0;
+    if (status == G64_STREAM_OK) status = client.api().Result(request, &data, &size);
+    if (request) client.api().Release(request);
+    bytes.resize(status == G64_STREAM_OK ? static_cast<size_t>(size) : 0);
+    return !bytes.empty();
+}
 
 }   // namespace g64dc

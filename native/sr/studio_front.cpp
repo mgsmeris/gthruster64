@@ -211,7 +211,7 @@ bool StudioRenderFront::LoadModel(void* studioHdr, void* vtxData, StudioHardware
         report("LoadModel failed: " + (error.empty() ? std::string("timed out") : error));
         return false;
     }
-    completeModel(*build, finished, static_cast<MdlHeader*>(studioHdr), inputs.vtx.get(), inputs.vtxSize, hardwareData);
+    completeModel(*build, finished, static_cast<MdlHeader*>(studioHdr));
     return true;
 }
 
@@ -425,13 +425,24 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     const uint64_t flexesLentAt = std::exchange(lockedFlexes_, {}).lentTo(flexWeights, flexDelayedWeights, header.numFlexDesc);
 
     if (drawDirect(info, bones, header.numBones, flags, false)) return;
+    // Stock writes the LOD it used back into the caller's info and its results. It draws every model it is given, so one that is left
+    // out here reports the LOD its draw would have used.
+    const auto reportLod = [&](const DrawResults& used) {
+        const_cast<DrawModelInfo&>(info).lod = used.lodUsed;
+        if (results) {
+            results->lodUsed = used.lodUsed;
+            std::memcpy(&results->lodMetricBits, &used.lodMetric, sizeof(float));
+        }
+    };
     if (!(flags & (kDrawShadowPassMask | kDrawGenerateStats | kDrawWireframe)) &&
         services_->front->culls() && entityHiddenByOccluders(info, bones, (flags & kDrawNoFlexes) ? nullptr : flexWeights, flexDelayedWeights)) {
         DrawArgs hidden = argsFor(info, hardware, bones, header.numBones, flags, passesFor(info, flags));
         hidden.origin[0] = modelOrigin.x;
         hidden.origin[1] = modelOrigin.y;
         hidden.origin[2] = modelOrigin.z;
-        drawer_->passUndrawn(context_.current(), hidden);
+        DrawResults passed;
+        drawer_->passUndrawn(context_.current(), hidden, &passed);
+        reportLod(passed);
         return;
     }
 
@@ -482,13 +493,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
         if (results) results->renderTime = __rdtsc() - startTicks;
     }
     if (stats || wireframe) context_.editOverrides() = savedOverrides;
-
-    // Stock writes the LOD it used back into the caller's info and its results.
-    const_cast<DrawModelInfo&>(info).lod = drawn.lodUsed;
-    if (results) {
-        results->lodUsed = drawn.lodUsed;
-        std::memcpy(&results->lodMetricBits, &drawn.lodMetric, sizeof(float));
-    }
+    reportLod(drawn);
 }
 
 void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x4& modelToWorld, int flags, uint32_t passes, bool mayBeHidden, bool runsProxies) {
@@ -507,7 +512,7 @@ void StudioRenderFront::drawStaticProp(const DrawModelInfo& info, const Matrix3x
         if (leftOut == 0) return;
         args.passes = leftOut;
         args.lod = info.lod;
-        drawer_->passUndrawn(context_.current(), args);
+        drawer_->passUndrawn(context_.current(), args, nullptr);
     };
     const auto leaveOut = [&] { passBy(passes); };
     if (farView && !placeFarProp(info, modelToWorld, &args.passes, &args.lod)) return leaveOut();
@@ -686,7 +691,7 @@ void StudioRenderFront::passPropBy(const DrawModelInfo& info, const Matrix3x4& m
     if (!attached() || !hardware) return;
     DrawArgs args = argsFor(info, hardware, asBones(&modelToWorld), 1, flags, passesFor(info, flags));
     args.leavesBound = false;
-    drawer_->passUndrawn(context_.current(), args);
+    drawer_->passUndrawn(context_.current(), args, nullptr);
 }
 
 void StudioRenderFront::DrawStaticPropDecals(const DrawModelInfo& info, const Matrix3x4& modelToWorld) {

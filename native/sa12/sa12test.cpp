@@ -34,6 +34,7 @@
 
 extern "C" int Sa12DebugErrors(char* first, size_t n);
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
+extern "C" void Sa12SetMeshBaseVertex(IMesh* mesh, int baseVertex);
 extern "C" int Sa12Audit(void (*report)(const char*));
 extern "C" sa12::ShaderManager* Sa12Shaders();
 extern "C" void Sa12DrawStats(uint64_t* draws, uint64_t* pipelines, uint64_t* skipped, const char** lastError);
@@ -350,6 +351,39 @@ int main(int argc, char** argv)
         }
         Check(sm.Get("vertexlit_and_unlit_generic_ps30", 0, 0, true, sm3::Options{}) == sm.Get("vertexlit_and_unlit_generic_ps30", 0, 0, true, sm3::Options{}), "a combo is converted once");
         Check(!sm.Get("no_such_shader_ps20", 0, 0, true, sm3::Options{}), "a missing file gives no shader");
+        {
+            // a shader of an addon: no folder or pack read above has it, the game's file system does. It is asked as stock asks:
+            // the stage's own folder first, then fxc, each under MOD, BSP and THIRDPARTY.
+            static std::vector<uint8_t> addonFile;
+            static std::string asked;
+            static bool mountedLate = false;        // late_addon_shader_vs20 is there from then on
+            const std::wstring wroot(root.begin(), root.end());
+            sa12::Vpk pack;
+            const sa12::Vpk::Entry* shipped = pack.Open(wroot + L"\\garrysmod\\garrysmod_dir.vpk") ? pack.Find("shaders/fxc/screenspaceeffect_vs20.vcs") : nullptr;
+            if (shipped) pack.Read(*shipped, addonFile);
+            sa12::ShaderManager viaGame;
+            viaGame.gameFile = [](const char* path, const char* pathId, std::vector<uint8_t>& out)
+            {
+                asked += std::string(pathId) + ":" + path + " ";
+                const bool there = !strcmp(path, "shaders\\fxc\\addon_shader_vs20.vcs") || (mountedLate && !strcmp(path, "shaders\\fxc\\late_addon_shader_vs20.vcs"));
+                if (strcmp(pathId, "THIRDPARTY") || !there) return false;
+                out = addonFile;
+                return true;
+            };
+            viaGame.Open(wroot);
+            const sa12::Compiled* c = viaGame.Get("addon_shader_vs20", 0, 0, false, sm3::Options{});
+            const char* order = "MOD:shaders\\vsh\\addon_shader_vs20.vcs BSP:shaders\\vsh\\addon_shader_vs20.vcs THIRDPARTY:shaders\\vsh\\addon_shader_vs20.vcs "
+                                "MOD:shaders\\fxc\\addon_shader_vs20.vcs BSP:shaders\\fxc\\addon_shader_vs20.vcs THIRDPARTY:shaders\\fxc\\addon_shader_vs20.vcs ";
+            Check(!addonFile.empty() && c && !c->code.empty() && asked == order, "a shader file that only the game's file system has is found, asked for as stock asks", asked.c_str());
+            Check(!sm.Get("addon_shader_vs20", 0, 0, false, sm3::Options{}), "  and without a file system it is not there");
+            asked.clear();
+            Check(!viaGame.Get("vertexlit_and_unlit_generic_vs30", 0, 0, false, sm3::Options{}) && !asked.empty(), "with a file system the game's folder and packs are not read directly");
+            // the warm-up asks from an earlier session's record, before the addon's Lua has mounted its .gma; the draw asks after
+            Check(!viaGame.Get("late_addon_shader_vs20", 0, 0, false, sm3::Options{}, true), "a shader file asked for ahead of its addon's mount is not there yet");
+            mountedLate = true;
+            const sa12::Compiled* late = viaGame.Get("late_addon_shader_vs20", 0, 0, false, sm3::Options{});
+            Check(late && !late->code.empty(), "  and the draw that asks once it is mounted finds it");
+        }
         char d[80]; snprintf(d, sizeof d, "%llu converted in %llu ms, %llu failed", (unsigned long long)sm.compiled, (unsigned long long)sm.compileMs, (unsigned long long)sm.failed);
         Check(sm.failed == 0, "conversion", d);
     }
@@ -420,6 +454,57 @@ int main(int argc, char** argv)
             e.Open(wroot); e.SetCacheDir(dir);
             e.Get(t[0].file, 0, 0, t[0].pixel, o); e.Get(t[1].file, 0, 0, t[1].pixel, o);
             Check(e.compiled == 0 && e.diskHits == 2, "the recompiled combos are written back");
+        }
+        {
+            // the clean-up: a file no session had loaded for longer than CacheKeepDays when the cache was last in use goes, one loaded
+            // since stays, and nothing goes before the folder has recorded last uses for that long
+            sa12::ShaderManager p;
+            p.Open(wroot); p.SetCacheDir(dir);
+            const std::wstring used = p.CacheFile(t[0].file, 0, 0, t[0].pixel, o), unused = p.CacheFile(t[1].file, 0, 0, t[1].pixel, o);
+            const std::wstring marker = dir + L"\\last-use-times.since", unfinished = unused + L".1.2.tmp";
+            CopyFileW(unused.c_str(), unfinished.c_str(), FALSE);
+            auto age = [](const std::wstring& file, int days)
+            {
+                FILETIME now; GetSystemTimeAsFileTime(&now);
+                ULARGE_INTEGER at; at.LowPart = now.dwLowDateTime; at.HighPart = now.dwHighDateTime;
+                at.QuadPart -= uint64_t(days) * 864000000000ull;
+                const FILETIME then{ at.LowPart, at.HighPart };
+                HANDLE h = CreateFileW(file.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                SetFileTime(h, nullptr, nullptr, &then); CloseHandle(h);
+            };
+            auto exists = [](const std::wstring& file) { return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES; };
+            const int old = sa12::ShaderManager::CacheKeepDays + 10;
+            age(used, old); age(unused, old); age(unfinished, 2);
+            DeleteFileW(marker.c_str());
+            p.PruneCache();
+            Check(exists(marker) && exists(used) && exists(unused) && !exists(unfinished), "the first clean-up of a cache folder deletes only what a killed process left unfinished");
+            age(marker, old);
+            p.Get(t[0].file, 0, 0, t[0].pixel, o);
+            p.PruneCache();
+            Check(exists(used) && !exists(unused), "a cache file no session loaded for longer than the limit is deleted, one loaded today is kept");
+            p.Get(t[1].file, 0, 0, t[1].pixel, o);
+            Check(exists(unused) && p.compiled == 1, "  and the deleted one is compiled and written again when it is asked for");
+            // unused is measured against the cache's last use, not against today: the session that comes back to a cache after a
+            // long time finds all of it, whether the clean-up runs before or after that session has loaded from the cache
+            std::vector<std::wstring> all;
+            for (auto& x : t) all.push_back(p.CacheFile(x.file, 0, 0, x.pixel, o));
+            auto kept = [&] { size_t n = 0; for (auto& f : all) n += exists(f) ? 1 : 0; return n; };
+            const int longAgo = 100;
+            for (auto& f : all) age(f, longAgo);
+            age(marker, longAgo + 50);
+            sa12::ShaderManager back;
+            back.Open(wroot); back.SetCacheDir(dir);
+            back.PruneCache();
+            Check(kept() == all.size(), "a cache whose every file was last used 100 days ago loses nothing");
+            back.Get(t[1].file, 0, 0, t[1].pixel, o);
+            back.PruneCache();
+            Check(back.diskHits == 1 && kept() == all.size(), "  nor once the session has loaded a file of it");
+            for (auto& f : all) age(f, longAgo - 50);
+            age(all[0], longAgo);
+            sa12::ShaderManager later;
+            later.SetCacheDir(dir);
+            later.PruneCache();
+            Check(!exists(all[0]) && kept() == all.size() - 1, "a file last used 100 days ago in a cache used 50 days after that is deleted, the others stay");
         }
         {
             // background compiles: Pending() first, the shader once the pool has made it
@@ -905,6 +990,7 @@ int main(int argc, char** argv)
                         if (getenv("SA12_PASS_BENCH")) gpupasstest::PassCostBench(api, dev, opaque, blended, [&] { tri(4); });
                     }
                     RenderScaleTests(api, dev, [&] { tri(4); });
+                    MainViewSceneEndTests(api, dev, setup, [&] { tri(4); });
                     if (getenv("SA12_BENCH")) { SmoothingBench(api, dev); SceneEffectBench(api, dev); AntiAliasingBench(api, dev, [&] { tri(4); }); }
                     g_testSnap = keep;
                 }
@@ -996,6 +1082,27 @@ int main(int argc, char** argv)
                 }
 
                 MeshHeapTests(dev, fill, setup, counted);
+                {
+                    // a range of a large model: its vertices begin past the 65,536 entries of the vertex ID buffer, which the
+                    // shaders of this pass do not read
+                    const int before = 70000;
+                    IMesh* model = dev->CreateStaticMesh(g_testFormat, "large model", nullptr);
+                    model->SetPrimitiveType(MATERIAL_TRIANGLES);
+                    MeshDesc_t md; model->LockMesh(before + 4, 6, md);
+                    fill(md, 4, 0.0f);
+                    uint8_t* vertices = reinterpret_cast<uint8_t*>(md.m_pPosition);
+                    memcpy(vertices + size_t(before) * md.m_ActualVertexSize, vertices, size_t(4) * md.m_ActualVertexSize);
+                    memset(vertices, 0, size_t(before) * md.m_ActualVertexSize);
+                    static const unsigned short corners[6] = { 0, 2, 1, 1, 2, 3 };
+                    for (int i = 0; i < 6; i++) md.m_pIndices[i] = corners[i];
+                    model->UnlockMesh(before + 4, 6, md);
+                    Sa12SetMeshBaseVertex(model, before);
+                    setup();
+                    const int px = counted([&] { model->Draw(0, 6); });
+                    dev->DestroyStaticMesh(model);
+                    snprintf(d, sizeof d, "%d pixels (10000 expected)", px);
+                    Check(px >= 9900 && px <= 10100, "a model's range that begins past vertex 65,536 is drawn", d);
+                }
                 if (getenv("SA12_BENCH")) MeshHeapBench(dev, fill, setup);
 
                 // a command buffer with every command the shaders emit

@@ -413,9 +413,16 @@ void gmod_pace_end(global_State *g, int cycleend)
 
 lua_State *gmod_gcoff_L;
 
+LUA_API lua_State *gmod_mainthread(lua_State *L)
+{
+  return mainthread(G(L));
+}
+
+/* Kept as the state's main thread, which gmod_gcoff_ready and lua_close compare
+** with. A coroutine given here may be collected while the pointer is in use. */
 LUA_API void gmod_gcoff_state(lua_State *L)
 {
-  gmod_gcoff_L = L;
+  gmod_gcoff_L = L ? mainthread(G(L)) : NULL;
 }
 
 LUA_API lua_State *gmod_gcoff_getstate(void)
@@ -524,6 +531,13 @@ int gmod_jitcov = GMOD_JC_ALL;
 LUA_API void gmod_set_jitcov(int mask)
 {
   gmod_jitcov = mask & GMOD_JC_ALL;
+}
+
+GmodTypeCheckFn gmod_typecheck;
+
+LUA_API void gmod_set_typecheck(GmodTypeCheckFn fn)
+{
+  gmod_typecheck = fn;
 }
 
 LUA_API void gmod_jitstate(lua_State *L, GmodJitState *s)

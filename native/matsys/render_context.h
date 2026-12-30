@@ -384,10 +384,11 @@ private:
     ToneMapping* toneMapping_;
 
     int renderDepth_ = 0;
-    ITexture* localCubemap_ = nullptr;
+    void* currentProxy_ = nullptr;   // the proxy data of the last Bind (GetCurrentProxy)
+    void holdTexture(ITexture*& held, ITexture* texture);
+    ITexture* localCubemap_ = nullptr;   // one reference held
     // The loading screen the device may draw on its own while the game thread is busy (EnableNonInteractiveMode): the picture
     // it shows for each mode, and the animated texture it draws over it with its place on the screen. One reference each.
-    void holdTexture(ITexture*& held, ITexture* texture);
     ITexture* nonInteractiveBuffers_[MATERIAL_NON_INTERACTIVE_MODE_COUNT] = {};
     ITexture* pacifier_ = nullptr;
     float pacifierX_ = 0.0f, pacifierY_ = 0.0f, pacifierSize_ = 0.0f;

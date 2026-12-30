@@ -18,6 +18,9 @@ public:
     // from any thread (material load jobs make them while the shader initialises); the other calls come from the thread that draws or records.
     virtual ITexture* load(const char* name, const char* textureGroup, int creationFlags) = 0;
     virtual ITexture* loadCubeMap(const char* name, int creationFlags) = 0;
+    // As load, without a reference for the caller, as stock's FindTexture hands a texture out (0x1BE00): whoever keeps it takes
+    // its own, and one nobody took stays loaded until the unused textures are removed. Game thread.
+    virtual ITexture* find(const char* name, const char* textureGroup, int creationFlags) { return load(name, textureGroup, creationFlags); }
     // As these, for a texture that may turn out not to be wanted: only its file is read.
     virtual ITexture* readAhead(const char* name, const char* textureGroup, bool cubemap) { return cubemap ? loadCubeMap(name, 0) : load(name, textureGroup, 0); }
     // Blocks until the texture's header (size, format, flags) is read; false for a missing or broken file. Any thread.

@@ -262,6 +262,7 @@ bool TextureSystem::createRenderTargetResources(Texture& texture, int width, int
     props.flags = targetFlagsOf(desc);
     props.mips = 1;
     texture.frames_.clear();
+    texture.wholeUploaded_ = false;
     texture.depth_.reset();
 
     if (desc.depth == RenderTargetDepth::Only || IsDepthFormat(desc.format)) {   // the texture is itself a depth buffer
@@ -332,8 +333,10 @@ Texture* TextureSystem::createRenderTarget(std::string_view name, std::string_vi
         if (config_.warn) config_.warn("Tried to create a render target, but a non RT texture with same name (%s) already exists!\n", std::string(name).c_str());
         return nullptr;
     }
-    Texture* held = use == RenderTargetUse::Make ? nullptr : loadFile(name, group);   // the one held, with a reference more
-    if (use == RenderTargetUse::Empty) {
+    // The one held, with a reference more. Null also when a load on another thread has read the name anew since the look above: the
+    // target is then made as for a name nobody has.
+    Texture* held = use == RenderTargetUse::Make ? nullptr : holdLoaded(name);
+    if (held && use == RenderTargetUse::Empty) {
         TextureFront::of(*this, held)->Download(nullptr, 0);
         return held;
     }

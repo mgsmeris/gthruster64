@@ -83,6 +83,7 @@ using ManagerFn = void(__fastcall*)(unsigned char* manager);
 struct Report
 {
     int props = 0, kept = 0, lit = 0;
+    int unlit = 0;   // the engine's function lit nothing: the model's mesh data was not in the model cache
     bool sharedInputsChanged = false;
     double hashMs = 0, recomputeMs = 0;
 };
@@ -276,8 +277,8 @@ inline void __fastcall Recompute(unsigned char* manager)
             report.kept++;
             continue;
         }
-        Call<uint64_t>(render, SlotRecomputeOne, instance);
-        report.lit++;
+        if (Call<bool>(render, SlotRecomputeOne, instance)) report.lit++;
+        else report.unlit++;
     }
     report.recomputeMs = MsSince(start);
     if (g_onRecomputed) g_onRecomputed(report);

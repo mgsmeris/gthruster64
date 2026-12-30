@@ -17,5 +17,7 @@ if errorlevel 1 (
   echo gen-tested-builds.cmd: could not hash the game files
   exit /b 1
 )
-fc /b obj\tested_builds.inc tested-builds\tested_builds.inc >nul 2>&1 || copy /y obj\tested_builds.inc tested-builds\tested_builds.inc >nul
+fc /b obj\tested_builds.inc tested-builds\tested_builds.inc >nul 2>&1 && exit /b 0
+echo gen-tested-builds.cmd: another build of the game than last time: tested-builds\tested_builds.inc changed
+copy /y obj\tested_builds.inc tested-builds\tested_builds.inc >nul || exit /b 1
 exit /b 0

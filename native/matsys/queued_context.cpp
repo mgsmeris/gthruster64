@@ -554,7 +554,7 @@ ITexture* QueuedRenderContext::GetLocalCubemap() { return localCubemap_ ? localC
 void QueuedRenderContext::BindLightmapTexture(ITexture*) { unsupported("BindLightmapTexture"); }
 IMaterial* QueuedRenderContext::GetCurrentMaterial() { return currentMaterial_; }
 int QueuedRenderContext::GetCurrentNumBones() const { return numBones_; }
-void* QueuedRenderContext::GetCurrentProxy() { G64_UNIMPLEMENTED(); return nullptr; }
+void* QueuedRenderContext::GetCurrentProxy() { return lastProxyData_; }
 void QueuedRenderContext::SetNumBoneWeights(int numBones) {
     numBones_ = numBones;
     recordState(&RenderContext::SetNumBoneWeights, numBones);

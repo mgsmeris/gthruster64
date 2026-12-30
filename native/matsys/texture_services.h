@@ -31,6 +31,7 @@ public:
 
     // A missing or broken file gives a texture that draws as the error stand-in (never null).
     ITexture* load(const char* name, const char* textureGroup, int creationFlags) override;
+    ITexture* find(const char* name, const char* textureGroup, int creationFlags) override;
     ITexture* loadCubeMap(const char* name, int creationFlags) override;
     ITexture* readAhead(const char* name, const char* textureGroup, bool cubemap) override;
     bool awaitHeader(ITexture* texture) override;
@@ -53,8 +54,10 @@ public:
     // The filtering of every mipped texture, from now on and of the handles made so far. With the render thread idle.
     void setFiltering(const TextureFiltering& filtering);
 
-    // Deletes the shader API handles of textures that only this object still references, and drops that reference.
+    // Deletes the shader API handles of the textures nobody holds, or of those that were removed (Texture::removed) and wait for
+    // their handles to go. On the thread that binds, or with it idle.
     void releaseUnusedHandles();
+    void releaseRemovedHandles();
     size_t textureCount() const { return bindings_.size(); }
     // Imports and retargets made so far (the second counts streaming steps and stand-in swaps).
     uint64_t imports() const { return imports_; }
@@ -89,6 +92,7 @@ private:
     void noteDrawn(g64tex::Texture& source, uint32_t frameKey);
     ShaderApiTextureHandle bindNullTarget(g64tex::Texture& source, uint32_t version);
     void releaseBindings(g64tex::Texture& texture, FrameBindings& frames);
+    void releaseHandlesWhere(bool (*gone)(const g64tex::Texture& texture));
     bool importView(g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     bool retargetView(const g64tex::Texture& texture, const g64tex::TextureView& view, Binding& binding);
     void applySampler(const g64tex::Texture& texture, const Binding& binding) const;

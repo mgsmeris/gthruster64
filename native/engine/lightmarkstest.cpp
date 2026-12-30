@@ -4,7 +4,9 @@
 // The engine's R_PushDlights and the same function with the walk replaced run from the same state: light bits, light frames and
 // flags of every surface must come out the same, also from one frame to the next, with NaNs, lights exactly on planes, reaches
 // from nothing to everything, and leaves with displacements. The numbers of newly marked surfaces must be the same too.
-// Then: maps the copy has to refuse, a new map in the memory of the old one, a copy that has gone stale, and the patches.
+// The world is published as the game leaves it, without a count of the leaves' displacement list.
+// Then: a light in every displacement, maps the copy has to refuse, a new map in the memory of the old one, a copy that has
+// gone stale, and the patches.
 // "bench" also times both.
 #include "lightmarks.h"
 
@@ -121,6 +123,7 @@ public:
     int Leaves() const { return static_cast<int>(leaves_.size() / lightmarks::leaf::Size); }
     int DisplacedLeaves() const { return displacedLeaves_; }
     std::vector<Displacement>& Displacements() { return displacements_; }
+    std::vector<uint16_t>& LeafDisplacements() { return leafDisplacements_; }
     bsp::PlaneRecord& PlaneAt(int i) { return planes_[static_cast<size_t>(i)]; }
     int Planes() const { return static_cast<int>(planes_.size()); }
     char* Surface(int i) { return surfaces_.data() + static_cast<size_t>(i) * lightmarks::surface::Size; }
@@ -273,8 +276,7 @@ private:
         At<char**>(world_, w::MarkSurfaces) = markSurfaces_.data();
         At<int>(world_, w::DisplacementCount) = static_cast<int>(displacements_.size());
         At<void**>(world_, w::DisplacementList) = displacementList_;
-        At<int>(world_, w::ReferenceCount) = static_cast<int>(leafDisplacements_.size());
-        At<uint16_t*>(world_, w::References) = leafDisplacements_.data();
+        At<uint16_t*>(world_, w::References) = leafDisplacements_.data();   // the count beside it stays 0, as the engine leaves it
     }
 
     std::vector<char> file_, texinfos_, surfaces_, lighting_, nodes_, leaves_;
@@ -345,7 +347,10 @@ void PushRewritten()
 {
     const char* const why = lightmarks::Install(g_image);
     Check(!why, why ? why : "");
-    lightmarks::g_untilCheck = std::numeric_limits<uint32_t>::max();   // the engine's walk would hide what ours leaves out
+    // No walk is compared: the engine's walk would hide what ours leaves out.
+    lightmarks::TakeWorld(At<char*>(g_en, lightmarks::RvaWorld));
+    lightmarks::g_firstChecks = 0;
+    lightmarks::g_untilCheck = std::numeric_limits<uint32_t>::max();
     PushLights();
     Check(!lightmarks::Remove(), "the patches come out");
 }
@@ -431,6 +436,37 @@ void TestCounts(World& world, int lights)
     Check(!differences, "every light marks as many new surfaces as with the engine's walk");
 }
 
+// A light in the middle of every displacement. The engine's walk must mark displacements at all, or the comparison says nothing.
+void TestDisplacements(World& world)
+{
+    namespace lm = lightmarks;
+    lm::WorldWalk walk;
+    const char* const refused = walk.Build(g_en, world.Data());
+    Check(!refused, refused ? refused : "");
+    const auto shippedWalk = reinterpret_cast<lm::WalkFn*>(g_image + lm::WalkNodes.rva);
+    constexpr uint32_t Bit = 1;
+    int frame = 700000, differences = 0, reached = 0;
+    for (const Displacement& bent : world.Displacements())
+    {
+        DynamicLight light = {};
+        for (int axis = 0; axis < 3; axis++) light.origin[axis] = (bent.minimum[axis] + bent.maximum[axis]) / 2;
+        light.radius = 100.0f;
+        char* const at = reinterpret_cast<char*>(&light);
+        SetFrame(++frame);
+        const World::State before = world.Save();
+        const int expected = shippedWalk(at, Bit, world.Root());
+        const World::State after = world.Save();
+        const size_t surface = static_cast<size_t>(bent.surface - world.Surface(0)) / lm::surface::Size;
+        const char* const record = after.lighting.data() + surface * lm::lighting::Size;
+        reached += At<int>(record, lm::lighting::LightFrame) == frame && (At<uint32_t>(record, lm::lighting::LightBits) & Bit) != 0;
+        world.Restore(before);
+        differences += walk.Mark(at, Bit, frame) != expected || world.Save() != after;
+    }
+    Check(reached > 0, "the engine's walk marks displacements");
+    Check(!differences, "a light in a displacement marks what the engine's walk marks");
+    std::printf("  %d of %zu displacements marked by a light in their middle\n", reached, world.Displacements().size());
+}
+
 void TestRefusals(World& world)
 {
     namespace lm = lightmarks;
@@ -455,7 +491,13 @@ void TestRefusals(World& world)
     Displacement& bent = world.Displacements().front();
     refuses(bent.vtable, g_en, "a displacement of another class is refused");
     refuses(bent.surface, world.Root(), "a displacement on a surface outside the map is refused");
-    refuses(At<int>(world.Data(), lm::world::ReferenceCount), 0, "a leaf with too many displacements is refused");
+    int displaced = 0;
+    while (!At<uint16_t>(world.Leaf(displaced), lm::leaf::ReferenceCount)) displaced++;
+    uint16_t& firstReference = At<uint16_t>(world.Leaf(displaced), lm::leaf::FirstReference);
+    const size_t listed = At<uint16_t>(world.Leaf(displaced), lm::leaf::ReferenceCount);
+    refuses(firstReference, world.LeafDisplacements().size() + 1 - listed, "a leaf whose displacements end one behind the list is refused");
+    refuses(world.LeafDisplacements()[firstReference], world.Displacements().size(), "a leaf with a displacement outside the map is refused");
+    refuses(At<uint16_t*>(world.Data(), lm::world::References), nullptr, "leaves with displacements and no list of them are refused");
     Check(!walk.Build(g_en, world.Data()) && walk.Usable(), "the repaired map is taken");
 }
 
@@ -485,7 +527,9 @@ void TestUse(World& world)
         PushLights();
     }
     Check(lm::g_report.walks == LightCount * Frames && lm::g_report.standing == LightCount / 2 * (Frames - 1), "walks and lights that stand still are counted");
-    Check(lm::g_report.checked == LightCount * Frames / lm::CheckInterval && !lm::g_differs, "the engine's walk finds nothing left to mark, nor ours after it");
+    Check(lm::g_report.checked == lm::FirstChecks + (LightCount * Frames - lm::FirstChecks) / lm::CheckInterval,
+          "the first walks over the new copy are compared with the engine's, then one in 61");
+    Check(!lm::g_differs, "the engine's walk finds nothing left to mark, nor ours after it");
 
     // Another map in the same memory. The fake loads stand in for the engine's behind the replaced calls.
     static World* loaded;
@@ -505,6 +549,8 @@ void TestUse(World& world)
     lm::LoadMap(nullptr, model);
     Check(lm::LoadMapDisplacements(model, false), "the result of the load is passed on");
     Check(lm::g_walk.MadeFrom(world.Data()) && !lm::g_refused && !lm::g_reachKnown, "the new map is copied when it is loaded");
+    Check(lm::g_firstChecks == lm::FirstChecks, "and its first walks will be compared");
+    lm::g_firstChecks = 0;
     lm::g_untilCheck = std::numeric_limits<uint32_t>::max();
     const World::State before = world.Save();
     SetFrame(300000);
@@ -592,6 +638,7 @@ void Bench(World& world)
                         Check(!lm::Install(g_image), "installed");
                         lm::g_untilCheck = lm::CheckInterval;
                         lm::TakeWorld(world.Data());   // as after a load
+                        lm::g_firstChecks = 0;         // the time is that of a copy in use
                     }
                     SetFrame(frame++);
                     if (cold) emptyCaches();
@@ -629,10 +676,12 @@ int main(int argc, char** argv)
         World world;
         if (!world.Load(std::string(MapFolder) + map + ".bsp")) { Check(false, "the map can be read"); continue; }
         std::printf("%s: %d surfaces, %d leaves, %d of them with displacements\n", map, world.Surfaces(), world.Leaves(), world.DisplacedLeaves());
+        if (!world.DisplacedLeaves()) { Check(false, "the map has displacements in its leaves"); continue; }
         Poke(lightmarks::RvaWorld, world.Data());
         if (bench) { Bench(world); continue; }
         TestFrames(world, 1500);
         TestCounts(world, 3000);
+        TestDisplacements(world);
         TestRefusals(world);
         TestUse(world);
     }

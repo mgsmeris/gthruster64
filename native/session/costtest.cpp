@@ -1,28 +1,28 @@
 // What recording a session costs, all of it at once and without the game:
 //   costtest.exe <empty folder> [seconds per round] [steps of the script per call] [1: a table in every step]
-// A game thread with frames of about 3 ms (900 profiler scopes, 150 calls into a real script on the new VM) and a render thread beside
-// it do the same work with and without the recording, in turns. While it is on, everything runs that runs in the game: the profiler's
-// notes and their worker, the session recorder with its sampler and the module's way of reading a stack, the Lua cost recorder, the
-// render thread's record per Present. One frame in a hundred takes three times as long, so that its scopes, stacks and Lua rows are
-// taken too.
+// A game thread with frames of about 3 ms (900 profiler scopes, 150 calls into a real script on the new VM, which calls a C function
+// some 2,000 times a frame) and a render thread beside it do the same work with and without the recording, in turns. While it is
+// on, everything runs that runs in the game: the profiler's notes and their worker, the session recorder with its sampler and the
+// module's way of reading a stack, the Lua cost recorder, the render thread's record per Present. One frame in a hundred takes three
+// times as long, so that its scopes, stacks and Lua rows are taken too.
 //
 // Compared are the processor cycles of the two threads themselves, which other programs do not add to, plus the time the game thread
-// was held for its stack (the unwinding of the copy counted in, which holds it no longer: too much rather than too little). Not in it: reading the engine's figures (EngineProbe), which needs the engine.
+// stood still for its stacks, measured around each stop. Not in it: reading the engine's figures (EngineProbe), which needs the engine.
 #include <windows.h>
 #include <intrin.h>
 #include <atomic>
 #include <cstdio>
-#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 #include "../luacost.h"
 #include "../luavm.h"
+#include "../obj/luajit/src/lj_gmodapi.h"
 #include "../render/present_records.h"
-#include "../stackcopy.h"
 #include "../vprofrec.h"
 #include "frametree.h"
 #include "recorder.h"
+#include "stop.h"
 
 namespace
 {
@@ -30,8 +30,10 @@ constexpr int ScopesPerFrame = 900, LuaCallsPerFrame = 150, SlowEvery = 100, Slo
 enum class Parts { None, AllButLua, All };
 constexpr double FrameMs = 3, RenderMs = 2.5;
 // The middle round's cost of everything above, the Lua cost recorder included, in % of the game thread's 3 ms frame, 1.2 ms of which
-// are Lua. It is 1.7 to 2.4 %, 0.1 to 1.0 of them for the Lua cost recorder; over the limit something became more expensive.
-constexpr double MostOnGameThread = 3, MostOnRenderThread = 1;
+// are Lua. With a script that called no C function it was 1.7 to 2.4 %, 0.1 to 1.0 of them for the Lua cost recorder; every call of
+// a C function adds a few instructions on its way. The limit is about twice that: it leaves room for those calls and for another
+// processor, and over it something became much more expensive.
+constexpr double MostOnGameThread = 5, MostOnRenderThread = 1;
 
 double g_ticksPerMs;
 lua_State* g_client;
@@ -80,15 +82,36 @@ uint64_t CyclesOf(HANDLE thread)
 }
 
 // A table in every hundredth step: some 200 KB a frame. With one in every step the Lua cost recorder costs several times as much.
+// A call of a C function in every hundredth step as well, some 2,000 a frame: while the recorder is on, each goes through its
+// own way into C functions, which is part of what it costs.
 constexpr char Script[] = R"(
 local every = ...
 local t = {}
+local small = Small
 local function item(i) t[i % 32] = i % every == 0 and { i, i * 2 } or i return #t end
-function Hook(n) local s = 0 for i = 1, n do s = s + item(i) end return s end
+function Hook(n) local s = 0 for i = 1, n do s = s + item(i) if i % 100 == 0 then s = s + small(i) end end return s end
 )";
+int Small(lua_State* L)
+{
+    lua_pushinteger(L, lua_tointeger(L, 1) & 7);
+    return 1;
+}
+// The function is fetched as the engine fetches the ones it calls: by name or with the name on the stack, and while the recorder
+// is on through what it lays over those two.
 __declspec(noinline) void CallHook(bool recorded)
 {
-    lua_getglobal(g_client, "Hook");
+    static uint32_t calls = 0;
+    if (++calls & 1)
+    {
+        if (recorded) gmod_cost_getfield(g_client, LUA_GLOBALSINDEX, "Hook");
+        else lua_getfield(g_client, LUA_GLOBALSINDEX, "Hook");
+    }
+    else
+    {
+        lua_pushstring(g_client, "Hook");
+        if (recorded) gmod_cost_rawget(g_client, LUA_GLOBALSINDEX);
+        else lua_rawget(g_client, LUA_GLOBALSINDEX);
+    }
     lua_pushinteger(g_client, g_itemsPerCall);
     if (recorded) luacost::Pcall(g_client, 1, 0, 0, _AddressOfReturnAddress());
     else lua_pcall(g_client, 1, 0, 0);
@@ -125,10 +148,10 @@ void PlayFrame(uint32_t number, Parts parts, uint64_t stepsPerScope)
 
 struct Cost { double game, render, gameHeld; uint32_t frames, presents; };
 
-int StackOf(void* thread, uint64_t* out, int capacity)
+int StackOf(void* thread, uint64_t* out, int capacity, uint64_t* stoppedTicks)
 {
-    static const auto copy = std::make_unique<StackCopy>();
-    return SampleThreadStack(thread, *copy, reinterpret_cast<DWORD64*>(out), capacity);
+    static session::StoppedStack stack;
+    return stack.Take(thread, reinterpret_cast<DWORD64*>(out), capacity, *stoppedTicks);
 }
 void Quiet(const char*, ...) {}
 
@@ -214,6 +237,7 @@ int wmain(int argc, wchar_t** argv)
     g_ticksPerMs = MeasureTicksPerMs();
     g_client = luaL_newstate();
     luaL_openlibs(g_client);
+    lua_register(g_client, "Small", Small);
     if (luaL_loadbuffer(g_client, Script, sizeof Script - 1, "@addons/cost/lua/cost.lua")) { printf("FAIL: the script does not load\n"); return 1; }
     lua_pushinteger(g_client, stepsPerTable);
     if (lua_pcall(g_client, 1, 0, 0)) { printf("FAIL: the script does not run\n"); return 1; }

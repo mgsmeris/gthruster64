@@ -86,6 +86,9 @@ enum {
   GMOD_JE_STITCH,	/* Trace ended to stitch around a C/fast function call.
 			** aux = 1: called as a metamethod (gmod_jitcov). */
   GMOD_JE_CSTOP,	/* Trace ended at a C/fast function call without stitching. */
+  GMOD_JE_TYPECHECK,	/* A call to a type check of the game was recorded as its
+			** result (gmod_set_typecheck). reason = the LUA_T* it
+			** tests for, aux = the result. */
   GMOD_JE__MAX
 };
 /* reason of GMOD_JE_CSTOP: why the call could not be stitched. */
@@ -119,6 +122,22 @@ enum {
   GMOD_JC_ALL = 7
 };
 LUA_API void gmod_set_jitcov(int mask);
+/* The game's type checks (isstring, isnumber, istable, isfunction, isbool) in
+** compiled code: a call to one is recorded as its result (lj_ffrecord.c,
+** recff_gmod_typecheck). The VM asks fn, on the thread that records a trace,
+** whether the C function f called on thread L is one; non-zero says yes and
+** fills tc. Such a function stores the calling thread in *state, pushes
+** lua_type(L, 1) == type as seen by the interface *iface, returns 1, and has
+** no other effect and no error. Null (the default): every call is made.
+** Before any Lua state is made. */
+typedef struct GmodTypeCheck {
+  int type;		/* LUA_TBOOLEAN, _TNUMBER, _TSTRING, _TTABLE or _TFUNCTION. */
+  void **iface;		/* Where the function's DLL keeps its Lua interface. */
+  void *base;		/* The interface of L's state: what *iface must hold. */
+  lua_State **state;	/* Where that interface keeps the thread it works on. */
+} GmodTypeCheck;
+typedef int (*GmodTypeCheckFn)(lua_State *L, lua_CFunction f, GmodTypeCheck *tc);
+LUA_API void gmod_set_typecheck(GmodTypeCheckFn fn);
 /* pairs() over string keys in the stock VM's order (lj_gmod.h); on by default.
 ** Before any Lua state is made. */
 LUA_API void gmod_set_pairsorder(int on);
@@ -133,7 +152,8 @@ LUA_API void gmod_gcframe(void);
 
 /* Marking and sweeping from a worker thread, with the pacing on (gcworker.h).
 ** The caller keeps the game thread out of the state while the worker has it:
-**   gmod_gcoff_state     game thread: the state to work on; lua_close clears it.
+**   gmod_gcoff_state     game thread: the state to work on, given by any of its
+**                        threads and kept as its main thread; lua_close clears it.
 **   gmod_gcoff_getstate  game thread.
 **   gmod_gcoff_ready     game thread: 1 if it is outside all Lua calls, hooks,
 **                        finalizers and traces, and there is work.
@@ -145,6 +165,9 @@ LUA_API void gmod_gcoff_state(lua_State *L);
 LUA_API lua_State *gmod_gcoff_getstate(void);
 LUA_API int gmod_gcoff_ready(lua_State *L);
 LUA_API int gmod_gcoff_step(lua_State *L);
+
+/* The main thread of the state that L, a thread or coroutine, belongs to. */
+LUA_API lua_State *gmod_mainthread(lua_State *L);
 
 /* weak: also walk the weak-table list (complete at the end of atomic). */
 LUA_API void gmod_gcstate(lua_State *L, GmodGcState *s, int weak);

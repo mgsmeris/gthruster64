@@ -92,6 +92,9 @@ public:
     void keepTexture();
     // Drops what the var holds references on without touching it: the teardown, where it may be gone already.
     void forgetKept() { keepsTexture_ = keepsMaterial_ = false; }
+    // Gives back the references the var holds on its texture or material, as its end does. What is left to do at its end is to
+    // free its memory, which any thread may do.
+    void dropKept();
     const char* GetName() const override { return name_ ? name_->c_str() : ""; }
     uint16_t GetNameAsSymbol() const override { return m_nameSymbol; }
     // The write of SetFloatValue and SetVecValue without the report to the owner; false when the value was there already.
@@ -133,7 +136,6 @@ private:
     void releaseString();
     void storeString(const char* text);
     void changed();
-    void dropKept();
     IMaterialInternal* owner() const { return isCopy_ ? nullptr : owner_; }
 
     std::shared_ptr<const std::string> name_;   // never changes: copies of the var on other threads read it too

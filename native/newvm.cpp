@@ -63,6 +63,7 @@ extern "C" bool NewVmElsewhere(HMODULE lua) { return luavm::SwappedElsewhere(lua
 extern "C" void NewVmPcallHook(bool on) { g_pre = on; }
 extern "C" int NewVmHookFlags(lua_State* L) { return gmod_hookflags(L); }
 extern "C" const char* NewVmVersion() { return LUAJIT_VERSION; }
+extern "C" lua_State* NewVmMainThread(lua_State* L) { return gmod_mainthread(L); }
 
 // ---- Step 5: the module's GC and JIT reports, read from the VM itself (newvm.h) ----
 #include "newvm.h"
@@ -100,6 +101,7 @@ extern "C" int NewVmGcOffReady(lua_State* L) { return gmod_gcoff_ready(L); }
 extern "C" int NewVmGcOffStep(lua_State* L) { return gmod_gcoff_step(L); }
 extern "C" void NewVmPairsOrder(bool on) { gmod_set_pairsorder(on); }
 extern "C" void NewVmJitCov(bool on) { gmod_set_jitcov(on ? GMOD_JC_ALL : 0); }
+extern "C" void NewVmTypeChecks(bool on) { gmod_set_typecheck(on ? luavm::TypeCheck : nullptr); }
 
 static NvJitCounts g_jc;   // game thread (the recorder runs there)
 static_assert(GMOD_CSTOP__MAX <= 4, "C stop reasons");
@@ -111,6 +113,7 @@ static void OnJitEvent(const GmodJitEvent* e)
     case GMOD_JE_ABORT: g_jc.aborts++; break;
     case GMOD_JE_STITCH: g_jc.stitches++; if (e->aux) g_jc.stitchesMm++; break;
     case GMOD_JE_CSTOP: if (e->reason >= 0 && e->reason < GMOD_CSTOP__MAX) g_jc.cstops[e->reason]++; break;
+    case GMOD_JE_TYPECHECK: g_jc.typeChecks++; break;
     }
 }
 extern "C" void NewVmJitEvents(bool on) { gmod_set_jitevent(on ? OnJitEvent : nullptr); }

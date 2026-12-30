@@ -627,7 +627,8 @@ struct AnyShaderCatalog final : ShaderCatalog {
     }
 };
 
-void testCorpus() {
+// False when the game's files were not found: nothing was compared.
+bool testCorpus() {
     VpkSource source;
     std::vector<std::pair<std::shared_ptr<g64fs::VpkArchive>, std::vector<std::string>>> sets;
     const std::string root = kGameRoot;
@@ -662,7 +663,7 @@ void testCorpus() {
     std::printf("corpus: %zu .vmt in VPKs, %zu loose\n", total, looseNames.size());
     if (total + looseNames.size() == 0) {
         std::printf("corpus: no game files found, skipped\n");
-        return;
+        return false;
     }
 
     // Read every file once, parse it, keep statistics.
@@ -732,6 +733,7 @@ void testCorpus() {
                 loaded, errorMaterials, vars, WarnCount() - warnsBefore,
                 nanosSince(loadStart) / 1000.0 / std::max<size_t>(1, names.size()));
     CHECK(loaded > 0 && dict.stats().loads == dict.count() - 1);
+    return true;
 }
 
 // ------------------------------------------------------------------------------------------------ loader pause
@@ -804,8 +806,10 @@ void testLoaderPause() {
 
 }   // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    bool noGame = false;
+    for (int i = 1; i < argc; ++i) noGame |= std::strcmp(argv[i], "--no-game") == 0;
     testNames();
     testParser();
     testVars();
@@ -813,7 +817,13 @@ int main() {
     testFirstFade();
     varblocktest::run(&check);
     testLoaderPause();
-    testCorpus();
+    // A run without the game's files must not pass for a full one, unless the caller asked for it.
+    constexpr int kExitSkipped = 3;
+    const bool corpusRead = !noGame && testCorpus();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
-    return g_failed;
+    if (noGame) std::printf("corpus: left out as asked, skipped\n");
+    if (g_failed) return 1;
+    if (corpusRead || noGame) return 0;
+    std::printf("the game's .vmt files were not read: exit code %d\n", kExitSkipped);
+    return kExitSkipped;
 }

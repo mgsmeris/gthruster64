@@ -54,8 +54,12 @@ void Graph::Start()
 {
     started_ = true;
     unfinished_.store(static_cast<uint32_t>(nodes_.size()), std::memory_order_release);
+    // The nodes without a dependency are listed before the first of them is made ready. A node that finishes releases
+    // those after it itself, and one of them found here with nothing left to wait for would be made ready a second time.
+    std::vector<Node*> roots;
     for (auto& n : nodes_)
-        if (n->waiting.load(std::memory_order_relaxed) == 0) Ready(*n);
+        if (n->waiting.load(std::memory_order_relaxed) == 0) roots.push_back(n.get());
+    for (Node* root : roots) Ready(*root);
 }
 
 void Graph::Ready(Node& n)

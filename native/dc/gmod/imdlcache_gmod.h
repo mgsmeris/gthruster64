@@ -14,7 +14,7 @@ namespace g64dc {
 constexpr const char* kMdlCacheName = "MDLCache004";
 constexpr const char* kStudioDataCacheName = "VStudioDataCache005";
 constexpr const char* kDataCacheName = "VDataCache003";
-constexpr const char* kExtensionName = "G64DataCache002";   // ours: prefetch and statistics, phase 4
+constexpr const char* kExtensionName = "G64DataCache003";   // ours: file sizes and load states for our studio renderer, statistics
 
 constexpr int kMdlCacheSlotCount = 46;
 constexpr int kStudioDataCacheSlotCount = 7;

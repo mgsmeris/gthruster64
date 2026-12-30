@@ -116,11 +116,16 @@ inline int UnwindStackCopy(StackCopy& copy, DWORD64* out, int capacity)
     return UnwindWithin(ctx, mine, mine + copy.count * 8, out, capacity);
 }
 
-// Suspends `thread` for the copy only, then unwinds the copy.
+// Suspends `thread` for the copy only, then unwinds the copy. The calling thread has the highest priority of its class from
+// before the suspension until after the resumption, so no other thread of the game takes its core while that thread stands still.
 inline int SampleThreadStack(HANDLE thread, StackCopy& copy, DWORD64* out, int capacity)
 {
-    if (SuspendThread(thread) == DWORD(-1)) return 0;
-    const bool copied = CopySuspendedStack(thread, copy);
-    ResumeThread(thread);
+    const HANDLE self = GetCurrentThread();
+    const int priority = GetThreadPriority(self);
+    SetThreadPriority(self, THREAD_PRIORITY_TIME_CRITICAL);
+    const bool suspended = SuspendThread(thread) != DWORD(-1);
+    const bool copied = suspended && CopySuspendedStack(thread, copy);
+    if (suspended) ResumeThread(thread);
+    SetThreadPriority(self, priority);
     return copied ? UnwindStackCopy(copy, out, capacity) : 0;
 }

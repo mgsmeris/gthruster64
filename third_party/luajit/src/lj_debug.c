@@ -18,6 +18,7 @@
 #if LJ_HASJIT
 #include "lj_jit.h"
 #endif
+#include "lj_gmod.h"
 
 /* -- Frames -------------------------------------------------------------- */
 
@@ -696,7 +697,13 @@ LUALIB_API void luaL_traceback (lua_State *L, lua_State *L1, const char *msg,
       if (*ar.what == 'm') {
 	lua_pushliteral(L, " in main chunk");
       } else if (*ar.what == 'C') {
+#if LUAJIT_GMOD
+	/* gthruster64: stock 1BA07 gives where the closure keeps the function,
+	** masked (lj_gmod.h), not the function's address. */
+	lua_pushfstring(L, " at %p", (void *)((uintptr_t)&fn->c.f | GMOD_PTRMASK));
+#else
 	lua_pushfstring(L, " at %p", fn->c.f);
+#endif
       } else {
 	lua_pushfstring(L, " in function <%s:%d>",
 			ar.short_src, ar.linedefined);

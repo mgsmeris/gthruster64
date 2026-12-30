@@ -106,6 +106,7 @@ void compareLanguage(const SubsystemContext& context) {
 
     context.stockApi.callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
     context.oursApi.callMain<bool>(slot::RemoveSearchPath, folder.string().c_str(), "GAME");
+    closeCachedFolders();
     std::error_code ignored;
     fs::remove_all(folder, ignored);
 }

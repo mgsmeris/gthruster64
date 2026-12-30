@@ -73,7 +73,8 @@ void* g_colourCacheVtable[32];
 FakeObject g_colourCache = { g_colourCacheVtable };
 
 std::vector<int> g_lit;
-uint64_t RecomputeOne(void*, uint16_t instance) { g_lit.push_back(instance); return 1; }
+int g_withoutMesh = -1;   // the engine's function answers false for this instance, as it does without mesh data
+uint64_t RecomputeOne(void*, uint16_t instance) { g_lit.push_back(instance); return instance != g_withoutMesh; }
 void* g_renderVtable[32];
 alignas(16) unsigned char g_render[0x40];
 
@@ -182,6 +183,17 @@ void TestInputs()
     Check(g_lit == Everything, "the second recompute is the engine's");
 }
 
+void TestUnlit()
+{
+    static proprelight::Report report;
+    proprelight::g_onRecomputed = [](const proprelight::Report& r) { report = r; };
+    g_withoutMesh = 2;
+    LitAfter([] { g_props[2].origin[1] += 1; g_props[3].origin[1] += 1; });
+    g_withoutMesh = -1;
+    proprelight::g_onRecomputed = nullptr;
+    Check(report.unlit == 1 && report.lit == 1, "a prop the engine did not light is counted apart from the one it lit");
+}
+
 void TestDecalState()
 {
     using namespace proprelight;
@@ -205,6 +217,7 @@ int main()
     Check(proprelight::Hook(g_en), "hooked");
     Check(proprelight::KnownSettings(), "the engine's default settings are known ones");
     TestInputs();
+    TestUnlit();
     TestDecalState();
     Check(proprelight::CheckSite(g_en) != nullptr, "a second install is refused");
     Check(proprelight::Unhook(g_en) && std::equal(before.begin(), before.end(), vtable), "removal restores the vtable");
