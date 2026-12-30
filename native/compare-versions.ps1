@@ -64,8 +64,8 @@ try {
         $json = Get-ChildItem "$work\captures\$series-$pass" -Filter 'result_*.json' -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $json) { throw "pass $pass ($v) left no result" }
         Copy-Item $json.FullName "$results\$pass-$v.json"
-        $session = Get-ChildItem "$installed\sessions" -Filter *.txt -ErrorAction SilentlyContinue | Where-Object LastWriteTime -gt $started | Sort-Object LastWriteTime | Select-Object -Last 1
-        if ($session) { Copy-Item $session.FullName "$results\$pass-$v.session.txt" }
+        $session = Get-ChildItem "$installed\sessions" -Filter *.g64s -ErrorAction SilentlyContinue | Where-Object LastWriteTime -gt $started | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($session) { Copy-Item $session.FullName "$results\$pass-$v.g64s" }
     }
 }
 catch { "stopped: $($_.Exception.Message)"; $failed = $true }
