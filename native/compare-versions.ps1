@@ -77,7 +77,7 @@ finally {
 function Get-Median([double[]]$Values) { $s = @($Values | Sort-Object); if ($s.Count % 2) { $s[($s.Count - 1) / 2] } else { ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2 } }
 function Get-Rows([string]$File) {
     $r = Get-Content $File -Raw | ConvertFrom-Json
-    if ($r.focusLostFrames -gt $r.frames.Count * 0.02) { Write-Warning "$(Split-Path $File -Leaf): the window was not in front for $($r.focusLostFrames) frames" }
+    if ($r.focusLostFrames -gt 0) { Write-Warning "$(Split-Path $File -Leaf): the window was not in front for $($r.focusLostFrames) frames, which the game slows down: its slow frames prove nothing" }
     $scenes = @(@{ label = 'All scenes'; index = 0 }) + @(for ($i = 0; $i -lt $r.phases.Count; $i++) { @{ label = $r.phases[$i].label; index = $i + 1 } })
     foreach ($scene in $scenes) {
         $ms = [double[]]@(foreach ($f in $r.frames) { if (-not $scene.index -or $f[2] -eq $scene.index) { $f[1] } })
