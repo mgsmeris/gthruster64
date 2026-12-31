@@ -273,6 +273,87 @@ static void recff_stitch_mm(jit_State *J)
 #endif
 #endif
 
+#if LUAJIT_GMOD && LJ_FR2 && LJ_TARGET_X64
+/* gthruster64: trace stitching around the call of any function, Lua or C, at a
+** call site with many targets (lj_record.c, rec_call_manytargets). The caller's
+** frame is on top, func and args are in its slots.
+**
+** The frames are those recff_stitch makes: the call moves up by 1+LJ_FR2+1
+** slots, [trace] [cont] [PC] below it, and lj_cont_stitch goes on after the
+** return. The machine code ends in front of the function's header like that of
+** a call to a C function, but which header it is, is known only when it runs:
+** the snapshot holds callframe_ins instead, and vm_exit_interp (vm_x64.dasc)
+** takes the function from the frame. A function with a trace of its own is
+** entered there right away.
+*/
+static const BCIns callframe_ins[2] = {
+  BCINS_AD(BC_JMP, 0, BCBIAS_J),  /* lj_debug.c looks at the one before. */
+  GMOD_BCINS_CALLFRAME
+};
+
+void lj_ffrecord_stitch_call(jit_State *J, BCReg func, BCReg nargs)
+{
+  enum { MOVED = 2 + LJ_FR2 };
+  lua_State *L = J->L;
+  TValue *base = L->base, *top = L->top;
+  TValue *slot = base + func;
+  TRef *tr = J->base + func;
+  const BCIns *callpc = J->pc;
+  GCproto *pt = J->pt;
+  TValue savefunc, errobj;
+  int errcode;
+
+  if (J->baseslot + func + MOVED + 1+LJ_FR2 + nargs >= LJ_MAX_JSLOTS)
+    lj_trace_err(J, LJ_TRERR_STACKOV);
+
+  /* Move args and func up in IR slots and insert the continuation. */
+  memmove(tr + MOVED+1+LJ_FR2, tr + 1+LJ_FR2, sizeof(TRef)*nargs);
+  tr[MOVED] = tr[0];
+  tr[MOVED+1] = TREF_FRAME;
+  tr[1] = lj_ir_k64(J, IR_KNUM, u64ptr(contptr(lj_cont_stitch)));
+  tr[2] = lj_ir_k64(J, IR_KNUM, u64ptr(callpc+1)) | TREF_CONT;
+  J->ktrace = tref_ref((tr[0] = lj_ir_ktrace(J)));
+  J->base = tr + MOVED+1+LJ_FR2;
+  J->baseslot += func + MOVED+1+LJ_FR2;
+  J->maxslot = nargs;
+  J->framedepth += 2;
+
+  /* Ditto for the Lua stack. */
+  copyTV(L, &savefunc, slot);
+  memmove(slot + MOVED+1+LJ_FR2, slot + 1+LJ_FR2, sizeof(TValue)*nargs);
+  copyTV(L, slot + MOVED, &savefunc);
+  setnilV(slot);  /* Incorrect, but rec_check_slots() won't run anymore. */
+  setcont(slot+1, lj_cont_stitch);
+  setframe_pc(slot+2, callpc+1);
+  setframe_ftsz(slot + MOVED+1,
+    (char *)(slot + MOVED+1) - (char *)(base-1) + FRAME_CONT);
+  L->base = slot + MOVED+1+LJ_FR2;
+  L->top = L->base + nargs;
+  J->pc = &callframe_ins[1];
+  J->pt = NULL;
+
+  errcode = lj_vm_cpcall(L, NULL, J, rec_stop_stitch_cp);
+
+  /* Undo Lua stack changes. An error object is on top. */
+  if (errcode == LUA_ERRRUN)
+    copyTV(L, &errobj, L->top-1);
+  J->pc = callpc;
+  J->pt = pt;
+  copyTV(L, slot, &savefunc);
+  memmove(slot + 1+LJ_FR2, slot + MOVED+1+LJ_FR2, sizeof(TValue)*nargs);
+  L->base = base;
+  L->top = top;
+
+  if (errcode) {
+    if (errcode == LUA_ERRRUN)
+      copyTV(L, L->top++, &errobj);
+    else
+      setintV(L->top++, (int32_t)LJ_TRERR_RECERR);
+    lj_err_throw(L, errcode);  /* Propagate errors. */
+  }
+}
+#endif
+
 /* Fallback handler for fast functions that are not recorded (yet). */
 static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 {
@@ -333,6 +414,42 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 #define recff_nyiu	recff_nyi
 
 #if LUAJIT_GMOD
+/* gthruster64: whether a call to one of the game's own C functions may be
+** recorded as its result. iface, base and state as in GmodTypeCheck.
+*/
+static int rec_gmod_ccall_ok(jit_State *J, void **iface, void *base,
+			     lua_State **state)
+{
+  lua_State *L = J->L;
+  return !(J2G(J)->hookmask & (LUA_MASKCALL|LUA_MASKRET)) &&
+	 *iface == base && *state == L &&
+	 L->base + J->maxslot + LUA_MINSTACK <= tvref(L->maxstack);
+}
+
+/* The guards for what rec_gmod_ccall_ok found, in front of the result. */
+static void rec_gmod_ccall_guards(jit_State *J, void **iface, void *base,
+				  lua_State **state)
+{
+  TRef tr, trl, trmax;
+  tr = emitir(IRT(IR_XLOAD, IRT_U8),
+	      lj_ir_kptr(J, &J2G(J)->hookmask), IRXLOAD_VOLATILE);
+  tr = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, (LUA_MASKCALL|LUA_MASKRET)));
+  emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
+  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, iface), IRXLOAD_VOLATILE);
+  emitir(IRTG(IR_EQ, IRT_PTR), tr, lj_ir_kptr(J, base));
+  trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
+  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, state), IRXLOAD_VOLATILE);
+  emitir(IRTG(IR_EQ, IRT_PTR), tr, trl);
+  /* J->base is the base of the call and J->maxslot its arguments. */
+  tr = emitir(IRT(IR_ADD, IRT_PTR), trl,
+	      lj_ir_kintp(J, offsetof(lua_State, maxstack)));
+  trmax = emitir(IRT(IR_XLOAD, IRT_PGC), tr, IRXLOAD_VOLATILE);
+  tr = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
+	      lj_ir_kintpgc(J, 8*(int64_t)(J->baseslot-1-LJ_FR2 +
+					   J->maxslot + LUA_MINSTACK)));
+  emitir(IRTG(IR_UGE, IRT_PGC), trmax, tr);
+}
+
 /* gthruster64: a call to one of the game's type checks (isstring, isnumber,
 ** istable, isfunction, isbool) is recorded as its result, which the type of
 ** the argument decides, the way type() is recorded. Otherwise the call ends
@@ -360,16 +477,11 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 */
 static int recff_gmod_typecheck(jit_State *J)
 {
-  lua_State *L = J->L;
-  global_State *g = J2G(J);
   GmodTypeCheck tc;
   TRef tr = J->base[0];  /* 0 without an argument: no type matches. */
-  TRef trl, trmax;
   int is;
-  if (!gmod_typecheck || (g->hookmask & (LUA_MASKCALL|LUA_MASKRET)) ||
-      !gmod_typecheck(L, J->fn->c.f, &tc) ||
-      *tc.iface != tc.base || *tc.state != L ||
-      L->base + J->maxslot + LUA_MINSTACK > tvref(L->maxstack))
+  if (!gmod_typecheck || !gmod_typecheck(J->L, J->fn->c.f, &tc) ||
+      !rec_gmod_ccall_ok(J, tc.iface, tc.base, tc.state))
     return 0;
   switch (tc.type) {
   case LUA_TBOOLEAN: is = tref_isbool(tr); break;
@@ -379,35 +491,57 @@ static int recff_gmod_typecheck(jit_State *J)
   case LUA_TFUNCTION: is = tref_isfunc(tr); break;
   default: return 0;
   }
-  tr = emitir(IRT(IR_XLOAD, IRT_U8),
-	      lj_ir_kptr(J, &g->hookmask), IRXLOAD_VOLATILE);
-  tr = emitir(IRTI(IR_BAND), tr, lj_ir_kint(J, (LUA_MASKCALL|LUA_MASKRET)));
-  emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
-  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, tc.iface),
-	      IRXLOAD_VOLATILE);
-  emitir(IRTG(IR_EQ, IRT_PTR), tr, lj_ir_kptr(J, tc.base));
-  trl = emitir(IRT(IR_LREF, IRT_THREAD), 0, 0);
-  tr = emitir(IRT(IR_XLOAD, IRT_PTR), lj_ir_kptr(J, tc.state),
-	      IRXLOAD_VOLATILE);
-  emitir(IRTG(IR_EQ, IRT_PTR), tr, trl);
-  /* J->base is the base of the call and J->maxslot its arguments. */
-  tr = emitir(IRT(IR_ADD, IRT_PTR), trl,
-	      lj_ir_kintp(J, offsetof(lua_State, maxstack)));
-  trmax = emitir(IRT(IR_XLOAD, IRT_PGC), tr, IRXLOAD_VOLATILE);
-  tr = emitir(IRT(IR_ADD, IRT_PGC), REF_BASE,
-	      lj_ir_kintpgc(J, 8*(int64_t)(J->baseslot-1-LJ_FR2 +
-					   J->maxslot + LUA_MINSTACK)));
-  emitir(IRTG(IR_UGE, IRT_PGC), trmax, tr);
+  rec_gmod_ccall_guards(J, tc.iface, tc.base, tc.state);
   GMOD_JIT_EVENT(J, GMOD_JE_TYPECHECK, tc.type, is);
   J->base[0] = is ? TREF_TRUE : TREF_FALSE;
   return 1;
 }
 
+/* gthruster64: a call to one of the game's functions that only read something
+** of an object (Entity:IsValid, Entity:GetTable) is recorded as a call to
+** GmodObjectCall.ask, with the guards of a type check. Unlike the type of an
+** argument the answer can change between two runs of the trace, so it is asked
+** for each time (CALLS: neither removed nor combined). An answer other than
+** the recorded truth value, and any object the function itself has to be
+** called for, leaves the trace in front of the call; asking had no effect, so
+** the interpreter makes the call as if nobody had asked.
+*/
+static int recff_gmod_objectcall(jit_State *J, RecordFFData *rd)
+{
+  lua_State *L = J->L;
+  GmodObjectCall oc;
+  TRef tr = J->base[0], trask;
+  GCudata *ud;
+  int is = 0;
+  if (!gmod_objectcall || !tref_isudata(tr) ||
+      !gmod_objectcall(L, J->fn->c.f, &oc) ||
+      !rec_gmod_ccall_ok(J, oc.iface, oc.base, oc.state))
+    return 0;
+  ud = udataV(&rd->argv[0]);
+  if (oc.result == LUA_TTABLE ? !lj_gmod_objtab(L, ud, (void *)oc.ask) :
+				(is = lj_gmod_objtest(ud, (void *)oc.ask)) < 0)
+    return 0;
+  rec_gmod_ccall_guards(J, oc.iface, oc.base, oc.state);
+  trask = lj_ir_kptr(J, (void *)oc.ask);
+  if (oc.result == LUA_TTABLE) {
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objtab, tr, trask);
+    /* A compare with KNULL would be folded away. */
+    emitir(IRTG(IR_NE, IRT_PGC), tr, lj_ir_kkptr(J, NULL));
+  } else {
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objtest, tr, trask);
+    emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, is));
+    tr = is ? TREF_TRUE : TREF_FALSE;
+  }
+  GMOD_JIT_EVENT(J, GMOD_JE_OBJECTCALL, oc.result, is);
+  J->base[0] = tr;
+  return 1;
+}
+
 /* A classic C function has arbitrary side-effects and must stop the trace,
-** unless it is one of the game's type checks. */
+** unless it is one of the game's that are known not to. */
 static void LJ_FASTCALL recff_c(jit_State *J, RecordFFData *rd)
 {
-  if (!recff_gmod_typecheck(J))
+  if (!recff_gmod_typecheck(J) && !recff_gmod_objectcall(J, rd))
     recff_nyi(J, rd);
 }
 #else

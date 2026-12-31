@@ -1,4 +1,4 @@
-// Offline test of engine/varhistory.h and nearestplayer.h: entitywalktest.exe
+// Offline test of engine/varhistory.h, nearestplayer.h and thinkwalk.h: entitywalktest.exe
 // Two copies of the same entities: the installed client.dll's own functions work on one, the rewritten ones on the other, and
 // after every call both have to hold the same bytes and have made the same virtual calls.
 #include <windows.h>
@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "nearestplayer.h"
+#include "thinkwalk.h"
 #include "varhistory.h"
 
 static int g_failures;
@@ -606,6 +607,124 @@ static void Time()
 
 // ---- installing -----------------------------------------------------------------------------
 
+// ---- entities that think --------------------------------------------------------------------
+
+namespace thinking
+{
+using namespace thinkwalk;
+
+constexpr size_t EntitySize = 0x1C00, FunctionCount = 0x20;
+constexpr size_t Thinkable = 0x18, ThinkerIndex = 0x24, SlotSelf = 0x38, SlotThinkerOf = 0x10, SlotFindEntity = 0x10;
+constexpr size_t RvaEntityList = 0x881F70, HandleLookup = 0x80028, SlotSerial = 0x10, ThinkListBytes = 0x98, WalkNumber = 0x90;
+constexpr uint32_t Serial = 5, NoHandle = ~0u, SerialShift = 14;
+
+static const void* g_entityFunctions[FunctionCount];
+static const void* g_thinkFunctions[FunctionCount];
+static const void* g_lookupFunctions[FunctionCount];
+
+struct World
+{
+    history::Heap heap;
+    std::vector<char> slots = std::vector<char>((HandleSlotMask + 1) * SlotSize);
+    std::vector<char> entityList = std::vector<char>(HandleLookup + sizeof(void*));
+    std::vector<Thinker> thinkers;
+    std::vector<char> thinkListBytes = std::vector<char>(ThinkListBytes);
+    std::vector<Thinker*> due;
+
+    explicit World(int count) : heap(size_t(count) * (EntitySize + 1024) + (1 << 20)), thinkers(count), due(count)
+    {
+        std::mt19937 random(11);
+        std::vector<uint16_t> order(count);
+        for (int i = 0; i < count; i++) order[i] = static_cast<uint16_t>(i);
+        std::shuffle(order.begin(), order.end(), random);
+        for (uint16_t index : order) MakeEntity(index, random() % 6 == 0 ? HandleOf(random() % count) : NoHandle);
+        std::shuffle(order.begin(), order.end(), random);
+        for (int i = 0; i < count; i++)
+        {
+            Thinker& thinker = thinkers[order[i]];
+            thinker.entity = random() % 30 ? HandleOf(order[i]) : HandleOf(order[i]) + (1u << SerialShift);   // some are gone
+            thinker.time = random() % 3 == 0 ? At<double>(g_module, RvaThinkAlways) : 90.0 + random() % 20;
+            thinker.previous = i ? order[i - 1] : EndOfList;
+            thinker.next = i + 1 < count ? order[i + 1] : EndOfList;
+        }
+        At<const void*>(entityList.data(), HandleLookup) = g_lookupFunctions;
+        List()->thinkers = thinkers.data();
+        List()->first = order[0];
+        Poke(RvaEntityList, static_cast<const void*>(entityList.data()));
+        Poke(RvaEntitySlots, static_cast<const void*>(slots.data()));
+    }
+
+    static uint32_t HandleOf(uint32_t index) { return index | Serial << SerialShift; }
+    ThinkList* List() { return reinterpret_cast<ThinkList*>(thinkListBytes.data()); }
+
+    void MakeEntity(uint16_t index, uint32_t moveParent)
+    {
+        char* const self = heap.Take(EntitySize);
+        At<const void*>(self, 0) = g_entityFunctions;
+        At<const void*>(self, Thinkable) = g_thinkFunctions;
+        At<uint32_t>(self, ThinkerIndex) = index;
+        At<uint32_t>(self, EntityMoveParent) = moveParent;
+        At<char*>(slots.data(), index * SlotSize + SlotEntity) = self;
+        At<uint32_t>(slots.data(), index * SlotSize + SlotSerial) = Serial;
+    }
+
+    // The first loop of the shipped walk.
+    std::vector<Thinker*> FindDue(AddThinkerFn* add)
+    {
+        ThinkList* const list = List();
+        At<int>(list, WalkNumber)++;
+        int count = 0;
+        for (uint16_t at = list->first; at != EndOfList; at = list->thinkers[at].next) add(list, &list->thinkers[at], false, &count, due.data());
+        return { due.begin(), due.begin() + count };
+    }
+};
+
+static char* FindEntity(void*, const uint32_t* handle)
+{
+    const char* const slot = At<const char*>(g_module, RvaEntitySlots) + (*handle & HandleSlotMask) * SlotSize;
+    return At<uint32_t>(slot, SlotSerial) == *handle >> SerialShift ? At<char*>(slot, SlotEntity) : nullptr;
+}
+static char* Self(char* self) { return self; }
+static uint64_t ThinkerOf(char* thinkable) { return At<uint32_t>(thinkable, ThinkerIndex - Thinkable); }
+
+static AddThinkerFn* Shipped() { return reinterpret_cast<AddThinkerFn*>(g_module + AddThinker.rva); }
+
+static void Test()
+{
+    puts("entities that think");
+    g_entityFunctions[SlotSelf / 8] = reinterpret_cast<const void*>(&Self);
+    g_thinkFunctions[SlotThinkerOf / 8] = reinterpret_cast<const void*>(&ThinkerOf);
+    g_lookupFunctions[SlotFindEntity / 8] = reinterpret_cast<const void*>(&FindEntity);
+    g_globals.time = 100;
+    bool same = true;
+    size_t total = 0;
+    for (int count : { 1, 2, 7, 13, 300, 1700 })
+    {
+        World world(count);
+        const std::vector<Thinker*> shipped = world.FindDue(Shipped());
+        same &= world.FindDue(&AddThinkerAhead) == shipped;
+        total += shipped.size();
+    }
+    Check(same && total > 1000, "the same entities in the same order, move parents first");
+}
+
+static void Time(int count)
+{
+    World world(count);
+    for (bool cold : { true, false })
+    {
+        std::vector<double> shipped, ours;
+        for (int round = 0; round < 41; round++)
+            for (bool rewritten : { false, true })
+            {
+                if (cold) EmptyCaches();
+                (rewritten ? ours : shipped).push_back(Microseconds([&] { world.FindDue(rewritten ? &AddThinkerAhead : Shipped()); }));
+            }
+        printf("  INFO  %d entities, caches %s: %.1f us shipped, %.1f us with fetching ahead\n", count, cold ? "empty" : "warm", Median(shipped), Median(ours));
+    }
+}
+}
+
 template <size_t Count>
 static void TestInstall(const char* name, const char* (*install)(unsigned char*), const std::function<const char*()>& remove,
                         const enginepatch::FunctionSite (&patched)[Count], const enginepatch::FunctionSite& inlined)
@@ -632,7 +751,7 @@ int main()
     g_module = reinterpret_cast<unsigned char*>(LoadLibraryW((game + L"garrysmod\\bin\\win64\\client.dll").c_str()));
     Check(g_module != nullptr, "client.dll loaded");
     if (!g_module) return 1;
-    varhistory::g_client = nearestplayer::g_client = g_module;
+    varhistory::g_client = nearestplayer::g_client = thinkwalk::g_client = g_module;
     Poke(varhistory::RvaGlobalVars, static_cast<void*>(&g_globals));
 
     history::PrepareFunctions();
@@ -643,8 +762,12 @@ int main()
     nearest::PrepareFunctions();
     nearest::Test();
     nearest::Time();
+    thinking::Test();
+    thinking::Time(300);
+    thinking::Time(1700);
     TestInstall("installing the histories", varhistory::Install, varhistory::Remove, { varhistory::UpdateAnimations, varhistory::RecordVariables }, varhistory::Inlined[1]);
     TestInstall("installing the search", nearestplayer::Install, [] { return nearestplayer::g_patch.Remove(); }, { nearestplayer::LookAtNearest }, nearestplayer::Inlined[0]);
+    TestInstall("installing the search for thinkers", thinkwalk::Install, [] { return thinkwalk::g_patch.Remove(); }, { thinkwalk::Walk }, thinkwalk::AddThinker);
     puts(g_failures ? "FAILED" : "all passed");
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), g_failures ? 1 : 0);   // client.dll's exit code expects the engine

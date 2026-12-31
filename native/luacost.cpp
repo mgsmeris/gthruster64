@@ -3,7 +3,7 @@
 #include "luacost.h"
 #include "luacost_names.h"
 #include "luavm.h"
-#include "obj/luajit/src/lj_gmodapi.h"
+#include "obj/luajit/src/lj_gmodcost.h"
 #include <intrin.h>
 #include <algorithm>
 #include <atomic>
@@ -68,11 +68,12 @@ struct alignas(64) Cost              // one cache line: a call adds to one of th
     uint64_t calls, inclusive, exclusive, worst, interpreted, bytes;   // times in TSC ticks
     uint32_t samples;
     uint32_t touched;                // 1: in this frame
-    uint32_t unused[2];
+    uint32_t inEveryFrame;           // 1: its calls are counted in every frame, not only in those with exact times
+    uint32_t unused;
 
-    void Add(const Cost& c)
+    void Add(const Cost& c, uint32_t framesPerCount)
     {
-        calls += c.calls;
+        calls += c.inEveryFrame ? c.calls : c.calls * framesPerCount;
         inclusive += c.inclusive;
         exclusive += c.exclusive;
         worst = std::max(worst, c.worst);
@@ -105,14 +106,15 @@ struct RowData
     bool unnamed;                    // CFunction: gets its name at the end of the frame
     bool namedByPlace;               // CFunction: no name was found, so it has its module and offset for one
     uint32_t mark;                   // the last sample that counted it
-    uint64_t trialTicks;             // Counting::Trial
+    uint32_t trialCalls;             // Counting::Trial
+    uint64_t trialTicks;
 };
 
 constexpr uint32_t RowSlots = 16384, NoRow = ~0u;
 RowData g_rows[MaxRows];
 uint32_t g_rowCount;
 // next: row + 1, 0 = free. usual: ticks of a call when only some are timed, else 0.
-// timed: calls since then. longOnes: grows with every longer call, shrinks with every short one.
+// timed: calls timed one by one so far. longOnes: grows with every longer call, shrinks with every short one.
 struct RowSlot { RowKey key; uint32_t next, timed, usual, longOnes; };
 static_assert(sizeof(RowSlot) == 32);
 alignas(64) RowSlot g_rowSlot[RowSlots];
@@ -401,7 +403,9 @@ uint32_t CalledForRow(Realm realm, Kind kind, const GmodCostFrame& f, uint32_t n
 struct Entry
 {
     lua_State* L;
+    const void* returnSlot;          // see Pcall; there as long as the call goes on
     uint64_t start, nested;          // start 0: not timed. nested: time of the calls made during this one
+    uint64_t sampled;                // in a frame without exact times: what the samples say so far
     RowSlot* timing;                 // of the row
     GmodCostId id;
     uint32_t row, generation;
@@ -411,6 +415,29 @@ struct Entry
 constexpr uint32_t MaxDepth = 64;
 Entry g_entries[MaxDepth];
 uint32_t g_depth;
+
+uint32_t RowOfSampledCall(Entry& e, const GmodCostFrame* frames, int n);
+
+// A frame without exact times: what the samples found belongs to the engine's calls that go on, too.
+void ChargeSampledCalls(uint64_t ticks, uint32_t samples)
+{
+    const uint32_t mark = ++g_mark;
+    for (uint32_t d = g_depth; d-- > 0;)
+    {
+        Entry& e = g_entries[d];
+        e.sampled += ticks;
+        const uint32_t row = RowOfSampledCall(e, nullptr, 0);
+        const bool innermost = d + 1 == g_depth;
+        if (row == NoRow || g_rows[row].mark == mark) continue;     // a row that is there twice is counted once
+        g_rows[row].mark = mark;
+        Charge(row, [&](Cost& c)
+        {
+            c.inclusive += ticks;
+            c.exclusive += innermost ? ticks : 0;
+            c.samples += samples;
+        });
+    }
+}
 
 constexpr uint32_t CountFromSamples = 4;   // a C function with so many samples has its calls counted
 
@@ -422,6 +449,12 @@ void OnSample(const GmodCostSample* s)
     const State& state = Of(realm);
     const GmodCostFrame* f = s->frames;
     const int n = s->nframes;
+    if (!gmod_cost_exact)
+    {
+        // the rows first: the stack below is read with what they say
+        for (uint32_t d = 0; d < g_depth; d++) RowOfSampledCall(g_entries[d], f, n);
+        if (s->ticks) ChargeSampledCalls(s->ticks, 1);
+    }
     const uint64_t ticks = s->ticks, interpreted = s->compiled || f[0].func ? 0 : ticks;
     const uint32_t mark = ++g_mark, isSample = ticks != 0;
 
@@ -525,12 +558,14 @@ void OnSpan(void* vm, int what, uint64_t ticks, int done)
         });
     }
     ChargeCall(k.row, ticks, ticks, ticks, done ? 1 : 0);
+    if (k.row != NoRow) g_now[k.row].inEveryFrame = 1;
+    if (!gmod_cost_exact) ChargeSampledCalls(ticks, 0);     // an exact time of the call has it in it as well
 }
 
 // One call of a counted C function. Counting costs about 30 ns, so cheap functions are left out.
 int OnCountedCall(void* vm, lua_CFunction f, uint64_t ticks)
 {
-    constexpr uint64_t trialCalls = 256;
+    constexpr uint32_t trialCalls = 256;
     const Realm realm = RealmOf(vm);
     if (realm == Realm::Count) return 1;
     const uint32_t row = KnownRow(KeyOf(realm, Kind::CFunction, 0, reinterpret_cast<uint64_t>(f)));
@@ -540,7 +575,7 @@ int OnCountedCall(void* vm, lua_CFunction f, uint64_t ticks)
     Charge(row, [&](Cost& c) { c.calls++; c.worst = std::max(c.worst, ticks); });
     if (r.counting == Counting::Yes) return 1;
     r.trialTicks += ticks;
-    if (g_total[row].calls + g_now[row].calls < trialCalls) return 1;
+    if (++r.trialCalls < trialCalls) return 1;
     const bool worthIt = r.trialTicks / trialCalls > 6000;   // TSC ticks: 1.5 to 2 us
     r.counting = worthIt ? Counting::Yes : Counting::TooCheap;
     return worthIt;
@@ -597,6 +632,49 @@ bool CalledByTimer(const void* returnSlot)
 
 constexpr int TypeEntity = 9, TypePanel = 22;       // GMod's public type numbers (LuaBase.h)
 
+RowKey KeyOfCall(Realm realm, const GmodCostId& id, const void* returnSlot)
+{
+    if (id.event) return KeyOf(realm, Kind::Hook, 0, id.event);
+    const Kind kind = id.udtype == TypePanel ? Kind::Panel : id.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
+    return KeyOf(realm, kind, id.line, id.cfunc ? reinterpret_cast<uint64_t>(id.cfunc) : id.sid);
+}
+
+uint32_t OtherHooksRow(Realm realm)
+{
+    return FindRow(KeyOf(realm, Kind::Hook, 0, OtherNamesSid), [](RowData& r) { r.name = Intern(OtherNames, sizeof OtherNames - 1); });
+}
+
+// The function's name in the row of a panel's, an entity's or another function, when the engine has it.
+void NameAfterKey(RowData& r, uint32_t keysid)
+{
+    if (r.kind == Kind::Timer || !keysid) return;
+    for (std::string_view name : EngineNames)
+        if (gmod_cost_sid(name.data(), name.size()) == keysid) r.name = Intern(name.data(), static_cast<uint32_t>(name.size()));
+}
+
+// The row of a call in a frame without exact times, looked up when something was sampled in it. A new one is made
+// from the function's place on the sampled stack; its name comes with the first exact call (Enter).
+uint32_t RowOfSampledCall(Entry& e, const GmodCostFrame* frames, int n)
+{
+    if (e.generation != g_generation) return NoRow;
+    if (e.row != NoRow || e.id.slot < 0) return e.row;
+    const Realm realm = RealmOf(gmod_cost_state(e.L));
+    if (realm == Realm::Count) return NoRow;
+    if (e.id.event) AddHookCall(Of(realm), e.id.sid, e.id.line);
+    const RowKey key = KeyOfCall(realm, e.id, e.returnSlot);
+    e.row = KnownRow(key);
+    if (e.row != NoRow) return e.row;
+    const GmodCostFrame* f = std::find_if(frames, frames + n, [&](const GmodCostFrame& frame) { return frame.L == e.L && frame.slot == e.id.slot; });
+    if (f == frames + n) return NoRow;
+    if (e.id.event)
+    {
+        const bool named = f->argsid == e.id.event && MayKeep(realm, e.id.event, f->arg, f->arglen);
+        e.row = named ? FindRow(key, [&](RowData& r) { r.name = Intern(f->arg, f->arglen); }) : OtherHooksRow(realm);
+    }
+    else if (!f->func && f->sid == e.id.sid && f->line == e.id.line) e.row = FindRow(key, [&](RowData& r) { r.source = InternChunk(*f); });
+    return e.row;
+}
+
 // The row of a call, which was not there yet or cannot have one of its own yet.
 uint32_t NewRowOfCall(lua_State* L, int nargs, Realm realm, const RowKey& key, uint32_t event)
 {
@@ -606,14 +684,12 @@ uint32_t NewRowOfCall(lua_State* L, int nargs, Realm realm, const RowKey& key, u
     if (event)
     {
         if (MayKeep(realm, event, c.fn.arg, c.fn.arglen)) return FindRow(key, [&](RowData& r) { r.name = Intern(c.fn.arg, c.fn.arglen); });
-        return FindRow(KeyOf(realm, Kind::Hook, 0, OtherNamesSid), [](RowData& r) { r.name = Intern(OtherNames, sizeof OtherNames - 1); });
+        return OtherHooksRow(realm);
     }
     return FindRow(key, [&](RowData& r)
     {
         if (!c.fn.func) r.source = InternChunk(c.fn);
-        if (r.kind == Kind::Timer || !c.keysid) return;
-        for (std::string_view name : EngineNames)
-            if (gmod_cost_sid(name.data(), name.size()) == c.keysid) r.name = Intern(name.data(), static_cast<uint32_t>(name.size()));
+        NameAfterKey(r, c.keysid);
     });
 }
 
@@ -747,24 +823,24 @@ bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
     if (gmod_cost_callid(L, nargs, &e.id))
     {
         const GmodCostId& id = e.id;
-        Kind kind = Kind::Hook;
-        RowKey key;
         if (id.event)
         {
             AddHookCall(Of(realm), id.sid, id.line);
             e.eventSid = id.event;
-            key = KeyOf(realm, Kind::Hook, 0, id.event);
         }
-        else
-        {
-            kind = id.udtype == TypePanel ? Kind::Panel : id.udtype == TypeEntity ? Kind::Entity : CalledByTimer(returnSlot) ? Kind::Timer : Kind::Other;
-            key = KeyOf(realm, kind, id.line, id.cfunc ? reinterpret_cast<uint64_t>(id.cfunc) : id.sid);
-        }
+        const RowKey key = KeyOfCall(realm, id, returnSlot);
+        const Kind kind = static_cast<Kind>(key.kindRealmLine & 0xFF);
         RowSlot& known = SlotOf(key);
         if (known.next)
         {
             e.row = known.next - 1;
             e.timing = &known;
+            if (!known.timed && !id.event && !*g_rows[e.row].name)      // a sample may have made the row, without a name
+            {
+                GmodCostCall c;
+                gmod_cost_call(L, nargs, &c);
+                NameAfterKey(g_rows[e.row], c.keysid);
+            }
             // whether a call is a timer's is not known from the site, so the kinds that may be one get none
             if (known.usual && (kind == Kind::Hook || kind == Kind::Panel || kind == Kind::Entity)) LearnSite(L, nargs, e);
             // the row's costs are written when the call ends: fetched now, they are there by then
@@ -778,6 +854,18 @@ bool Enter(lua_State* L, int nargs, const void* returnSlot, bool timeIt = false)
     e.head = gmod_cost_head;
     e.start = !e.timing->usual || timeIt || TimeThisOne() ? __rdtsc() : 0;
     return true;
+}
+
+// Sampled just as the call ended.
+uint64_t TakeSampledAtEnd(const Entry& e)
+{
+    const uint64_t sampled = gmod_cost_take();
+    if (!sampled || e.id.slot < 0 || e.generation != g_generation) return sampled;
+    const bool isC = e.id.cfunc != nullptr;
+    const uint32_t function = KnownRow(KeyOf(RealmOf(gmod_cost_state(e.L)), isC ? Kind::CFunction : Kind::Function, e.id.line,
+        isC ? reinterpret_cast<uint64_t>(e.id.cfunc) : e.id.sid));
+    Charge(function, [&](Cost& c) { c.exclusive += sampled; c.inclusive += sampled; c.samples++; });
+    return sampled;
 }
 
 // The end of a call that gmod_cost_pcall began.
@@ -813,15 +901,7 @@ void Leave(uint32_t depth)
         if (gmod_cost_head != e.head) ticks = std::max(ticks, __rdtsc() - gmod_cost_ticks[e.head % GMOD_COST_TICKS].time);
     }
     g_depth = depth;
-    if (gmod_cost_ctl.pending)
-    {
-        // sampled just as it ended
-        const uint64_t sampled = gmod_cost_take();
-        const bool isC = e.id.cfunc != nullptr;
-        const uint32_t function = !current || e.id.slot < 0 || !sampled ? NoRow :
-            KnownRow(KeyOf(RealmOf(gmod_cost_state(e.L)), isC ? Kind::CFunction : Kind::Function, e.id.line, isC ? reinterpret_cast<uint64_t>(e.id.cfunc) : e.id.sid));
-        Charge(function, [&](Cost& c) { c.exclusive += sampled; c.inclusive += sampled; c.samples++; });
-    }
+    if (gmod_cost_ctl.pending) TakeSampledAtEnd(e);
     bool nestedInItself = false;
     if (depth)
     {
@@ -830,6 +910,67 @@ void Leave(uint32_t depth)
     }
     gmod_cost_entry = depth ? g_entries[depth - 1].L : nullptr;
     if (current) ChargeCall(e.row, nestedInItself ? 0 : ticks, ticks - std::min(ticks, e.nested), ticks, 1);
+}
+
+// ---- frames without exact times ----------------------------------------------------------
+// Exact times cost most by what they touch: rows, slots and names that nothing else has put into the cache. So they are
+// taken in one frame of ExactTimesOneFrameIn, chosen at random within every ExactTimesOneFrameIn frames, and the calls counted there stand for
+// those of all. In the other frames a call only notes what it is, from what the VM reads anyway, and the samples during it
+// give its row its time. Both are right on average, so a row's times are the plain sum of the two. A frame that ran long
+// shows its calls either way.
+//
+// The kind of frame changes only at the end of one, and only while the engine is in no call: every call ends as it began.
+bool g_exactInEveryFrame;
+uint32_t g_frameOfRound, g_exactFrame;      // of ExactTimesOneFrameIn frames
+uint32_t g_framesPerCount = 1;              // how many frames the calls counted in this one stand for
+
+void ChooseNextFrame()
+{
+    g_frameOfRound = (g_frameOfRound + 1) % ExactTimesOneFrameIn;
+    if (!g_frameOfRound)
+    {
+        g_random = g_random * 0x915F77F5u + 1;
+        g_exactFrame = (g_random >> 24) % ExactTimesOneFrameIn;
+    }
+    const bool chosen = g_frameOfRound == g_exactFrame;
+    if (!gmod_cost_entry) gmod_cost_exact = g_exactInEveryFrame || chosen;
+    g_framesPerCount = chosen && !g_exactInEveryFrame ? ExactTimesOneFrameIn : 1;
+}
+
+// False for a state that is not GMod's.
+bool BeginSampledCall(lua_State* L, int nargs, const void* returnSlot)
+{
+    if (g_depth == MaxDepth || (!gmod_cost_attached(L) && RealmOf(gmod_cost_state(L)) == Realm::Count)) return false;
+    if (!g_depth) g_callNo++;
+    Entry& e = g_entries[g_depth++];
+    e.L = L;
+    e.returnSlot = returnSlot;
+    e.sampled = 0;
+    e.row = NoRow;
+    e.generation = g_generation;
+    e.head = gmod_cost_head;
+    e.eventSid = 0;
+    if (gmod_cost_callid(L, nargs, &e.id)) e.eventSid = e.id.event;
+    else e.id.slot = -1;
+    gmod_cost_entry = L;
+    return true;
+}
+
+// depth: where it began, as for Leave. The recorder may have been stopped and started again since.
+void EndSampledCall(uint32_t depth)
+{
+    Entry& e = g_entries[depth];
+    if (gmod_cost_ctl.pending)
+        if (const uint64_t sampled = TakeSampledAtEnd(e)) ChargeSampledCalls(sampled, 1);
+    if (gmod_cost_head != e.head && e.row != NoRow && e.generation == g_generation)
+    {
+        // It lasted at least from its first sample to now. The ring has forgotten that one when the call was very long.
+        const bool kept = gmod_cost_head - e.head <= GMOD_COST_TICKS;
+        const uint64_t lasted = kept ? __rdtsc() - gmod_cost_ticks[e.head % GMOD_COST_TICKS].time : e.sampled;
+        Charge(e.row, [&](Cost& c) { c.worst = std::max(c.worst, lasted); });
+    }
+    g_depth = depth;
+    gmod_cost_entry = depth ? g_entries[depth - 1].L : nullptr;
 }
 
 DWORD g_gameThread;
@@ -1010,6 +1151,14 @@ void LookAtStates()
 int Pcall(lua_State* L, int nargs, int nresults, int errfunc, const void* returnSlot)
 {
     if (!g_on || !OnGameThread()) return lua_pcall(L, nargs, nresults, errfunc);
+    if (!gmod_cost_exact)
+    {
+        const uint32_t depth = g_depth;
+        const bool noted = BeginSampledCall(L, nargs, returnSlot);
+        const int ended = lua_pcall(L, nargs, nresults, errfunc);
+        if (noted) EndSampledCall(depth);
+        return ended;
+    }
     int status = gmod_cost_pcall(L, nargs, nresults, errfunc);
     if (status >= 0) return status;
     TakeOver();
@@ -1025,13 +1174,22 @@ int Pcall(lua_State* L, int nargs, int nresults, int errfunc, const void* return
 void Call(lua_State* L, int nargs, int nresults)
 {
     // inside another call an error passes through here, and the outer call has the time already
-    if (!g_on || !OnGameThread() || gmod_cost_entry || !Enter(L, nargs, nullptr)) return lua_call(L, nargs, nresults);
+    if (!g_on || !OnGameThread() || gmod_cost_entry) return lua_call(L, nargs, nresults);
+    if (!gmod_cost_exact)
+    {
+        const bool noted = BeginSampledCall(L, nargs, nullptr);
+        lua_call(L, nargs, nresults);
+        if (noted) EndSampledCall(0);
+        return;
+    }
+    if (!Enter(L, nargs, nullptr)) return lua_call(L, nargs, nresults);
     lua_call(L, nargs, nresults);
     Leave(0);
 }
 
 void SetStates(StateOfRealm states) { g_stateOf = states; }
 void SampleBySuspending(bool on) { g_suspend = on; }
+void TimeEveryFrame(bool on) { g_exactInEveryFrame = on; }
 uint64_t AllocatedBytes() { return gmod_cost_allocated(); }
 
 bool Start()
@@ -1061,6 +1219,7 @@ bool Start()
     g_on = true;
     g_resting.store(false, std::memory_order_relaxed);
     g_frames = 0;
+    g_framesPerCount = 1;
     if (g_route) g_route(true);
     LookAtStates();
     ReadNames();
@@ -1097,11 +1256,12 @@ void EndFrame()
         const uint32_t row = g_touched[i];
         g_last[i].cost = g_now[row];
         g_last[i].row = row;
-        g_total[row].Add(g_now[row]);
+        g_total[row].Add(g_now[row], g_framesPerCount);
         g_now[row] = {};
     }
     g_lastCount = g_touchedCount;
     g_touchedCount = 0;
+    ChooseNextFrame();
 }
 
 uint32_t FrameRows(Row* out, uint32_t capacity)

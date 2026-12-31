@@ -1,9 +1,12 @@
 // Records what the game's Lua costs, by hook, handler, file, function and C function
 // (luacost_rows.h has the rows and the interface of the session recorder).
 //
-// Exact: every call the engine makes into Lua goes through lua_shared's lua_pcall export, which
-// newvm.cpp sends here while recording. Two reads of the time stamp counter give its row;
-// for calls shorter than about 1 us only one in 32 is timed (all are counted).
+// Every call the engine makes into Lua goes through lua_shared's lua_pcall export, which newvm.cpp
+// sends here while recording.
+//
+// Exact, in one frame of eight, chosen at random: two reads of the time stamp counter give the time of
+// such a call; for calls shorter than about 1 us only one in 32 is timed (all are counted). In the other
+// frames the samples below give the calls their time.
 //
 // Sampled: what runs inside. About every 2 ms a timer thread asks for a sample; the VM takes it on
 // the game thread at its next change of function (lj_gmodcost.c). Machine code has no places to ask
@@ -35,4 +38,7 @@ void SetStates(StateOfRealm states);
 
 // Tests: sampling as on a Windows without QueueUserAPC2.
 void SampleBySuspending(bool on);
+
+// Tests: exact times in every frame. Before Start.
+void TimeEveryFrame(bool on);
 }

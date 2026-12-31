@@ -4,6 +4,7 @@
 // headers and the module's own Lua declarations do not belong in one file.
 #include "luavm.h"
 #include "luacost.h"
+#include "luac_compiled.h"
 #include "obj/luajit/src/lj_gmodapi.h"
 #include <intrin.h>
 #include <atomic>
@@ -100,8 +101,9 @@ extern "C" lua_State* NewVmGcOffGet() { return gmod_gcoff_getstate(); }
 extern "C" int NewVmGcOffReady(lua_State* L) { return gmod_gcoff_ready(L); }
 extern "C" int NewVmGcOffStep(lua_State* L) { return gmod_gcoff_step(L); }
 extern "C" void NewVmPairsOrder(bool on) { gmod_set_pairsorder(on); }
-extern "C" void NewVmJitCov(bool on) { gmod_set_jitcov(on ? GMOD_JC_ALL : 0); }
+extern "C" void NewVmJitCov(bool on, bool manyTargets) { gmod_set_jitcov(!on ? 0 : manyTargets ? GMOD_JC_ALL : GMOD_JC_ALL & ~GMOD_JC_MANYCALL); }
 extern "C" void NewVmTypeChecks(bool on) { gmod_set_typecheck(on ? luavm::TypeCheck : nullptr); }
+extern "C" void NewVmEntityCalls(bool on) { gmod_set_objectcall(on ? luac::compiled::ObjectCall : nullptr); }
 
 static NvJitCounts g_jc;   // game thread (the recorder runs there)
 static_assert(GMOD_CSTOP__MAX <= 4, "C stop reasons");
@@ -114,6 +116,8 @@ static void OnJitEvent(const GmodJitEvent* e)
     case GMOD_JE_STITCH: g_jc.stitches++; if (e->aux) g_jc.stitchesMm++; break;
     case GMOD_JE_CSTOP: if (e->reason >= 0 && e->reason < GMOD_CSTOP__MAX) g_jc.cstops[e->reason]++; break;
     case GMOD_JE_TYPECHECK: g_jc.typeChecks++; break;
+    case GMOD_JE_OBJECTCALL: g_jc.objectCalls++; break;
+    case GMOD_JE_MANYCALL: g_jc.manyCalls++; break;
     }
 }
 extern "C" void NewVmJitEvents(bool on) { gmod_set_jitevent(on ? OnJitEvent : nullptr); }

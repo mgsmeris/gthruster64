@@ -10,9 +10,10 @@
 #include "gcstab.h"
 #include "gcworkertest.h"
 #include "stitchtest.h"
+#include "manytargetstest.h"
 
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    return gcstab::AssertTests() + gcworkertest::Test(60000) + gcworkertest::TwoStates(100) + stitchtest::Test() ? 1 : 0;
+    return gcstab::AssertTests() + gcworkertest::Test(60000) + gcworkertest::TwoStates(100) + stitchtest::Test() + manytargets::Test() ? 1 : 0;
 }

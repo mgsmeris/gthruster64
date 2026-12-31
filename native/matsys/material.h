@@ -65,13 +65,20 @@ public:
     // requestLoad and the identity getters never wait.
     void markUnread() { unread_ = true; }
     // The .vmt of an unread material, read ahead of its load job, which builds from it instead of reading. Before requestLoad.
-    void setPrereadSource(std::unique_ptr<VmtDoc> document) { prereadSource_ = std::move(document); }
+    void setPrereadSource(std::unique_ptr<VmtDoc> document) {
+        declared_.store(declaredIn(*document), std::memory_order_relaxed);
+        prereadSource_ = std::move(document);
+    }
     // The dictionary's, under its lock: which files a prefetch made the material from (MaterialDict::mounts_), 0 once a find gave it out.
     uint32_t prefetchedAt() const { return prefetchedAt_; }
     void setPrefetchedAt(uint32_t mounts) { prefetchedAt_ = mounts; }
     // Game thread. Queues the load job unless one is pending or the material is complete. Does nothing without a shader runtime to
     // initialise the shader with, unless the file is still to be read.
     void requestLoad(G64Priority priority);
+    // Game thread, for the materials of a model, which are looked up one after the other: requests the load and waits only for that of a
+    // sub-rectangle. It looks up its page, not as a model's material, and whether that lookup or one for a model comes first decides how
+    // the page is read (readForModel).
+    void loadAhead();
     bool loadPending() const {
         const LoadPhase phase = ticket_->phase.load(std::memory_order_acquire);
         return phase == LoadPhase::Queued || phase == LoadPhase::Running;
@@ -79,7 +86,9 @@ public:
     // The job is finished (or never needed) and the shader state is built: the material can be drawn.
     // While the load is pending: whether the file declares proxies. Known once the job has read it; before that the file is read for it
     // here, on the game thread, once.
-    bool pendingHasProxies();
+    bool pendingHasProxies() { return (pendingDeclares() & kDeclaresProxies) != 0; }
+    // The same for whether the file makes a sub-rectangle: the only kind of material whose load looks another one up, its page.
+    bool pendingIsSubRect() { return !manual_ && (pendingDeclares() & kDeclaresSubRect) != 0; }
     bool shaderReady() const { return !loadPending() && renderState_; }
     // The file could not be read by the load job: the material has no vars and draws nothing.
     bool loadFailed() const { return failed_; }
@@ -223,8 +232,22 @@ public:
     void publishVars(VarBlock* block, uint32_t changeId);
     void releasePublishedVars() {
         publishVars(nullptr, 0);
+        keepShadowBlock({});
         modulationAt_.reset();
     }
+    // The block of a shadow's material that cuts the shadow with this material's texture (StudioServices::setShadowedMaterial): one draw
+    // after another shows a different mesh's material there, and a new copy of both materials' variables is dear. Game thread.
+    struct ShadowBlock {
+        VarBlock* block = nullptr;     // holds a reference
+        uint64_t shadowValues = 0;     // which values and shader state the shadow's material had, apart from the variable that names this one
+        uint32_t changeId = 0;         // this material's
+        float shadowTint[4] = {}, tint[4] = {};
+    };
+    const ShadowBlock& shadowBlock() const { return shadowBlock_; }
+    // Takes over the caller's reference on `kept.block` and gives back the one held before.
+    void keepShadowBlock(const ShadowBlock& kept);
+    // $color and $alpha as they are now, reported or not.
+    void readTint(float tint[4]) const;
     // The pool the material's blocks are reused from (var_block.h), made on first use. Game thread.
     const std::shared_ptr<VarBlockPool>& blockPool();
     // Whether the variable got a value after the material had the change id `changeId`. Only while there is a pool. Game thread.
@@ -255,6 +278,8 @@ public:
     bool readsModelMatrix();
     // $lightmap, asked for every mesh that is drawn.
     MaterialVar* lightmapVar() { return knownVar(KnownVar::Lightmap); }
+    // $translucent_material, asked for every mesh that is drawn into a shadow.
+    MaterialVar* shadowedMaterialVar() { return knownVar(KnownVar::ShadowedMaterial); }
     // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the
     // world's surfaces by it: water, which has a normal map only, gets the size of its waves from it. vguimatsurface sizes its texture
     // regions by it. A sub-rectangle's is its $Size.
@@ -404,6 +429,8 @@ private:
     void buildProxies();
     MaterialVar* addVar(std::unique_ptr<MaterialVar> var);
     MaterialVar* findOwnVar(std::string_view name) const;
+    // The place of the variable with that symbol in the list, or of none: the size of the list.
+    size_t findSymbol(uint16_t symbol) const;
     // A var every shader has, by its place in the parameter list; null while the material has no vars.
     MaterialVar* commonVar(size_t index) const;
     // What GetAlphaModulation answers, bit by bit.
@@ -463,7 +490,7 @@ private:
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     // Vars asked for by name very often: in vars_, once their bit in knownVarsFound_ is set; every change of vars_ clears the bits.
-    enum class KnownVar : uint8_t { TreeSway, Lightmap, Count };   // at most six: kSolidHeld and kLightmapHeld are the other bits
+    enum class KnownVar : uint8_t { TreeSway, Lightmap, ShadowedMaterial, Count };   // at most six: kSolidHeld and kLightmapHeld are the other bits
     MaterialVar* knownVar(KnownVar which);
     MaterialVar* knownVars_[static_cast<size_t>(KnownVar::Count)] = {};
     std::string shaderOverride_;
@@ -489,7 +516,7 @@ private:
     uint32_t publishedChangeId_ = 0;
     bool tintMoved_ = false;                  // modulateUnreported wrote since the block was published
     float publishedTint_[4] = {};
-    void readTint(float tint[4]) const;
+    ShadowBlock shadowBlock_;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes
     std::vector<uint32_t> varWrites_;   // while there is a pool, by variable: the change id its value came with (noteVarWritten)
     // A sub-rectangle's load job takes a reference on its page from a worker thread, while the game thread counts its own.
@@ -514,8 +541,11 @@ private:
     bool error_ = false;
     bool unread_ = false;           // made for a file nobody has read yet (the load job reads it)
     bool failed_ = false;           // the file named by an unread material could not be read
-    enum class Declared : uint8_t { Unknown, None, Proxies };
-    std::atomic<Declared> declared_{Declared::Unknown};   // declaresProxies_ for a thread that does not wait for the job
+    // What the file declares, for a thread that does not wait for the job.
+    enum : uint8_t { kDeclarationsRead = 1, kDeclaresProxies = 2, kDeclaresSubRect = 4 };
+    static uint8_t declaredIn(const VmtDoc& document);
+    uint8_t pendingDeclares();
+    std::atomic<uint8_t> declared_{0};
     bool onModel_ = false;
     bool declaresProxies_ = false;  // the .vmt has a "Proxies" block (HasProxy answers before the proxies are made)
     bool precached_ = false;

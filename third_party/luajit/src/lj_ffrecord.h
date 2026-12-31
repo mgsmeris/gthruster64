@@ -19,6 +19,9 @@ typedef struct RecordFFData {
 
 LJ_FUNC int32_t lj_ffrecord_select_mode(jit_State *J, TRef tr, TValue *tv);
 LJ_FUNC void lj_ffrecord_func(jit_State *J);
+#if LUAJIT_GMOD && LJ_FR2 && LJ_TARGET_X64
+LJ_FUNC void lj_ffrecord_stitch_call(jit_State *J, BCReg func, BCReg nargs);
+#endif
 #endif
 
 #endif

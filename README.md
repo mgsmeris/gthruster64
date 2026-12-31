@@ -231,6 +231,8 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Lighter script calls † | Polygons, traces and entity fields read in fewer steps | On | `lua_c_calls` |
 | Larger Lua compiler limits | More scripts stay compiled at once | On | `jit_limits`, `gc_udata_move` |
 | Type checks in compiled code † | Compiled Lua answers `isstring`, `istable` and three more itself; file only | Off | `jit_type_checks` |
+| Calls with many targets † | `hook.Call` with many hooks is compiled once for all of them; file only | Off | `jit_many_targets` |
+| Entity checks in compiled code † | Compiled Lua reads `IsValid` and the entity table itself; file only | Off | `jit_entity_calls` |
 | Lua garbage collection thread | Second thread, needs LuaJIT 2.1 | Off | `gc_worker` |
 
 **Engine**
@@ -251,7 +253,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Setting | What it does | Default | Keys in the file |
 |---|---|:---:|---|
 | File caching | Maps you played load from memory. The first three keys work with the game's own file system only, the last with ours only | On | `lookup_cache`, `loading_readahead`, `pack_cache`, `lua_files_ahead` |
-| Smoother addon downloads † | No waiting for Steam during a download | On | `workshop_progress` |
+| Smoother addon downloads † | No waiting for Steam, addon files read ahead | On | `workshop_progress`, `sql_file_checks` |
 | Use our filesystem_stdio.dll | Our file system, with its own file caching and background reads | Off | `mod_filesystem` |
 | Faster file lookups † | Remembers which names are missing from a folder. Needs our filesystem_stdio.dll; other programs cannot rename or delete folders the game looked into while it runs, loose addons excepted; file only | On | `fs_lookup_cache` |
 | Use our datacache.dll | Needs the file system above | Off | `mod_datacache` |
@@ -261,7 +263,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Setting | What it does | Default | Keys in the file |
 |---|---|:---:|---|
 | Render thread | Draw calls run on their own thread | On | `render_thread` |
-| Faster textures and materials | Low-res first, faster lookups and PNG/JPG | On | `texture_lowres`, `material_cache`, `image_resize` |
+| Faster textures and materials | Low-res first, faster lookups and PNG/JPG, decoded pictures kept on disk | On | `texture_lowres`, `material_cache`, `image_resize`, `picture_store` |
 | Use our materialsystem.dll | Materials load on worker threads | Off | `mod_materialsystem` |
 | Faster text drawing | Font cache searches inline | Off | `vgui_glyph_lookup` |
 | Shorter freezes on new fonts † | Drawn text is kept when an addon makes a font | On | `vgui_font_cache` |
@@ -299,12 +301,13 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Faster animated materials | No draw state changes to see if a model is see-through. Needs our materialsystem.dll; file only | On | `translucency_proxies` |
 | Faster traces and triggers | Searches for nearby entities skip empty space | On | `voxel_bitmap` |
 | Faster lighting | Lights out of view skipped, faster terrain shadows | On | `light_cache`, `light_styles`, `disp_shadows` |
-| Faster dynamic lights † | Their reach is searched in a compact copy of the map | On | `light_marks` |
+| Faster dynamic lights † | Less work to find and light the surfaces they reach | On | `light_marks`, `light_blocks` |
+| Faster world drawing † | Walls and water in view are found in fewer steps | On | `tree_walks`, `depth_fill` |
 | Faster physics math | Same results, less time | On | `physics_isqrt` |
 | Player model crash fix | For models a server's addon broke | On | `ik_lock_check` |
-| Lighter server updates † | Less work when many entities come into view | On | `packet_delta_merge`, `packet_weapon_fields`, `packet_interp_time`, `packet_ammo_limits` |
+| Lighter server updates † | Less work when many entities come into view | On | `packet_delta_merge`, `packet_weapon_fields`, `packet_interp_time`, `packet_ammo_limits`, `packet_saved_references` |
 | Reuse entity baselines | Fewer allocations per server update | Off | `packet_baseline_blocks` |
-| Faster entity updates † | Less waiting for memory with many players and props | On | `client_value_history`, `client_nearest_player` |
+| Faster entity updates † | Less waiting for memory with many players and props | On | `client_value_history`, `client_nearest_player`, `client_entity_lookups`, `client_prediction_copy` |
 | Complete world and decals | Nothing left out in views with many surfaces | On | `full_batches` |
 | Faster static props | No work for props hidden behind buildings. Needs our studiorender.dll; file only | On | `prop_pass` |
 | Lighter addon mounts | Only models that changed are reloaded | Off | `model_refresh` |

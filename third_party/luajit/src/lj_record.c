@@ -862,6 +862,73 @@ static void rec_call_setup(jit_State *J, BCReg func, ptrdiff_t nargs)
   J->maxslot = (BCReg)nargs;
 }
 
+#if LUAJIT_GMOD && LJ_FR2 && LJ_TARGET_X64
+/* gthruster64: call sites with many targets, like the v( ... ) of hook.Call. A
+** trace is specialised to the function it calls, so each further one gets a
+** side trace that is reached through the guards of all before it. With hundreds
+** of handlers that is slower than the interpreter. After GMOD_CALL_TARGETS
+** targets in one tree of traces the site is noted and the tree given up: from
+** then on traces are stitched around the call (lj_ffrecord_stitch_call), one
+** way through for all functions, each with traces of its own.
+**
+** A place in gmod_manycalls may be taken by another site, which only means that
+** the first is learned again. An address may also outlive its function; then a
+** call at the same address of a later one is stitched though it need not be.
+*/
+static MRef *rec_manycalls_entry(jit_State *J)
+{
+  uintptr_t pc = (uintptr_t)J->pc / sizeof(BCIns);
+  return &J->gmod_manycalls[(pc ^ (pc >> 7)) % GMOD_MANYCALLS];
+}
+
+/* Give up the tree of traces being recorded: the next one starts at its root. */
+static void rec_drop_tree(jit_State *J)
+{
+  GCtrace *root = traceref(J, J->cur.root);
+  TraceNo previous = root->ir[REF_BASE].op2;
+  if (previous) {  /* The root is stitched to another trace. */
+    GCtrace *T = traceref(J, previous);
+    if (T && T->link == root->traceno) {
+      T->link = 0;
+      T->gmod_next = NULL;
+    }
+  } else {
+    lj_trace_flush(J, root->traceno);
+  }
+}
+
+/* Is the call to be stitched? */
+static int rec_call_manytargets(jit_State *J, BCReg func)
+{
+  MRef *noted = rec_manycalls_entry(J);
+  GCtrace *T;
+  int targets = 0;
+  if (!(gmod_jitcov & GMOD_JC_MANYCALL) || !tvisfunc(&J->L->base[func]) ||
+      tref_isk(getslot(J, func)))
+    return 0;
+  switch (bc_op(J->pc[1])) {  /* As in recff_nyi. */
+  case BC_CALLM: case BC_CALLMT: case BC_RETM: case BC_TSETM:
+    if (!(gmod_jitcov & GMOD_JC_MRES)) return 0;
+    break;
+  default:
+    break;
+  }
+  if (mref(*noted, const BCIns) == J->pc) return 1;
+  if (!mref(J->cur.gmod_callpc, const BCIns))
+    setmref(J->cur.gmod_callpc, J->pc);
+  if (!J->cur.root) return 0;
+  for (T = traceref(J, J->cur.root); ; T = traceref(J, T->nextside)) {
+    if (mref(T->gmod_callpc, const BCIns) == J->pc &&
+	++targets == GMOD_CALL_TARGETS) {
+      setmref(*noted, J->pc);
+      rec_drop_tree(J);
+      lj_trace_err(J, LJ_TRERR_RETRY);
+    }
+    if (!T->nextside) return 0;
+  }
+}
+#endif
+
 /* Record call. */
 void lj_record_call(jit_State *J, BCReg func, ptrdiff_t nargs)
 {
@@ -2677,6 +2744,15 @@ void lj_record_ins(jit_State *J)
     rc = (BCReg)(J->L->top - J->L->base) - ra - LJ_FR2;
     /* fallthrough */
   case BC_CALL:
+#if LUAJIT_GMOD && LJ_FR2 && LJ_TARGET_X64
+    if (rec_call_manytargets(J, ra)) {
+      for (rb = 1; rb < rc; rb++)
+	(void)getslot(J, ra+LJ_FR2+rb);  /* Ensure all args have a reference. */
+      GMOD_JIT_EVENT(J, GMOD_JE_MANYCALL, 0, 0);
+      lj_ffrecord_stitch_call(J, ra, (BCReg)rc-1);
+      break;
+    }
+#endif
     lj_record_call(J, ra, (ptrdiff_t)rc-1);
     break;
 

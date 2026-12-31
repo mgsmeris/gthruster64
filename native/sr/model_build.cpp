@@ -87,9 +87,10 @@ BuildStatus ModelBuildService::finish(ModelBuild& build, StudioHardwareData* har
         const int total = build.mdl_.header().numTextures;
         while (build.nextTexture_ < total) {
             if (!resolveNextMaterial(build, budget == kNoBudget)) {
-                // The others load meanwhile: one after the other, a model would take a frame for each of its textures.
-                build.nextRequest_ = std::max(build.nextRequest_, build.nextTexture_ + 1);
-                while (build.nextRequest_ < total && std::chrono::steady_clock::now() - start < budget) requestMaterial(build.mdl_, materials_, build.nextRequest_++);
+                // The others load meanwhile: one after the other, a model would take a frame for each of its textures. From this one on, as it
+                // may be a material whose load decides how the next are read.
+                build.nextRequest_ = std::max(build.nextRequest_, build.nextTexture_);
+                while (build.nextRequest_ < total && std::chrono::steady_clock::now() - start < budget) locateMaterial(build.mdl_, materials_, build.nextRequest_++, false);
                 return BuildStatus::Pending;
             }
             if (build.nextTexture_ < total && std::chrono::steady_clock::now() - start >= budget) return BuildStatus::Pending;

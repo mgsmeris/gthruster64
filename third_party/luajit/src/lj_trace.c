@@ -307,6 +307,9 @@ int lj_trace_flushall(lua_State *L)
   J->freetrace = 0;
   /* Clear penalty cache. */
   memset(J->penalty, 0, sizeof(J->penalty));
+#if LUAJIT_GMOD
+  memset(J->gmod_manycalls, 0, sizeof(J->gmod_manycalls));
+#endif
   /* Free the whole machine code and invalidate all exit stub groups. */
   lj_mcode_free(J);
 #if LUAJIT_GMOD

@@ -102,6 +102,14 @@ private:
 class StagedMaterialSource final : public MaterialSource {
 public:
     MaterialInfo findMaterial(const char* path) override { return describe(&entry(path)); }
+    MaterialInfo locateMaterial(const char* path) override {
+        Entry& asked = entry(path);
+        loading(&asked, true);
+        MaterialInfo info;
+        info.material = &asked;
+        info.isError = asked.hash % 3 == 0;
+        return info;
+    }
     void* lookUp(const char* path) override { return &entry(path); }
     bool loading(void* material, bool start) override {
         auto& asked = *static_cast<Entry*>(material);

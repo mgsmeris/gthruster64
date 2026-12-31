@@ -11,7 +11,9 @@
 //   calls     writes which proxies the model draws call to this file; callsagainst compares with such a file (needs the same models=)
 //   pictures  writes what the flashlight cases of calls show (the pair system=game renderer=ours, or system=ours studio=game, which has the
 //             flexes of faces); picturesagainst compares with it.
-//   proppass  1: times what the static prop pass asks for the props among the models, all of them loaded at once; ours only
+//   proppass  1: times what the static prop pass asks for the props among the models, all of them loaded at once, and their draws as
+//             entities (model_prepare_test.h); ours only
+//   lists     1: asks for each model's materials before it loads the model, as the engine does for a precached one; the times are printed
 //   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
 //             shots writes its pictures, moves prints what small steps of the light change in them, cost prints only the graphics card's
 //             time for a prop that fills the picture
@@ -21,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,6 +47,7 @@
 #include "flashlight_shadow_test.h"
 #include "../sa12/gpu_passes.h"
 #include "model_proxy_test.h"
+#include "model_prepare_test.h"
 #include "prop_pass_test.h"
 #include "test_console.h"
 #include "test_crash.h"
@@ -563,7 +567,8 @@ int main(int argc, char** argv) {
     constexpr int kFramesToStream = 3;   // a model is compared when its own textures are there
     g64ms::IMaterial* stand = system->FindMaterial("models/debug/debugwhite", "Other textures", true, nullptr);
     stand->IncrementReferenceCount();
-    const bool propPass = option(argc, argv, "proppass", "") == "1";
+    const bool propPass = option(argc, argv, "proppass", "") == "1", listsFirst = option(argc, argv, "lists", "0") == "1";
+    std::chrono::duration<double, std::milli> listTime{}, loadTime{};
     bool propsPassed = false;
     const size_t loadedAtOnce = propPass ? chosen.size() : kLoadedAtOnce;
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
@@ -601,7 +606,16 @@ int main(int argc, char** argv) {
                     model->flexes.assign(static_cast<size_t>((std::max)(header.numFlexDesc, 1)), 0.5f);
                     g_models.push_back(std::move(model));
                     Model& placed = *g_models.back();
-                    if (!studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware)) {
+                    const auto listing = std::chrono::steady_clock::now();
+                    if (listsFirst) {
+                        std::array<sr::Material*, 128> list;
+                        studio->GetMaterialList(placed.files.mdl.data(), static_cast<int>(list.size()), list.data());
+                    }
+                    const auto loading = std::chrono::steady_clock::now();
+                    const bool built = studio->LoadModel(placed.files.mdl.data(), placed.files.vtx.data(), &placed.hardware);
+                    listTime += loading - listing;
+                    loadTime += std::chrono::steady_clock::now() - loading;
+                    if (!built) {
                         ++refused;
                         g_models.pop_back();
                         continue;
@@ -844,6 +858,9 @@ int main(int argc, char** argv) {
             }
             if (sr::PropPass* pass = get ? get() : nullptr) parity::PropPassTest(*pass, [](bool ok, const char* what) { check(ok, what); }).run(props);
             else check(false, "the studio renderer has a prop pass");
+            std::vector<sr::DrawModelInfo> infos;
+            for (const auto& prop : props) infos.push_back(prop.info);
+            parity::ModelPrepareTest(*system, *studio, g_width, g_height).run(std::move(infos));
         }
         studio->EndFrame();
         if (frames % 8 == 0) {
@@ -865,6 +882,7 @@ int main(int argc, char** argv) {
     }
     system->Flush(true);
     std::printf("  %zu frames, %zu models loaded, %zu refused, %zu draws, %zu pictures with something in them\n", frames, loaded, refused, drawn, seen);
+    std::printf("  %.1f ms in GetMaterialList before the models' load, %.1f ms in LoadModel\n", listTime.count(), loadTime.count());
     check(colours.models() > 0 && colours.failures() == 0, "the models' colour is in their materials after each draw",
           std::to_string(colours.models()) + " models, " + std::to_string(colours.failures()) + " differences" + (colours.failures() ? ", first " + colours.firstFailure() : ""));
     if (!calls.empty()) check(proxyCalls.write(calls) && proxyCalls.calls() > 0, "the proxies the draws call are written down", std::to_string(proxyCalls.calls()) + " calls, " + std::to_string(proxyCalls.eyeVars()) + " variables of eyes");

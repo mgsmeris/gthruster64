@@ -111,7 +111,7 @@ for (const w of document.querySelectorAll('.wrap')) {
         });
         Panel(b, "The rest of a frame", "Averages per frame.", () => Counts(b, a));
         Panel(b, $"Slow frames: {a.SlowFrames.Count}", "Frames over twice the running median and over 8 ms, by what took the extra time. The worst are kept with their scopes, stacks and Lua rows.", () => SlowFrames(b, a));
-        if (a.Lua.Count > 0) Panel(b, "Lua", "Own time without what it calls. Rows of different kinds overlap: a hook contains the functions that ran in it. Sampled rows have no exact call count; of very short calls only a part is timed and the rest count as the average of those.", () => LuaTables(b, a));
+        if (a.Lua.Count > 0) Panel(b, "Lua", "Own time without what it calls. Rows of different kinds overlap: a hook contains the functions that ran in it. Sampled rows have no exact call count; of very short calls only a part is timed and the rest count as the average of those." + a.LuaTimesNote, () => LuaTables(b, a));
         if (a.GpuPasses.Count > 0) Panel(b, "Graphics card, by pass", "Milliseconds per frame.", () =>
         {
             b.Append("<table>");
@@ -289,7 +289,7 @@ for (const w of document.querySelectorAll('.wrap')) {
         {
             t.AppendLine("Lua, own time:");
             foreach (var (row, cells) in s.Data.Lua.Take(MostLua))
-                if (a.File.LuaRows.TryGetValue(row, out var r)) t.AppendLine($"{cells.Exclusive / SessionFile.TimeUnitsPerMs,8:F2}  {SessionAnalysis.LuaName(r)}{(r.Counted ? $" x{cells.Calls}" : "")}");
+                if (a.File.LuaRows.TryGetValue(row, out var r)) t.AppendLine($"{cells.Exclusive / SessionFile.TimeUnitsPerMs,8:F2}  {SessionAnalysis.LuaName(r)}{(r.Counted && cells.Calls > 0 ? $" x{cells.Calls}" : "")}");
         }
         b.Append($"<code>{E(t.ToString())}</code>");
     }

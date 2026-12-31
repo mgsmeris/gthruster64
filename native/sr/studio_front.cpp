@@ -871,8 +871,7 @@ int StudioRenderFront::GetMaterialList(void* studioHdr, int count, Material** ma
     MdlView mdl;
     if (!attached() || !studioHdr || !openHeader(studioHdr, &mdl)) return 0;
     const int available = std::min(count, mdl.header().numTextures);
-    uint32_t headerFlags = 0;
-    for (int i = 0; i < available; ++i) materials[i] = static_cast<Material*>(resolveMaterial(mdl, *services_->materials, i, &headerFlags).material);
+    for (int i = 0; i < available; ++i) materials[i] = static_cast<Material*>(locateMaterial(mdl, *services_->materials, i, true));
     return available;
 }
 
@@ -927,8 +926,7 @@ StudioRenderFront::PendingMaterials& StudioRenderFront::pendingMaterialsOf(MdlHa
 void* StudioRenderFront::pendingMaterial(PendingMaterials& pending, const MdlView& mdl, int texture) {
     std::optional<void*>& material = pending.materials[static_cast<size_t>(texture)];
     if (!material) {
-        uint32_t headerFlags = 0;   // the build sets them
-        material = resolveMaterial(mdl, *services_->materials, texture, &headerFlags, false).material;   // the build complains
+        material = locateMaterial(mdl, *services_->materials, texture, false);   // the build complains
         if (*material) services_->materials->retain(*material);
     }
     return *material;

@@ -67,7 +67,7 @@ int wmain(int argc, wchar_t** argv)
 
     session::Settings s;
     s.folder = std::wstring(argv[1]) + L"\\";
-    s.info = "version=test\n";
+    s.info = "version=test\nlua_exact_one_frame_in=" + std::to_string(luacost::ExactTimesOneFrameIn) + "\n";
     s.ticksPerMs = g_ticksPerMs;
     s.game.totals = [](session::FrameTotals& t) { t = {}; };
     s.game.state = [](char (&map)[64]) { strcpy_s(map, "rp_lua"); return session::PlayState::Playing; };

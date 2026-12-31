@@ -19,6 +19,7 @@
 #include "lj_jit.h"
 #endif
 #include "lj_gmod.h"
+#include "lj_vm.h"
 
 /* -- Frames -------------------------------------------------------------- */
 
@@ -193,6 +194,19 @@ static TValue *debug_localname(lua_State *L, const lua_Debug *ar,
   GCfunc *fn = frame_func(frame);
   BCPos pc = debug_framepc(L, fn, nextframe);
   if (!nextframe) nextframe = L->top+LJ_FR2;
+#if LUAJIT_GMOD && LJ_HASJIT && LJ_FR2 && LJ_TARGET_X64
+  /* gthruster64: a trace stitched around the call has put slots of its own in
+  ** between (lj_ffrecord.c). They are not the caller's: its slots end where they
+  ** do in the interpreter.
+  */
+  else if (frame_iscont(nextframe)) {
+    ASMFunction cont = frame_contf(nextframe);
+    if (cont == lj_cont_stitch)
+      nextframe -= 2+LJ_FR2;
+    else if (cont == lj_cont_stitchra || cont == lj_cont_stitchnop)
+      nextframe--;
+  }
+#endif
   if ((int)slot1 < 0) {  /* Negative slot number is for varargs. */
     if (pc != NO_BCPOS) {
       GCproto *pt = funcproto(fn);

@@ -1,6 +1,7 @@
 #include "material.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cstdio>
@@ -161,6 +162,11 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
     readTint(publishedTint_);
 }
 
+void Material::keepShadowBlock(const ShadowBlock& kept) {
+    if (shadowBlock_.block) shadowBlock_.block->release();
+    shadowBlock_ = kept;
+}
+
 void Material::readTint(float tint[4]) const {
     const MaterialVar* color = commonVar(kColorVar);
     const MaterialVar* alpha = commonVar(kAlphaVar);
@@ -258,21 +264,24 @@ void Material::awaitLoad() const {
     if (t_loading != this) dict_.loader().await(*ticket_);
 }
 
-bool Material::pendingHasProxies() {
-    Declared declared = declared_.load(std::memory_order_acquire);
-    if (declared == Declared::Unknown) {
-        const std::unique_ptr<VmtDoc> document = dict_.readDocument(name_);
-        bool proxies = false;
-        if (document && document->root() != VmtDoc::kNone) {
-            // Also in a section for some shader level, which the load alone decides on.
-            const auto declares = [&](uint32_t section) { const uint32_t list = document->find(section, "Proxies"); return list != VmtDoc::kNone && document->firstChild(list) != VmtDoc::kNone; };
-            proxies = declares(document->root());
-            for (uint32_t child = document->firstChild(document->root()); !proxies && child != VmtDoc::kNone; child = document->next(child)) proxies = declares(child);
-        }
-        declared = proxies ? Declared::Proxies : Declared::None;
+uint8_t Material::declaredIn(const VmtDoc& document) {
+    const uint32_t root = document.root();
+    if (root == VmtDoc::kNone) return kDeclarationsRead;
+    // Also in a section for some shader level, which the load alone decides on.
+    const auto declares = [&](uint32_t section) { const uint32_t list = document.find(section, "Proxies"); return list != VmtDoc::kNone && document.firstChild(list) != VmtDoc::kNone; };
+    bool proxies = declares(root);
+    for (uint32_t child = document.firstChild(root); !proxies && child != VmtDoc::kNone; child = document.next(child)) proxies = declares(child);
+    return static_cast<uint8_t>(kDeclarationsRead | (proxies ? kDeclaresProxies : 0) | (equalsNoCase(document.node(root).key, kSubRectShader) ? kDeclaresSubRect : 0));
+}
+
+uint8_t Material::pendingDeclares() {
+    uint8_t declared = declared_.load(std::memory_order_acquire);
+    if (!declared) {
+        const std::unique_ptr<VmtDoc> document = dict_.readDocument(name_, false);   // the load reports what is wrong with the file
+        declared = document ? declaredIn(*document) : kDeclarationsRead;
         declared_.store(declared, std::memory_order_release);
     }
-    return declared == Declared::Proxies;
+    return declared;
 }
 
 void Material::cancelLoad() { dict_.loader().cancel(*ticket_); }
@@ -289,10 +298,15 @@ void Material::requestLoad(G64Priority priority) {
     loader.schedule(ticket_, (std::max)(priority, G64_LOAD));
 }
 
+void Material::loadAhead() {
+    requestLoad(G64_LOAD);
+    if (loadPending() && pendingIsSubRect()) awaitLoad();
+}
+
 bool Material::readVars() {
     if (unread_) {
         unread_ = false;
-        std::unique_ptr<VmtDoc> document = prereadSource_ ? std::move(prereadSource_) : dict_.readDocument(name_);
+        std::unique_ptr<VmtDoc> document = prereadSource_ ? std::move(prereadSource_) : dict_.readDocument(name_, true);
         if (!document) {
             failed_ = true;
             return false;
@@ -338,12 +352,16 @@ MaterialVar* Material::addVar(std::unique_ptr<MaterialVar> var) {
 }
 
 MaterialVar* Material::findOwnVar(std::string_view name) const {
-    const uint16_t symbol = dict_.varSymbol(name, false);
-    if (symbol == kInvalidVarSymbol) return nullptr;
+    const size_t index = findSymbol(MaterialDict::varSymbol(name, false));
+    return index < vars_.size() ? vars_[index].get() : nullptr;
+}
+
+size_t Material::findSymbol(uint16_t symbol) const {
+    if (symbol == kInvalidVarSymbol) return vars_.size();
     // From the last: a shader with a parameter of its own that has a common one's name uses that one (stock 0xE440).
-    for (auto var = vars_.rbegin(); var != vars_.rend(); ++var)
-        if ((*var)->m_nameSymbol == symbol) return var->get();
-    return nullptr;
+    for (size_t index = vars_.size(); index-- > 0;)
+        if (vars_[index]->m_nameSymbol == symbol) return index;
+    return vars_.size();
 }
 
 MaterialVar* Material::commonVar(size_t index) const { return index < vars_.size() ? vars_[index].get() : nullptr; }
@@ -522,7 +540,7 @@ bool Material::buildVars() {
     if (shaderSection_ != VmtDoc::kNone)
         if (const uint32_t proxies = source_->find(shaderSection_, "Proxies"); proxies != VmtDoc::kNone) declaresProxies_ = source_->firstChild(proxies) != VmtDoc::kNone;
 
-    declared_.store(declaresProxies_ ? Declared::Proxies : Declared::None, std::memory_order_release);
+    declared_.store(static_cast<uint8_t>(kDeclarationsRead | (declaresProxies_ ? kDeclaresProxies : 0)), std::memory_order_release);
 
     for (const char* flagName : kFlagVarNames) {
         auto var = std::make_unique<MaterialVar>(flagName, dict_.varSymbol(flagName, true), nullptr);
@@ -767,7 +785,7 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
 }
 
 MaterialVar* Material::knownVar(KnownVar which) {
-    static constexpr const char* kNames[] = {"$treesway", "$lightmap"};
+    static constexpr const char* kNames[] = {"$treesway", "$lightmap", "$translucent_material"};
     static_assert(std::size(kNames) == static_cast<size_t>(KnownVar::Count));
     if (Material* page = subRectPage())
         if (MaterialVar* pageVar = page->knownVar(which)) return pageVar;
@@ -791,11 +809,25 @@ bool Material::readsModelMatrix() {
     return matrixRead_;
 }
 
+// Stock 0xE4F0. The caller keeps the token, 0 at first, for the one name it asks for: the name's symbol, the place the variable had in the
+// material asked last (most callers ask materials of one shader) and whether the two are set. Callers on two threads may share a token.
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
+    constexpr uint32_t kPlaceShift = 16, kPlaceMask = 0xFF, kSet = 1u << 24;
+    static_assert(kMaxVars <= kPlaceMask + 1);
     completeVars();
     if (Material* page = subRectPage())
         if (IMaterialVar* pageVar = page->FindVarFast(name, token)) return pageVar;
-    return findOwnVar(name);
+    std::atomic_ref<unsigned int> kept(*token);
+    const uint32_t known = kept.load(std::memory_order_relaxed);
+    if (known & kSet) {
+        const size_t place = known >> kPlaceShift & kPlaceMask;
+        if (place < vars_.size() && vars_[place]->m_nameSymbol == static_cast<uint16_t>(known)) return vars_[place].get();
+    }
+    const uint16_t symbol = MaterialDict::varSymbol(name, false);
+    const size_t place = findSymbol(symbol);
+    if (place == vars_.size()) return nullptr;
+    kept.store(kSet | static_cast<uint32_t>(place) << kPlaceShift | symbol, std::memory_order_relaxed);
+    return vars_[place].get();
 }
 
 // The modulation goes to the vars, so the shader's initialisation comes first, as in stock (ColorModulate, AlphaModulate 0xD0F0 and
@@ -913,7 +945,9 @@ void Material::Uncache(bool preserveVars) {
         precached_ = false;
         return;
     }
-    prereadSource_.reset();   // of a load job that was taken back: the next load reads the file as it is then
+    // Of a load job that was taken back: the next load reads the file as it is then.
+    prereadSource_.reset();
+    if (unread_) declared_.store(0, std::memory_order_release);
     leaveStateToFrames();
     renderState_.reset();
     translucentAt_.reset();
@@ -925,7 +959,7 @@ void Material::Uncache(bool preserveVars) {
     if (!preserveVars && !(keepVars_ && heldByGame())) {
         onModel_ = false;
         declaresProxies_ = false;   // kept with the vars: buildVars sets it from the .vmt they came from
-        declared_.store(Declared::Unknown, std::memory_order_release);
+        declared_.store(0, std::memory_order_release);
         closeBlockPool();
         discardVars();
         knownVarsFound_ = 0;

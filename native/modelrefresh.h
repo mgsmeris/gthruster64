@@ -23,13 +23,20 @@
 // CStudioHdr keeps another model's header; the virtual model is the model cache's own and names the included
 // models by handle). The walk is the DLL's own (same list, same cast, same InvalidateMdlCache), only with
 // that test before the call. A DLL whose walk is not the known build gets its own walk called, as stock.
+//
+// One mount asks once per error model, a few hundred times in a busy join, and each walk met every entity's memory cold. The holders
+// are not kept from one model of the mount to the next: between two of them game.MountGMA calls Lua, whose collector may run a
+// script's finalizer, and that may give an entity a model. Instead a walk over the client's entities follows the entity list itself,
+// in the same order, and has the memory of the next ones fetched ahead; a virtual model many entities share is searched once per walk.
 // FindMDL and IsErrorModel move before the model cache lock; neither changes anything.
 //
 // The other callers of the two entity walks (a full model reload, engine 1176EA, 11656A, 1D0233) are not
 // touched.
 #pragma once
 #include <windows.h>
+#include <xmmintrin.h>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -80,6 +87,8 @@ struct EntityWalk
     size_t rvaFirst;                      // FirstBaseEntity(list); 0: NextEnt(list, nullptr) gives the first
     size_t rvaNext, rvaCast, rvaSourceType, rvaAnimatingType;
     size_t handleOffset, studioOffset;    // the animating entity's model cache handle and its CStudioHdr*
+    size_t nodesOffset;                   // in the list: its first node, read as FirstBaseEntity and NextBaseEntity do; 0: they are called
+    enginepatch::FunctionSite first, next;   // of those two, where the nodes are read
 };
 
 inline const unsigned char ClientDropCode[] = {
@@ -121,9 +130,10 @@ inline const unsigned char ServerInvalidateCode[] = {
 };
 
 inline const EntityWalk ClientWalk = { 0x2084E0, ClientDropCode, sizeof ClientDropCode, 0x1A1CE0, ClientInvalidateCode, sizeof ClientInvalidateCode,
-                                       0x881F70, true, 0x20DA50, 0x20E130, 0x5DE848, 0x8D4070, 0x8D4048, 0x1AEC, 0x1AF0 };
+                                       0x881F70, true, 0x20DA50, 0x20E130, 0x5DE848, 0x8D4070, 0x8D4048, 0x1AEC, 0x1AF0, 0x80008,
+                                       { 0x20DA50, 0x36, 0xd723aac9b2986b19ull }, { 0x20E130, 0x94, 0x55f34e856e4bbfc9ull } };
 inline const EntityWalk ServerWalk = { 0x372E30, ServerDropCode, sizeof ServerDropCode, 0x2BC570, ServerInvalidateCode, sizeof ServerInvalidateCode,
-                                       0xDE43F0, false, 0, 0x3431F0, 0x8302A4, 0xD7EC70, 0xD81CB0, 0x1700, 0x16F8 };
+                                       0xDE43F0, false, 0, 0x3431F0, 0x8302A4, 0xD7EC70, 0xD81CB0, 0x1700, 0x16F8, 0, {}, {} };
 
 inline unsigned char* g_engine;
 
@@ -140,10 +150,39 @@ template <class R, class... A> R VCall(void* object, size_t offset, A... args)
 
 template <class T> T Read(const void* at, size_t offset) { T value; memcpy(&value, static_cast<const char*>(at) + offset, sizeof value); return value; }
 
+// Whether a virtual model includes the given model, asked once per walk for the virtual models that many entities share.
+class IncludeSearch
+{
+public:
+    explicit IncludeSearch(uint16_t handle) : handle_(handle) {}
+
+    bool Includes(const char* virtualModel)
+    {
+        Answer& answer = answers_[(reinterpret_cast<uintptr_t>(virtualModel) >> 4) % Answers];
+        if (answer.virtualModel != virtualModel) answer = { virtualModel, Search(virtualModel) };
+        return answer.includes;
+    }
+
+private:
+    bool Search(const char* virtualModel) const
+    {
+        const char* groups = Read<const char*>(virtualModel, VirtualGroups);
+        const int count = Read<int>(virtualModel, VirtualGroupCount);
+        for (int i = 0; groups && i < count; i++)
+            if (static_cast<uint16_t>(Read<uintptr_t>(groups, size_t(i) * VirtualGroupStride)) == handle_) return true;
+        return false;
+    }
+
+    static constexpr size_t Answers = 128;   // a virtual model that meets another in its place is searched again
+    struct Answer { const char* virtualModel; bool includes; };
+    const uint16_t handle_;
+    Answer answers_[Answers] = {};
+};
+
 // True when the entity's cached model data comes from the given model: it is the entity's model, one of the
 // models its virtual model includes, or its header is the CStudioHdr's root or one of the include headers it
 // has looked up. The virtual model is alive while the CStudioHdr is: the entity holds its model locked.
-inline bool HoldsModel(const void* animating, size_t handleOffset, size_t studioOffset, uint16_t handle, const void* header)
+inline bool HoldsModel(const void* animating, size_t handleOffset, size_t studioOffset, uint16_t handle, const void* header, IncludeSearch& includes)
 {
     if (Read<uint16_t>(animating, handleOffset) == handle) return true;
     const void* studio = Read<const void*>(animating, studioOffset);
@@ -156,14 +195,8 @@ inline bool HoldsModel(const void* animating, size_t handleOffset, size_t studio
         for (int i = 0; headers && i < count; i++)
             if (headers[i] == header) return true;
     }
-    if (const char* model = Read<const char*>(studio, StudioVirtualModel))
-    {
-        const char* groups = Read<const char*>(model, VirtualGroups);
-        const int count = Read<int>(model, VirtualGroupCount);
-        for (int i = 0; groups && i < count; i++)
-            if (static_cast<uint16_t>(Read<uintptr_t>(groups, size_t(i) * VirtualGroupStride)) == handle) return true;
-    }
-    return false;
+    const char* virtualModel = Read<const char*>(studio, StudioVirtualModel);
+    return virtualModel && includes.Includes(virtualModel);
 }
 
 // A walk resolved in a loaded DLL.
@@ -180,6 +213,7 @@ struct Walker
     void* sourceType; void* animatingType;
     InvalidateFn invalidate;
     size_t handleOffset, studioOffset;
+    size_t nodesOffset = 0;   // 0: the entities come from first and next
 };
 
 inline Walker Resolve(unsigned char* base, const EntityWalk& walk)
@@ -188,7 +222,7 @@ inline Walker Resolve(unsigned char* base, const EntityWalk& walk)
              walk.rvaFirst ? reinterpret_cast<Walker::FirstFn>(base + walk.rvaFirst) : nullptr,
              reinterpret_cast<Walker::NextFn>(base + walk.rvaNext), reinterpret_cast<Walker::CastFn>(base + walk.rvaCast),
              base + walk.rvaSourceType, base + walk.rvaAnimatingType, reinterpret_cast<Walker::InvalidateFn>(base + walk.rvaInvalidate),
-             walk.handleOffset, walk.studioOffset };
+             walk.handleOffset, walk.studioOffset, walk.nodesOffset };
 }
 
 // Walker::cast for one walk over the entities, asked once per class. What __RTDynamicCast answers for an object depends only on the
@@ -218,28 +252,85 @@ private:
     Answer answers_[Answers] = {};
 };
 
+// The client's entity list: a chain of nodes, the first at Walker::nodesOffset. A node without an object, or whose object is no
+// entity, is passed over.
+struct EntityNode
+{
+    void* object;   // IClientUnknown
+    char serial[0x10];
+    const EntityNode* next;
+};
+static_assert(offsetof(EntityNode, next) == 0x18);
+constexpr size_t SlotBaseEntity = 0x38;
+
+// Calls `visit` with every entity, in the order of the DLL's own walk.
+template <class Visit>
+void ForEachEntity(const Walker& walker, Visit&& visit)
+{
+    if (!walker.nodesOffset)
+    {
+        for (void* entity = walker.first ? walker.first(walker.list) : walker.next(walker.list, nullptr); entity; entity = walker.next(walker.list, entity))
+            visit(entity);
+        return;
+    }
+    constexpr int NodesAhead = 16;
+    const auto* const start = Read<const EntityNode*>(walker.list, walker.nodesOffset);
+    const EntityNode* ahead = start;
+    const auto fetchNext = [&]
+    {
+        if (!ahead) return;
+        // Where the fields of an animating entity are. A fetch beyond a smaller object does no harm.
+        _mm_prefetch(static_cast<const char*>(ahead->object), _MM_HINT_T0);
+        _mm_prefetch(static_cast<const char*>(ahead->object) + walker.handleOffset, _MM_HINT_T0);
+        ahead = ahead->next;
+    };
+    for (int i = 0; i < NodesAhead; i++) fetchNext();
+    for (const EntityNode* node = start; node; node = node->next)
+    {
+        fetchNext();
+        if (!node->object) continue;
+        if (void* entity = VCall<void*>(node->object, SlotBaseEntity)) visit(entity);
+    }
+}
+
 // The DLL's own walk with the test before each InvalidateMdlCache.
 inline void DropHolders(const Walker& walker, uint16_t handle, const void* header)
 {
     uint64_t visited = 0, dropped = 0;
     ClassCasts casts(walker);
-    void* entity = walker.first ? walker.first(walker.list) : walker.next(walker.list, nullptr);
-    for (; entity; entity = walker.next(walker.list, entity))
+    IncludeSearch includes(handle);
+    // The entities are tested a few at a time, their CStudioHdrs fetched together.
+    constexpr size_t BatchSize = 16;
+    void* batch[BatchSize];
+    size_t waiting = 0;
+    const auto testBatch = [&]
+    {
+        for (size_t i = 0; i < waiting; i++)
+        {
+            if (!HoldsModel(batch[i], walker.handleOffset, walker.studioOffset, handle, header, includes)) continue;
+            walker.invalidate(batch[i]);
+            dropped++;
+        }
+        waiting = 0;
+    };
+    ForEachEntity(walker, [&](void* entity)
     {
         void* animating = casts.Animating(entity);
-        if (!animating) continue;
+        if (!animating) return;
         visited++;
-        if (!HoldsModel(animating, walker.handleOffset, walker.studioOffset, handle, header)) continue;
-        walker.invalidate(animating);
-        dropped++;
-    }
+        _mm_prefetch(Read<const char*>(animating, walker.studioOffset), _MM_HINT_T0);
+        batch[waiting++] = animating;
+        if (waiting == BatchSize) testBatch();
+    });
+    testBatch();
     Count(g_visited, visited);
     Count(g_dropped, dropped);
 }
 
 inline bool KnownWalk(const unsigned char* base, const EntityWalk& walk)
 {
-    return !memcmp(base + walk.rvaDrop, walk.dropCode, walk.dropSize) && !memcmp(base + walk.rvaInvalidate, walk.invalidateCode, walk.invalidateSize);
+    return !memcmp(base + walk.rvaDrop, walk.dropCode, walk.dropSize) && !memcmp(base + walk.rvaInvalidate, walk.invalidateCode, walk.invalidateSize) &&
+           (!walk.nodesOffset || (enginepatch::MatchesBuild(base, walk.first) && enginepatch::MatchesBuild(base, walk.next)));
 }
 
 // The drop the engine would make through `dll` (the client's or server's interface): the narrowed walk when the

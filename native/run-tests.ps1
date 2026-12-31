@@ -67,8 +67,14 @@ $tests = @(
     New-Test engineframetest
     New-Test posebufferstest
     New-Test packetstest
+    New-Test sqlfilestest
     New-Test entitywalktest
+    New-Test predictioncopytest
+    New-Test sequencetest
     New-Test lightmarkstest
+    New-Test lightblockstest
+    New-Test depthfilltest
+    New-Test treewalkstest
     New-Test farviewtest
     New-Test propdrawtest
     New-Test propambienttest
@@ -77,8 +83,10 @@ $tests = @(
     New-Test videooptionstest
     New-Test spawnmenutest
     New-Test steamprogresstest
+    New-Test modelrefreshtest
     New-Test fontcachetest
     New-Test textdrawtest
+    New-Test picturestest "`"$work\picturestest`""
     New-Test fstest
     New-Test dctest
     New-Test srtest

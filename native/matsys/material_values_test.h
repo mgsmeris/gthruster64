@@ -197,9 +197,8 @@ private:
         is(make(kName, 64, 64, IMAGE_FORMAT_BGRA8888, MATERIAL_RT_DEPTH_NONE, 0), first, "64x64, format 12, flags 80a10c", "without one again");
         emptied("and it is empty");
         is(texture(kName), first, "64x64, format 12, flags 80a10c", "FindTexture gives it too");
-        first->DecrementReferenceCount();
 
-        // Every call held it once.
+        // Every call that made it held it once; FindTexture hands out no reference (0x1BE00).
         for (int held = 7; held > 1; --held) first->DecrementReferenceCount();
         first->DeleteIfUnreferenced();
         const bool kept = system_.IsTextureLoaded(kName);

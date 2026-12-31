@@ -253,6 +253,9 @@ typedef enum {
   LJ_TRLINK_STITCH		/* Trace stitching. */
 } TraceLink;
 
+/* gthruster64: slots for call sites with many targets (jit_State). */
+#define GMOD_MANYCALLS		256
+
 /* Trace object. */
 typedef struct GCtrace {
   GCHeader;
@@ -284,6 +287,9 @@ typedef struct GCtrace {
   TraceNo1 link;	/* Linked trace (or self for loops). */
 #if LJ_GC64
   uint32_t gmod_nextmres;	/* gmod_mres of the stitched trace. */
+  /* gthruster64: the first call the trace is specialised to the target of
+  ** (lj_record.c, rec_call_manytargets). */
+  MRef gmod_callpc;
 #endif
   MSize mcloop;		/* Offset of loop start in machine code. */
   uint16_t nchild;	/* Number of child traces (root trace only). */
@@ -534,6 +540,8 @@ typedef struct jit_State {
 #endif
 #if LUAJIT_GMOD
   uint32_t gmod_mres;	/* gthruster64: MULTRES while starting a stitched trace. */
+  /* gthruster64: calls found to have many targets (lj_record.c), by bytecode PC. */
+  MRef gmod_manycalls[GMOD_MANYCALLS];
 #endif
 } jit_State;
 

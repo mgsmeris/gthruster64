@@ -429,6 +429,16 @@ MaterialInfo StockMaterials::findMaterial(const char* path) {
     return describe(system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr));
 }
 
+// Whether a material is the error material is known from the lookup: a file that is there never becomes it.
+MaterialInfo StockMaterials::locateMaterial(const char* path) {
+    if (!loader_) return findMaterial(path);
+    MaterialInfo info;
+    info.material = lookUp(path);
+    if (info.material) loader_->loadAhead(info.material);
+    info.isError = !info.material || static_cast<IMaterial*>(info.material)->IsErrorMaterial();
+    return info;
+}
+
 void* StockMaterials::lookUp(const char* path) {
     return loader_ ? system_.FindMaterialEx(path, kModelTextureGroup, kOnAModel, false, nullptr) : nullptr;
 }

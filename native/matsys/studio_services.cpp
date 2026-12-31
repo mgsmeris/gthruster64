@@ -1,7 +1,9 @@
 #include "studio_services.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <string_view>
 
 #include "mathlib/vector.h"
@@ -190,19 +192,17 @@ sr::OrderedSlot StudioServices::reserveOrdered() {
 sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool tinted) {
     QueuedRenderContext::PreparedBind prepared;
     Material& asked = *materialOf(material);
-    // The block is compared as well: another material's proxy may be Lua, which can change this one within the pass.
     bool ownTint = false;
-    Material* known = inPropPass_ && asked.passBind.pass == propPass_ ? asked.passBind.drawn : nullptr;
-    if (known && known->publishedVars() && known->publishedChangeId() == known->GetChangeID() && (tinted || !known->tintUnpublished())) {
-        prepared.material = known;
-        prepared.block = known->publishedVars();
-    } else {
+    if (!heldBind(asked, tinted, &prepared)) {
+        const VarBlock* const before = asked.publishedVars();
         ownTint = asked.HasProxy();
         if (!context_->prepareBind(asked, proxyData, &prepared, tinted && !ownTint, false)) {
             bindMissing_ = true;
             return {};
         }
         if (inPropPass_ && !ownTint) asked.passBind = {propPass_, prepared.material};
+        // Only a new block has the colours as they are now.
+        if (prepared.material == &asked && prepared.block != before && !ownTint) holdShadow(asked, *prepared.block);
     }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
@@ -227,6 +227,8 @@ sr::RenderFront::ProxyUse StudioServices::proxyUse(void* material) {
 const std::atomic<uint32_t>* StudioServices::proxyChanges() { return &Material::proxyChanges(); }
 void StudioServices::runProxies(void* material, void* proxyData) { materialOf(material)->CallBindProxy(proxyData); }
 bool StudioServices::isTranslucent(void* material) { return materialOf(material)->translucentNow(); }
+
+void StudioServices::loadAhead(void* material) { materialOf(material)->loadAhead(); }
 
 bool StudioServices::materialLoading(void* handle, bool start) {
     const auto loading = [start](Material& material) {
@@ -274,15 +276,57 @@ void* StudioServices::depthMaterial(void* behind, int type) {
 void StudioServices::leaveBound(void* material) { context_->boundByModel(*materialOf(material)); }
 
 void StudioServices::setShadowedMaterial(void* shadow, void* behind) {
-    IMaterialVar* var = sr::shadowedMaterialVar(*materialOf(shadow));
+    Material& material = *materialOf(shadow);
+    MaterialVar* var = material.shadowedMaterialVar();
     if (!var) return;
-    IMaterial* shown = sr::cutsShadow(behind ? materialOf(behind) : nullptr);
-    const uint32_t change = shown ? materialOf(shown)->GetChangeID() : 0;
+    Material* shown = behind ? materialOf(behind) : nullptr;
+    if (shown && !shown->translucentNow() && !shown->IsAlphaTested()) shown = nullptr;   // sr::cutsShadow
+    const uint32_t change = shown ? shown->GetChangeID() : 0;
+    const bool again = material.serial() == shadowed_.shadow && shown == shadowed_.shown && change == shadowed_.shownChange;
+    if (!leftShadowed(material)) ++shadowed_.shadowValues;
     // The copy of the shadow material's variables holds copies of the other's, so a change of those is one of its own.
-    if (static_cast<const MaterialVar*>(var)->storedMaterial() != shown || var->type() != MATERIAL_VAR_TYPE_MATERIAL) var->SetMaterialValue(shown);
-    else if (shown && (var != shadowedVar_ || change != shadowedChange_)) materialOf(shadow)->ReportVarChanged(var);
-    shadowedVar_ = var;
-    shadowedChange_ = change;
+    if (var->type() != MATERIAL_VAR_TYPE_MATERIAL || var->storedMaterial() != shown) var->SetMaterialValue(shown);
+    else if (shown && !again) material.ReportVarChanged(var);
+    shadowed_ = {material.serial(), shown, change, material.GetChangeID(), material.renderStateSerial(), shadowed_.shadowValues};
+}
+
+bool StudioServices::heldBind(Material& asked, bool tinted, QueuedRenderContext::PreparedBind* prepared) const {
+    if (showsShadowed(asked)) {
+        prepared->material = &asked;
+        prepared->block = heldShadow(asked);
+        return prepared->block != nullptr;
+    }
+    // The block is compared as well: another material's proxy may be Lua, which can change this one within the pass.
+    Material* known = inPropPass_ && asked.passBind.pass == propPass_ ? asked.passBind.drawn : nullptr;
+    if (!known || !known->publishedVars() || known->publishedChangeId() != known->GetChangeID() || (!tinted && known->tintUnpublished())) return false;
+    prepared->material = known;
+    prepared->block = known->publishedVars();
+    return true;
+}
+
+bool StudioServices::leftShadowed(const Material& asked) const {
+    return asked.serial() == shadowed_.shadow && asked.GetChangeID() == shadowed_.shadowChange && asked.renderStateSerial() == shadowed_.shadowState;
+}
+
+VarBlock* StudioServices::heldShadow(const Material& shadow) const {
+    const Material& shown = *shadowed_.shown;
+    const Material::ShadowBlock& held = shown.shadowBlock();
+    if (!held.block || held.shadowValues != shadowed_.shadowValues || held.changeId != shown.GetChangeID()) return nullptr;
+    float shadowTint[4], tint[4];
+    shadow.readTint(shadowTint);
+    shown.readTint(tint);
+    return std::equal(shadowTint, std::end(shadowTint), held.shadowTint) && std::equal(tint, std::end(tint), held.tint) ? held.block : nullptr;
+}
+
+void StudioServices::holdShadow(const Material& shadow, VarBlock& block) {
+    if (!showsShadowed(shadow)) return;   // the bind loaded it
+    Material& shown = *shadowed_.shown;
+    if (shown.InMaterialPage()) return;   // the block shows the page, which has the values
+    Material::ShadowBlock held{&block, shadowed_.shadowValues, shown.GetChangeID()};
+    shadow.readTint(held.shadowTint);
+    shown.readTint(held.tint);
+    block.addRef();
+    shown.keepShadowBlock(held);
 }
 
 void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }

@@ -76,11 +76,17 @@ sealed class SessionAnalysis
     public double GameStoppedMs, GameLongestStopMs;
     /// <summary>What the exact Lua times cost on top, estimated; null: they were taken, but how long Lua ran is not known.</summary>
     public double? LuaOverheadShare = 0;
+    /// <summary>The recorder timed the engine's calls into Lua in one of so many frames (native/luacost_rows.h). 1: in all, as recordings before 0.2.88.</summary>
+    readonly int exactLuaOneFrameIn;
+    /// <summary>What the numbers of the Lua rows are, when they are not all exact.</summary>
+    public string LuaTimesNote => exactLuaOneFrameIn == 1 ? ""
+        : $" Calls of hooks, panels, entities and timers were timed and counted in one frame of {exactLuaOneFrameIn}, chosen at random, and the counts are scaled to all frames; in the others their time is sampled.";
     readonly double scopeNs;
 
     public SessionAnalysis(SessionFile file)
     {
         File = file;
+        exactLuaOneFrameIn = int.TryParse(file.Info.GetValueOrDefault("lua_exact_one_frame_in"), out var frames) && frames > 1 ? frames : 1;
         scopeNs = double.TryParse(file.Info.GetValueOrDefault("scope_ns"), out var ns) ? ns : 0;
         BuildFrames();
         if (Play.Count > 0)
@@ -446,8 +452,9 @@ sealed class SessionAnalysis
         if (File.LuaRows.Count == 0) return;
         // native/session/costtest.cpp: up to 2.5 % of the time Lua runs, from run to run; more for scripts that make very many tables.
         // Measured with a script that called no C function, so what the recorder adds to every call from Lua into C is not in it.
-        const double OfLuaTime = 0.025;
-        LuaOverheadShare = Missing("stages") ? null : OfLuaTime * (MeanMs("lua_hooks", Play) + MeanMs("lua_panels", Play)) / Math.Max(1e-9, Average);
+        // With exact times in a share of the frames, and that script calling 2,000 C functions a frame: 1.2 % on average.
+        const double OfLuaTime = 0.025, OfLuaTimeInShare = 0.012;
+        LuaOverheadShare = Missing("stages") ? null : (exactLuaOneFrameIn == 1 ? OfLuaTime : OfLuaTimeInShare) * (MeanMs("lua_hooks", Play) + MeanMs("lua_panels", Play)) / Math.Max(1e-9, Average);
     }
     public string OverheadLine()
     {
@@ -458,6 +465,7 @@ sealed class SessionAnalysis
         {
             null => $"at least {measured} of the frame time ({parts}; what the exact Lua times cost is not in it and not known)",
             0 => $"{measured} of the frame time ({parts}; no exact Lua times were taken)",
+            double lua when exactLuaOneFrameIn > 1 => FormattableString.Invariant($"about {(OverheadShare + lua) * 100:F1} % of the frame time ({measured} for {parts}; about {lua * 100:F1} % estimated for the Lua times, exact in one frame of {exactLuaOneFrameIn})"),
             double lua => FormattableString.Invariant($"about {(OverheadShare + lua) * 100:F1} % of the frame time ({measured} for {parts}; about {lua * 100:F1} % estimated for the exact Lua times, without what they add to calls from Lua into C functions)"),
         };
     }
@@ -582,7 +590,7 @@ static class SessionReport
         {
             t.AppendLine().AppendLine("Lua, own time in ms per frame");
             foreach (var l in a.Lua.Where(l => l.Row.Kind is 7 or 8).Take(8))
-                t.AppendLine($"  {Cut(SessionAnalysis.LuaName(l.Row), 60),-60}{l.SelfMs / a.Play.Count,8:F3}{(l.Row.Counted ? $"  {l.Calls} calls" : "  sampled")}");
+                t.AppendLine($"  {Cut(SessionAnalysis.LuaName(l.Row), 60),-60}{l.SelfMs / a.Play.Count,8:F3}{(l.Row.Counted ? $"  {(a.LuaTimesNote.Length > 0 ? "about " : "")}{l.Calls} calls" : "  sampled")}");
         }
         if (a.Markers.Count > 0) t.AppendLine().AppendLine($"Markers (F9): {a.Markers.Count}; the worst frame of the 5 s before each: " +
             string.Join(", ", a.Markers.Take(10).Select(m => m.Before.Count == 0 ? "-" : $"{m.Before.Max(x => x.Ms):F0} ms")));

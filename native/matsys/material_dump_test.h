@@ -1,9 +1,11 @@
 // Part of moduletest: everything Lua's IMaterial:GetKeyValues() shows of many of the game's materials, written to a file by a run over
 // the game's material system and compared with that file by a run over ours: each variable's name, place, type and value, the shader,
-// and what the console said while they loaded.
+// and what the console said while they loaded. And which variable FindVarFast finds with tokens that go from one material to the next.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -51,6 +53,8 @@ public:
 
     static Records read(g64ms::IMaterialSystem& system, const std::vector<std::string>& names, const std::function<void()>& pump = [] {}) {
         Records records;
+        std::array<unsigned int, kAsked.size()> tokens = {};
+        std::vector<g64ms::IMaterial*> materials;
         for (const std::string& name : names) {
             pump();
             // As the client's Material(): it asks for the height, which loads the textures. Every other one as a model's (context 1).
@@ -65,9 +69,15 @@ public:
             const int count = material->ShaderParamCount();
             record.push_back(std::string("(shader)\t") + material->GetShaderName());
             for (int v = 0; v < count; ++v) record.push_back(std::string(vars[v]->GetName()) + "\t" + valueOf(*vars[v]));
+            for (size_t asked = 0; asked < kAsked.size(); ++asked) {
+                const g64ms::IMaterialVar* found = material->FindVarFast(kAsked[asked], &tokens[asked]);
+                record.push_back(std::string("(FindVarFast ") + kAsked[asked] + ")\t" + (found ? "variable " + std::to_string(std::find(vars, vars + count, found) - vars) : "none"));
+            }
+            materials.push_back(material);
             recompute(*material, record);
             if (name != kKept) replace(*material, record);
         }
+        timeFindVarFast(materials);
         return records;
     }
 
@@ -128,6 +138,23 @@ public:
     static constexpr const char* kKept = "models/props_c17/furniturefridge001a";   // read once more at the end of the run
 
 private:
+    // Common variables, one with other letters, one that most shaders have not and one that none has.
+    static constexpr std::array<const char*, 7> kAsked = {"$color", "$alpha", "$basetexture", "$BaseTexture", "$detail", "$translucent_material", "$g64test_none"};
+
+    static void timeFindVarFast(const std::vector<g64ms::IMaterial*>& materials) {
+        constexpr int kRounds = 200;
+        for (const char* name : {"$basetexture", "$g64test_none"}) {
+            unsigned int token = 0;
+            double least = 1e12;
+            for (int round = 0; round < kRounds; ++round) {
+                const auto start = std::chrono::steady_clock::now();
+                for (g64ms::IMaterial* material : materials) material->FindVarFast(name, &token);
+                least = (std::min)(least, std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / static_cast<double>(materials.size()));
+            }
+            std::printf("  FindVarFast %s: %.1f ns\n", name, least);
+        }
+    }
+
     // New keys over a material that has a file: a patch file's own changes come on top of them.
     static void replace(g64ms::IMaterial& material, Record& record) {
         if (material.IsErrorMaterial()) return;

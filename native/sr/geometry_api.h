@@ -72,6 +72,9 @@ public:
     virtual ~MaterialSource() = default;
     // Waits for the material's load.
     virtual MaterialInfo findMaterial(const char* path) = 0;
+    // Only `material` and `isError` of the same, for a caller that needs no more yet or asks findMaterial later: starts the load, and waits
+    // for it only when what a later call finds depends on it.
+    virtual MaterialInfo locateMaterial(const char* path) { return findMaterial(path); }
     // The same in steps, for a caller that must not wait: the object, whether its load is still running (`start`: one that has none is
     // started), and what findMaterial says of it once it is not. A source that answers lookUp with null loads inside findMaterial.
     virtual void* lookUp(const char* path) { (void)path; return nullptr; }

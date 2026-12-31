@@ -21,6 +21,7 @@
 #include "lj_trace.h"
 #include "lj_snap.h"
 #include "lj_target.h"
+#include "lj_dispatch.h"
 #if LJ_HASFFI
 #include "lj_ctype.h"
 #include "lj_cdata.h"
@@ -113,6 +114,12 @@ static MSize snapshot_framelinks(jit_State *J, SnapEntry *map, uint8_t *topslot)
   cTValue *lim = J->L->base - J->baseslot + LJ_FR2;
   GCfunc *fn = frame_func(frame);
   cTValue *ftop = isluafunc(fn) ? (frame+funcproto(fn)->framesize) : J->L->top;
+#if LUAJIT_GMOD
+  /* gthruster64: at a call with many targets the function is another one each
+  ** time and checks its own frame, but its arguments may end above that.
+  */
+  if (*J->pc == GMOD_BCINS_CALLFRAME) ftop = J->L->top;
+#endif
 #if LJ_FR2
   uint64_t pcbase = (u64ptr(J->pc) << 8) | (J->baseslot - 2);
   lj_assertJ(2 <= J->baseslot && J->baseslot <= 257, "bad baseslot");

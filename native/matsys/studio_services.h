@@ -74,6 +74,7 @@ public:
     bool hidesLate() override { return occluded_.software().answersLate(); }
     bool drawsPictures() override { return FarImpostors::ready(); }
     bool materialLoading(void* material, bool start) override;
+    void loadAhead(void* material) override;
     void* allocFrameData(size_t bytes, size_t alignment) override;
     uint64_t frameDataSerial() const override { return queue_ ? queue_->bufferSerial() + 1 : 0; }
     sr::SubStream* openSubStream(sr::OrderedSlot slot) override;
@@ -135,9 +136,23 @@ private:
     std::vector<BindRecord*> spareRecords_;
     OccludedProps occluded_;                    // game thread (shaderapi_occluded_props)
     FarImpostors impostors_;                    // game thread (gfx_far_impostors)
-    // The $translucent_material last written, and the change id its material had: the copies a draw reads were made at that.
-    const IMaterialVar* shadowedVar_ = nullptr;
-    uint32_t shadowedChange_ = 0;
+    // What setShadowedMaterial wrote last. The shadow's material holds a reference on `shown` until it has another change id or, uncached,
+    // another shader state.
+    struct Shadowed {
+        uint64_t shadow = 0;                 // the serial of the shadow's material
+        Material* shown = nullptr;           // null: the shadow is not cut
+        uint32_t shownChange = 0;            // the change id of `shown`: the copies a draw reads were made at that
+        uint32_t shadowChange = 0;           // and of the shadow's material after the write
+        uint64_t shadowState = 0;            // its shader state
+        uint64_t shadowValues = 0;           // counts the changes of that material that were not such a write
+    } shadowed_;
+    // The bind `asked` had before, if it is still what a new one would be: for a shadow that shows a mesh's material, and within a prop pass.
+    bool heldBind(Material& asked, bool tinted, QueuedRenderContext::PreparedBind* prepared) const;
+    bool leftShadowed(const Material& asked) const;    // whether `asked` is as setShadowedMaterial left it
+    bool showsShadowed(const Material& asked) const { return shadowed_.shown && leftShadowed(asked); }
+    // The bind of a shadow's material that shows the material of the mesh as it did before; null when it has to be made anew.
+    VarBlock* heldShadow(const Material& shadow) const;
+    void holdShadow(const Material& shadow, VarBlock& block);
     bool bindMissing_ = false;                  // since the last slot was reserved a material was not ready
     FarImpostors::Materials pendingMaterials() const;
 public:

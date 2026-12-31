@@ -540,6 +540,26 @@ LUA_API void gmod_set_typecheck(GmodTypeCheckFn fn)
   gmod_typecheck = fn;
 }
 
+GmodObjectCallFn gmod_objectcall;
+
+LUA_API void gmod_set_objectcall(GmodObjectCallFn fn)
+{
+  gmod_objectcall = fn;
+}
+
+int32_t lj_gmod_objtest(GCudata *ud, void *ask)
+{
+  return ((GmodObjectAsk)ask)(uddata(ud));
+}
+
+/* The table under the registry reference ask answers with, NULL if none. */
+GCtab *lj_gmod_objtab(lua_State *L, GCudata *ud, void *ask)
+{
+  int ref = ((GmodObjectAsk)ask)(uddata(ud));
+  cTValue *tv = ref < 0 ? NULL : lj_tab_getint(tabV(registry(L)), ref);
+  return tv && tvistab(tv) ? tabV(tv) : NULL;
+}
+
 LUA_API void gmod_jitstate(lua_State *L, GmodJitState *s)
 {
   memset(s, 0, sizeof(*s));

@@ -42,6 +42,8 @@ struct NvJitCounts
     uint32_t stitches, stitchesMm;  // traces ended to stitch around a C call; of these, C metamethods
     uint32_t cstops[4];             // C calls that ended a trace: multres next, metamethod/C, special, base-frame tail call
     uint32_t typeChecks;            // calls to the game's type checks recorded as their result (jit_type_checks)
+    uint32_t objectCalls;           // calls to Entity:IsValid and Entity:GetTable recorded without leaving the trace (jit_entity_calls)
+    uint32_t manyCalls;             // traces ended at a call site with many targets (jit_many_targets)
 };
 
 // GC phases reported to the timer, in the order the atomic phase runs them.
@@ -71,8 +73,9 @@ extern "C" lua_State* NewVmGcOffGet();
 extern "C" int NewVmGcOffReady(lua_State* L);
 extern "C" int NewVmGcOffStep(lua_State* L);
 extern "C" void NewVmPairsOrder(bool on);      // lua_pairs_order (lj_gmod.h); before any Lua state
-extern "C" void NewVmJitCov(bool on);          // jit_coverage (lj_gmod.h, gmod_jitcov); before any Lua state
+extern "C" void NewVmJitCov(bool on, bool manyTargets);   // jit_coverage and with it jit_many_targets (lj_gmod.h, gmod_jitcov); before any Lua state
 extern "C" void NewVmTypeChecks(bool on);      // jit_type_checks (luavm.h, TypeCheck); off until called; before any Lua state
+extern "C" void NewVmEntityCalls(bool on);     // jit_entity_calls (luac_compiled.h); off until called; before any Lua state
 extern "C" void NewVmJitEvents(bool on);       // count recorder events for NewVmJitCounts
 extern "C" void NewVmJitCounts(NvJitCounts* c);   // and reset them
 extern "C" void NewVmGcState(lua_State* L, NvGc* s, bool weak);   // weak: walk the weak-table list too

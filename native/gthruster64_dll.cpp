@@ -38,6 +38,7 @@
 #include "readahead.h"
 #include "packcache.h"
 #include "imgresize.h"
+#include "pictures.h"
 #include "panelorder.h"
 #include "spawnicons.h"
 #include "steamprogress.h"
@@ -67,11 +68,20 @@
 #include "physsqrt.h"
 #include "engine/longframe.h"
 #include "engine/packets.h"
+#include "engine/savedreferences.h"
+#include "engine/sqlfiles.h"
 #include "engine/deltamerge.h"
 #include "engine/interptime.h"
 #include "engine/nearestplayer.h"
+#include "engine/posenames.h"
+#include "engine/predictioncopy.h"
+#include "engine/sequencerate.h"
+#include "engine/thinkwalk.h"
 #include "engine/varhistory.h"
 #include "engine/lightmarks.h"
+#include "engine/lightblocks.h"
+#include "engine/depthfill.h"
+#include "engine/treewalks.h"
 #include "engine/weaponfields.h"
 #include "matcache.h"
 #include "memstat.h"
@@ -2736,6 +2746,7 @@ static void InstallSteamProgressOnce()   // game thread: Steam's pipes are made 
     g_steamProgressAt = cl;
     g_steamProgressStub = stub;
     Log("workshop progress: a download's progress is asked for on a thread of its own, every %lu ms", steamprogress::PollMs);
+    Log("workshop files: the files of installed addons are read ahead when a script asks for them");
 }
 
 static void RemoveSteamProgress()
@@ -2752,6 +2763,8 @@ static void LogSteamProgress()   // any thread: reads counters only
     steamprogress::Report& r = steamprogress::g_report;
     const uint64_t asked = r.asked.exchange(0), polls = r.polls.exchange(0), longestMs = r.longestPollMs.exchange(0);
     if (asked) Log("workshop progress (30 s): shown in %llu frames, Steam asked %llu times, longest answer %llu ms", asked, polls, longestMs);
+    const uint64_t items = r.itemsQueued.exchange(0), files = r.filesRead.exchange(0), bytes = r.bytesRead.exchange(0);
+    if (items) Log("workshop files (30 s): %llu addons asked for, %llu files read ahead, %.1f MB", items, files, bytes / 1048576.0);
 }
 
 // The spatial partition (voxelbits.h): boxes and rays pass over empty cells without searching for each.
@@ -2832,7 +2845,7 @@ static void InstallLightCacheOnce()   // game thread, between frames: no light c
 // Work the client repeats for every update packet and every entity in it (engine/packets.h, deltamerge.h, interptime.h, weaponfields.h).
 static void InstallPacketsOnce()   // game thread, between frames: no packet is being read
 {
-    static bool copiesTried, mergeTried, limitsTried, interpTried, fieldsTried;
+    static bool copiesTried, mergeTried, referencesTried, limitsTried, interpTried, fieldsTried;
     if (!copiesTried && OptionOn("packet_baseline_blocks"))
     {
         copiesTried = true;
@@ -2848,6 +2861,15 @@ static void InstallPacketsOnce()   // game thread, between frames: no packet is 
         const char* why = en ? deltamerge::Install(en) : "engine.dll not loaded";
         if (why) Log("packets: merges of baselines and changes not rewritten (%s)", why);
         else Log("packets: baselines and changes are merged in runs of properties");
+    }
+    if (!referencesTried && OptionOn("packet_saved_references"))
+    {
+        auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+        if (!cl) return;   // client.dll comes with the first map: try again then
+        referencesTried = true;
+        const char* why = savedreferences::Install(cl);
+        if (why) Log("packets: saved Lua references not rewritten (%s)", why);
+        else Log("packets: saved Lua references are found by entity");
     }
     if (!limitsTried && OptionOn("packet_ammo_limits"))
     {
@@ -2883,12 +2905,35 @@ static void RemovePackets()
 {
     for (enginepatch::Replacement* patch : { &packets::g_copyPatch, &packets::g_carryPatch })
         if (const char* why = patch->Remove()) Log("packets: a function was not restored (%s)", why);
-    for (const char* why : { deltamerge::g_patch.Remove(), interptime::Remove(), weaponfields::Remove() })
+    for (const char* why : { deltamerge::g_patch.Remove(), interptime::Remove(), weaponfields::Remove(), savedreferences::Remove() })
         if (why) Log("packets: a function was not restored (%s)", why);
 }
 
-// Walks of the client over its entities each frame: the values recorded for interpolation (engine/varhistory.h) and the search of
-// each player for one near it (engine/nearestplayer.h).
+// SQLite of the client asks whether a journal exists without opening it (engine/sqlfiles.h).
+static void InstallSqlFilesOnce()   // game thread
+{
+    static bool tried;
+    const auto cl = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"client.dll"));
+    if (tried || !cl || !OptionOn("sql_file_checks")) return;
+    tried = true;
+    if (const char* why = sqlfiles::Install(cl)) Log("sql files: checks for journals not changed (%s)", why);
+    else Log("sql files: checks for journals no longer open the file");
+}
+
+static void RemoveSqlFiles()
+{
+    if (const char* why = sqlfiles::Remove()) Log("sql files: not restored (%s)", why);
+}
+
+static void LogSqlFiles()   // any thread: reads counters only
+{
+    const uint64_t asked = sqlfiles::g_asked.exchange(0), missing = sqlfiles::g_missing.exchange(0);
+    if (asked) Log("sql files (30 s): %llu checks, %llu of them for files that do not exist", asked, missing);
+}
+
+// Walks of the client over its entities each frame: the values recorded for interpolation (engine/varhistory.h), the search of
+// each player for one near it (engine/nearestplayer.h), the search for entities that think (engine/thinkwalk.h) and what their
+// animation looks up (engine/sequencerate.h, engine/posenames.h); and prediction's copies (engine/predictioncopy.h).
 static void InstallEntityWalksOnce()   // game thread, between frames: no entity is being updated
 {
     static bool tried;
@@ -2905,11 +2950,27 @@ static void InstallEntityWalksOnce()   // game thread, between frames: no entity
         if (const char* why = nearestplayer::Install(cl)) Log("entity walks: search for the nearest player not rewritten (%s)", why);
         else Log("entity walks: players find the one near them without virtual calls");
     }
+    if (OptionOn("client_entity_lookups"))
+    {
+        if (const char* why = thinkwalk::Install(cl)) Log("entity walks: search for entities that think not changed (%s)", why);
+        else Log("entity walks: entities that think are fetched ahead");
+        if (const char* why = sequencerate::Install(cl)) Log("entity walks: rate of a sequence not rewritten (%s)", why);
+        else Log("entity walks: the rate of a sequence looks up only the animations that count");
+        if (const char* why = posenames::Install(cl)) Log("entity walks: search for pose parameters not rewritten (%s)", why);
+        else Log("entity walks: pose parameters are remembered by name");
+    }
+    if (OptionOn("client_prediction_copy"))
+    {
+        if (const char* why = predictioncopy::Install(cl)) Log("entity walks: prediction's copies not rewritten (%s)", why);
+        else Log("entity walks: prediction copies fields by a prepared list");
+    }
 }
 
 static void RemoveEntityWalks()
 {
-    for (const char* why : { varhistory::Remove(), nearestplayer::g_patch.Remove() })
+    if (predictioncopy::g_patch.Installed()) Log("entity walks: prediction used %zu prepared lists", predictioncopy::g_lists.size());
+    for (const char* why : { varhistory::Remove(), nearestplayer::g_patch.Remove(), thinkwalk::g_patch.Remove(), sequencerate::g_patch.Remove(),
+                             posenames::g_patch.Remove(), predictioncopy::Remove() })
         if (why) Log("entity walks: a function was not restored (%s)", why);
 }
 
@@ -3038,6 +3099,63 @@ static void LogLightMarks()
     if (r.walks == r.checked) return;
     Log("light marks: %llu walks, %.0f%% of them for a light that has not changed since its last, %.1f us and %.0f surfaces each; %llu compared with the engine's, no difference",
         r.walks, 100.0 * r.standing / r.walks, r.ticks / g_tscMs * 1000.0 / (r.walks - r.checked), double(r.marked) / r.walks, r.checked);
+}
+
+// The lightmap blocks of dynamic lights and changing light styles (engine/lightblocks.h).
+static void InstallLightBlocksOnce()   // game thread, between frames: no block is being made
+{
+    static bool tried;
+    if (tried || !OptionOn("light_blocks")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = en ? lightblocks::Install(en) : "engine.dll not loaded") Log("light blocks: not rewritten (%s)", why);
+    else Log("light blocks: the light of dynamic lights and changing light styles is added to four texels at a time");
+}
+
+static void RemoveLightBlocks()
+{
+    if (const char* why = lightblocks::Remove()) Log("light blocks: not all restored (%s)", why);
+}
+
+// The world's depth before its materials (engine/depthfill.h).
+static void InstallDepthFillOnce()   // game thread, between frames: no mesh is being built
+{
+    static bool tried;
+    if (tried || !OptionOn("depth_fill")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = en ? depthfill::Install(en) : "engine.dll not loaded") Log("depth fill: not rewritten (%s)", why);
+    else Log("depth fill: the world's depth mesh is written with the builder's fields read once per group of surfaces");
+}
+
+static void RemoveDepthFill()
+{
+    if (const char* why = depthfill::Remove()) Log("depth fill: not restored (%s)", why);
+}
+
+// The world list of a view and the search for water in it (engine/treewalks.h).
+static void InstallTreeWalksOnce()   // game thread, between frames: no view is being built and no map loaded
+{
+    static bool tried;
+    if (tried || !OptionOn("tree_walks")) return;
+    tried = true;
+    auto en = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"engine.dll"));
+    if (const char* why = en ? treewalks::Install(en) : "engine.dll not loaded") Log("tree walks: not rewritten (%s)", why);
+    else Log("tree walks: world lists are gathered in fewer steps, and water in view is looked for in the map's leaves with water first");
+}
+
+static void RemoveTreeWalks()
+{
+    if (const char* why = treewalks::Remove()) Log("tree walks: not all restored (%s)", why);
+}
+
+static void LogTreeWalks()
+{
+    const treewalks::Report r = treewalks::g_report;
+    treewalks::g_report = {};
+    if (!r.searches) return;
+    Log("tree walks: %llu searches for water in view, %llu answered without a walk (%zu leaves with water on this map)",
+        r.searches, r.withoutWalk, treewalks::g_waterLeaves.size());
 }
 
 // Static prop ambient lighting (propambient.h): the sample rays of each light cache entry traced on pool threads while
@@ -3422,8 +3540,8 @@ static void LogJitVm(int seconds, bool positions)   // game thread
     Log("%s", line);
     NvJitCounts c;
     NewVmJitCounts(&c);
-    Log("jit: in %d s %u traces compiled, %u aborted; %u C calls stitched (%u as metamethods); C calls that ended a trace: %u before a multi-value use, %u from a metamethod, %u tail-called in the trace's base frame, %u special, %u type checks recorded as results",
-        seconds, c.traces, c.aborts, c.stitches, c.stitchesMm, c.cstops[0], c.cstops[1], c.cstops[3], c.cstops[2], c.typeChecks);
+    Log("jit: in %d s %u traces compiled, %u aborted; %u C calls stitched (%u as metamethods); C calls that ended a trace: %u before a multi-value use, %u from a metamethod, %u tail-called in the trace's base frame, %u special, %u type checks recorded as results, %u entity calls recorded without leaving the trace, %u traces ended at calls with many targets",
+        seconds, c.traces, c.aborts, c.stitches, c.stitchesMm, c.cstops[0], c.cstops[1], c.cstops[3], c.cstops[2], c.typeChecks, c.objectCalls, c.manyCalls);
     // the 12 worst positions: blacklisted first, then the highest penalty
     for (int k = 0; positions && k < 12; k++)
     {
@@ -3548,12 +3666,16 @@ static void RunTasks(lua_State* main)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallLightMarksOnce();
+        InstallLightBlocksOnce();
+        InstallDepthFillOnce();
+        InstallTreeWalksOnce();
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallPacketsOnce();
+        InstallSqlFilesOnce();
         InstallEntityWalksOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -3583,11 +3705,11 @@ static void RunTasks(lua_State* main)
     }
     if (tasks & TaskVprof)
     {
-        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogTextDraw(); LogFontCache(); LogFontAhead(); LogLightMarks();
+        VprofReport(); HitchSummary(); LogTexStream(); LogMeshStage(); LogQms(); LogBones(); LogPassJobs(); LogParticleJobs(); LogRenderWait(); LogIkGuard(); LogModelRefresh(); LogShadowStat(); LogJit(); LogParticleThreading(); LogTextDraw(); LogFontCache(); LogFontAhead(); LogLightMarks(); LogTreeWalks();
         if (g_newVm) LogGcSummary(true);
     }
     if (tasks & TaskUnpatch) { RemoveRenderWait(); RemoveParticleJobs(); RemovePassJobs(); RemoveEngineFrame(); RemoveGcWorker(); }
-    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemovePoseBuffers(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveFontCache(); RemoveTextDraw(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveLightMarks(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveEntityWalks(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
+    if (tasks & TaskUnpatch) { VprofStop(); sessionmodule::Stop(); UnpatchGcSites(); if (g_newVm) NewVmJitAbort(nullptr); RemoveOpenLog(); RemoveTexStream(); RemoveMeshStage(); RemoveRenderThread(); RemoveBones(); RemovePoseBuffers(); RemoveIkGuard(); RemoveFarView(); RemoveModelRefresh(); RemoveShadowStat(); RemoveDispShadow(); RemoveFontCache(); RemoveTextDraw(); RemoveGlyphLookup(); RemoveVoxelBits(); RemoveTranslucency(); RemovePanelOrder(); RemoveSpawnIcons(); RemoveSteamProgress(); RemoveLightCache(); RemoveLightStyles(); RemoveLightMarks(); RemoveLightBlocks(); RemoveDepthFill(); RemoveTreeWalks(); RemoveFullBatches(); RemovePropDraw(); RemovePropAmbient(); RemovePropRelight(); RemovePhysSqrt(); RemovePackets(); RemoveSqlFiles(); RemoveEntityWalks(); RemoveMatCache(); RemoveLuaCalls(); RemoveEntsGetAll(); RemoveTraceResult(); g_unpatched = true; }
     if ((tasks & TaskProfOff) && g_profiling)
     {
         p_profile_stop(g_profL);
@@ -3637,12 +3759,16 @@ extern "C" void PcallPre(lua_State* L)
         InstallLightCacheOnce();
         InstallLightStylesOnce();
         InstallLightMarksOnce();
+        InstallLightBlocksOnce();
+        InstallDepthFillOnce();
+        InstallTreeWalksOnce();
         InstallFullBatchesOnce();
         InstallPropDrawOnce();
         InstallPropAmbientOnce();
         InstallPropRelightOnce();
         InstallPhysSqrtOnce();
         InstallPacketsOnce();
+        InstallSqlFilesOnce();
         InstallEntityWalksOnce();
         InstallMatCacheOnce();
         InstallEntsGetAllOnce();
@@ -4409,6 +4535,39 @@ static void LogImageResize()
     lastPasses = passes; lastTicks = ticks; lastLeft = left;
 }
 
+// ---- Decoded pictures kept on disk (pictures.h) ------------------------------------------
+// Option picture_store=1. After InstallImageResizeOnce, for the same resources.dll.
+static bool g_picturesOn;
+static void InstallPicturesOnce()
+{
+    static bool tried;
+    if (tried || !OptionOn("picture_store")) return;
+    auto r = reinterpret_cast<unsigned char*>(GetModuleHandleW(L"resources.dll"));
+    if (!r) return;
+    tried = true;
+    const char* why = pictures::Install(r, std::wstring(g_dir) + L"pictures\\");
+    g_picturesOn = !why;
+    Log("picture store: %s%s", why ? "not installed: " : "on", why ? why : "");
+}
+static void RemovePictures()   // at hand-over to a newer instance
+{
+    if (!g_picturesOn) return;
+    if (const char* why = pictures::Remove()) Log("picture store: not taken back: %s", why);
+    g_picturesOn = false;
+}
+static void LogPictures()
+{
+    static uint64_t lastStored, lastStoredTicks, lastMade, lastMadeTicks, lastFast, lastKept;
+    const pictures::Statistics& s = pictures::g_statistics;
+    const uint64_t stored = s.stored, storedTicks = s.storedTicks, made = s.made, madeTicks = s.madeTicks, fast = s.fastPng, kept = s.kept;
+    if (!g_picturesOn || (stored == lastStored && made == lastMade)) return;
+    const picturestore::Store::Contents contents = pictures::g_store->Count();
+    Log("picture store (30 s): %llu pictures from the disk in %.1f ms, %llu made in %.1f ms (%llu by the fast PNG decoder), %llu handed over; it holds %zu, %.0f MB%s",
+        stored - lastStored, pictures::Milliseconds(storedTicks - lastStoredTicks), made - lastMade, pictures::Milliseconds(madeTicks - lastMadeTicks), fast - lastFast,
+        kept - lastKept, contents.pictures, static_cast<double>(contents.bytes) / 1048576.0, pictures::g_store->Ready() ? "" : " (off: not on a solid-state disk)");
+    lastStored = stored; lastStoredTicks = storedTicks; lastMade = made; lastMadeTicks = madeTicks; lastFast = fast; lastKept = kept;
+}
+
 // ---- console banner ---------------------------------------------------------------------
 // Printed in the game's console once per map load, through tier0's coloured print, so the
 // player can see that the module is active and which parts are switched on. Game thread.
@@ -4461,6 +4620,9 @@ R"(  |___/)",
         { g_lightCacheAt != nullptr, "light cache", "static lighting skips lights out of view" },
         { g_lightStylesAt != nullptr, "light styles", "lookups visit only lights with a style" },
         { lightmarks::g_walkPatch.Installed(), "light marks", "dynamic lights find their surfaces in fewer steps" },
+        { lightblocks::g_lightPatch.Installed(), "light blocks", "dynamic lights are added to four texels at a time" },
+        { depthfill::g_patch.Installed(), "depth fill", "the world's depth mesh is written with fewer memory accesses" },
+        { treewalks::Installed(), "tree walks", "world lists and water in view found in fewer steps" },
         { g_fullBatchesAt != nullptr, "full batches", "world and decals drawn in full, however many" },
         { g_propDrawAt != nullptr, "static props", "hidden props cost nothing, the others less" },
         { g_physSqrtAt != nullptr, "physics inverse sqrt", "IVP inverse sqrt, same bits, no stall" },
@@ -4657,6 +4819,7 @@ static DWORD WINAPI Main(LPVOID)
             if (g_newVm) { NewVmPcallHook(false); NewVmJitAbort(nullptr); NewVmGcTimer(nullptr); }   // the module stays loaded
             RemoveLookupCache();
             RemoveLoading();
+            RemovePictures();
             RemoveImageResize();
             RemoveErrorLog();
             Sleep(100);   // let a PcallPre already running on the game thread finish
@@ -4666,6 +4829,7 @@ static DWORD WINAPI Main(LPVOID)
         }
         InstallLoadingOnce();
         InstallImageResizeOnce();
+        InstallPicturesOnce();
         InstallErrorLogOnce();
         void* iface = nullptr;
         lua_State* L = ClientState(iface);
@@ -4693,8 +4857,10 @@ static DWORD WINAPI Main(LPVOID)
             LogLookupCache();
             LogMatCache();
             LogImageResize();
+            LogPictures();
             LogSpawnMenu();
             LogSteamProgress();
+            LogSqlFiles();
             if (L) Schedule(TaskVprof);   // first time: switch it on; after that: report the last 30 s
             if (L && !g_newVm)  // read only: a byte read from this thread is harmless, a write is not
                 Log("lua: %lld lua_pcall calls, %lld task runs, hookmask %02x", g_pcallCalls.load(), g_taskRuns.load(),
@@ -5261,10 +5427,14 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (NewVmArm(ReportNewVm, why, sizeof why)) Log("lua_vm: %s", why);
             else Log("lua_vm: not possible in this game: %s (start it with: gthruster64 launch)", why);
             if (!OptionOn("gc_udata_move")) { NewVmUdMove(false); Log("lua_vm: every userdata on the finalizer walk (gc_udata_move=0)"); }
-            if (!OptionOn("jit_coverage")) { NewVmJitCov(false); Log("lua_vm: JIT coverage changes off (jit_coverage=0)"); }
+            NewVmJitCov(OptionOn("jit_coverage"), OptionOn("jit_many_targets"));
+            if (!OptionOn("jit_coverage")) Log("lua_vm: JIT coverage changes off (jit_coverage=0)");
+            else if (!OptionOn("jit_many_targets")) Log("lua_vm: call sites with many targets compiled as chains (jit_many_targets=0)");
             if (!OptionOn("lua_pairs_order")) { NewVmPairsOrder(false); Log("lua_vm: pairs() order changes with every start (lua_pairs_order=0)"); }
             NewVmTypeChecks(OptionOn("jit_type_checks"));
             if (!OptionOn("jit_type_checks")) Log("lua_vm: compiled Lua calls the game's type checks (jit_type_checks=0)");
+            NewVmEntityCalls(OptionOn("jit_entity_calls"));
+            if (!OptionOn("jit_entity_calls")) Log("lua_vm: compiled Lua calls the game's Entity:IsValid and Entity:GetTable (jit_entity_calls=0)");
         }
         if (OptionOn("mod_materialsystem")) StartVideoLabelsForOurMaterialSystem();
         if (OptionOn("shaderapi_d3d12"))

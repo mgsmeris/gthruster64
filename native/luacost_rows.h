@@ -7,13 +7,17 @@
 // it, or once it was seen in more than 20 of the engine's calls and for over a second; what it cost
 // before, and what all others cost, is in rows named "other names".
 //
-// "Exact" below: every call is counted and timed. Of rows whose calls take less than about 1 us
-// only one call in 32 is timed, and the others count as the average of those.
+// "Exact" below: in one frame of ExactTimesOneFrameIn, chosen at random, every call is counted and timed.
+// Of rows whose calls take less than about 1 us only one call in 32 is timed, and the others count as
+// the average of those. In the other frames the time of these rows is sampled too. A total's times are
+// the sum of both, its calls those of the exact frames times ExactTimesOneFrameIn.
 #pragma once
 #include <cstdint>
 
 namespace luacost
 {
+constexpr uint32_t ExactTimesOneFrameIn = 8;
+
 enum class Realm : uint8_t { Client, Server, Menu, Count };
 
 enum class Kind : uint8_t
@@ -41,10 +45,10 @@ struct Row
     uint32_t id;            // stable for one {realm, kind, name, source, line}; below MaxRows
     Kind kind;
     Realm realm;
-    bool counted;           // calls is exact and worstNs the longest call that was timed; else both are 0
+    bool counted;           // calls were counted and worstNs is the longest call that was timed or sampled; else both are 0
     uint8_t lastAbort;      // Function: why its last trace was given up (LuaJIT's TraceError + 1), 0 = never
-    uint32_t samples;       // samples that found it on the stack, 0 for exact rows; error of the times is about 1/sqrt(samples)
-    uint64_t calls;         // of a CFunction: since the recorder found it expensive enough to count
+    uint32_t samples;       // samples that found it on the stack; error of the sampled times is about 1/sqrt(samples)
+    uint64_t calls;         // FrameRows: 0 in a frame without exact times. Of a CFunction: since the recorder found it expensive enough to count
     uint64_t inclusiveNs, exclusiveNs;
     uint64_t worstNs;       // the longest single call
     uint64_t interpretedNs; // part of exclusiveNs that ran in the interpreter; sampled rows of Lua code only

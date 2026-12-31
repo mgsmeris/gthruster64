@@ -44,6 +44,7 @@
 #include "lj_alloc.h"
 #include "lj_ff.h"
 #include "lj_gmod.h"
+#include "lj_gmodcost.h"
 
 #define COST_FRAMES	128	/* Deeper stacks lose their oldest frames. */
 #define COST_STATES	4	/* Client, server, menu; one more while one is remade. */
@@ -52,6 +53,7 @@
 #define COST_HELD	16384	/* Upvalues one reading of the names looks at. */
 
 int gmod_cost_on;
+int gmod_cost_exact = 1;
 GmodCostCtl gmod_cost_ctl;
 GmodCostTick gmod_cost_ticks[GMOD_COST_TICKS];
 volatile uint32_t gmod_cost_head;
@@ -88,6 +90,11 @@ static CostMap cost_map[COST_STATES];
 static CostMap *map_get(global_State *g)
 {
   return (CostMap *)g->gmod_cost;
+}
+
+int gmod_cost_attached(lua_State *L)
+{
+  return map_get(G(L)) != NULL;
 }
 
 /* -- The dispatch targets that poll --------------------------------------- */
@@ -530,12 +537,25 @@ static void sample_trace(lua_State *L, GCtrace *T, uintptr_t addr, int nreal,
   sample_out(L, cost_inl, n+nreal-below, 1, ticks, bytes);
 }
 
+/* A C function that runs long gets more ticks than the ring holds. What the
+** overwritten ones stood for: as much each as those that are left.
+*/
+static uint64_t ticks_overwritten(uint32_t head)
+{
+  uint32_t i, lost = head - cost_tail - GMOD_COST_TICKS;
+  uint64_t kept = 0;
+  if (head - cost_tail <= GMOD_COST_TICKS) return 0;
+  cost_tail = head - GMOD_COST_TICKS;
+  for (i = 0; i < GMOD_COST_TICKS; i++) kept += gmod_cost_ticks[i].weight;
+  return kept / GMOD_COST_TICKS * lost;
+}
+
 /* Called by the vm_cost_* targets when a sample was asked for. site: GMOD_COST_*. */
 void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
 {
   global_State *g = G(L);
   uint32_t head, i;
-  uint64_t ticks = 0, bytes = 0;
+  uint64_t ticks, bytes = 0;
   cTValue *frame = base-1;
   int nreal;
   if (site == GMOD_COST_WAIT) {
@@ -549,7 +569,7 @@ void gmod_cost_poll(lua_State *L, TValue *base, uint32_t site)
   head = gmod_cost_head;
   if (site == GMOD_COST_ENTER) frame = frame_prev(frame);
   nreal = stack_all(L, frame, cost_real);
-  if (head - cost_tail > GMOD_COST_TICKS) cost_tail = head - GMOD_COST_TICKS;
+  ticks = ticks_overwritten(head);
   for (; cost_tail != head; cost_tail++) {
     const GmodCostTick *t = &gmod_cost_ticks[cost_tail % GMOD_COST_TICKS];
     GCtrace *T;
@@ -607,12 +627,12 @@ static LJ_NOINLINE void cost_alloc(global_State *g)
 /* Samples of a call that ended before a poll could take them. */
 uint64_t gmod_cost_take(void)
 {
-  uint64_t ticks = 0;
+  uint64_t ticks;
   uint32_t head;
   gmod_cost_ctl.pending = 0;
   _ReadWriteBarrier();
   head = gmod_cost_head;
-  if (head - cost_tail > GMOD_COST_TICKS) cost_tail = head - GMOD_COST_TICKS;
+  ticks = ticks_overwritten(head);
   for (; cost_tail != head; cost_tail++)
     ticks += gmod_cost_ticks[cost_tail % GMOD_COST_TICKS].weight;
   return ticks;
@@ -662,6 +682,7 @@ void gmod_cost_end(lua_State *L, int what, uint64_t t0, int done)
     GmodCostTick *tick = &gmod_cost_ticks[--i % GMOD_COST_TICKS];
     if (tick->time < t0) break;
     tick->weight = 0;
+    if (head - i == GMOD_COST_TICKS) cost_tail = head;  /* As were the overwritten ones. */
   }
   if (gmod_cost_on) hooks.span(G(L), what, t, done);
 }
@@ -669,8 +690,11 @@ void gmod_cost_end(lua_State *L, int what, uint64_t t0, int done)
 /* Calls a C function whose calls are counted. */
 int gmod_cost_ccall(lua_State *L, lua_CFunction f)
 {
-  uint64_t t0 = __rdtsc();
-  int n = f(L);
+  uint64_t t0;
+  int n;
+  if (!gmod_cost_exact) return f(L);
+  t0 = __rdtsc();
+  n = f(L);
   if (gmod_cost_on && __readgsdword(0x48) == cost_tid &&
       !hooks.ccall(G(L), f, __rdtsc() - t0))
     gmod_cost_ctl.counted[((uint32_t)(uintptr_t)f >> 4) & (GMOD_COST_COUNTED-1)] = NULL;
@@ -706,21 +730,22 @@ static LJ_AINLINE void fetched(lua_State *L, uint32_t sid)
 
 void gmod_cost_gettable(lua_State *L, int idx)
 {
-  uint32_t sid = tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
+  uint32_t sid = gmod_cost_exact && tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
   lua_gettable(L, idx);
   if (sid) fetched(L, sid);
 }
 
 void gmod_cost_rawget(lua_State *L, int idx)
 {
-  uint32_t sid = tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
+  uint32_t sid = gmod_cost_exact && tvisstr(L->top-1) ? strV(L->top-1)->sid : 0;
   lua_rawget(L, idx);
   if (sid) fetched(L, sid);
 }
 
 void gmod_cost_getfield(lua_State *L, int idx, const char *k)
 {
-  fetched(L, gmod_getfield(L, idx, k));
+  if (gmod_cost_exact) fetched(L, gmod_getfield(L, idx, k));
+  else lua_getfield(L, idx, k);
 }
 
 __declspec(align(64)) GmodCostSite gmod_cost_sites[GMOD_COST_SITES];
@@ -944,6 +969,7 @@ void gmod_cost_start(const GmodCostHooks *h)
   memset(gmod_cost_sites, 0, sizeof(gmod_cost_sites));
   memset(&gmod_cost_fast, 0, sizeof(gmod_cost_fast));
   gmod_cost_fast.untiltimed = 1;
+  gmod_cost_exact = 1;
   gmod_cost_on = 1;
 }
 

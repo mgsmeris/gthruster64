@@ -32,6 +32,14 @@ light_styles=1
 # light_marks: the surfaces each dynamic light reaches are searched in a copy of the map laid out for it, not in the engine's structures.
 # Same marks in the offline test, not tested in game; one search in 61 is compared with the engine's, which takes over after a difference
 light_marks=1
+# light_blocks: the light of dynamic lights and changing light styles is added to a surface's lightmap four texels at a time.
+# Same numbers in the offline test, not tested in game
+light_blocks=1
+# depth_fill: the mesh for the world's depth pass is written with fewer memory accesses. Same mesh in the offline test, not tested in game
+depth_fill=1
+# tree_walks: the list of world surfaces in view is gathered in fewer steps, and the search for water in view asks the map's leaves with
+# water first. Same lists in the same order in the offline test, not tested in game
+tree_walks=1
 # full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
 full_batches=1
 # prop_pass: with mod_studiorender=1, the loop over static props drops the hidden ones first and looks up each model and its lighting once
@@ -61,10 +69,12 @@ vgui_font_ahead=0
 # packet_weapon_fields: a scripted weapon's fields (models, clips, ammunition) are read from its Lua table in fewer steps
 # packet_interp_time: the interpolation time is worked out without the CRT's number parser
 # packet_ammo_limits: the ammunition limits read gmod_maxammo once
+# packet_saved_references: the Lua objects saved for an entity are found by the entity, not by searching the list of all
 packet_delta_merge=1
 packet_weapon_fields=1
 packet_interp_time=1
 packet_ammo_limits=1
+packet_saved_references=1
 # packet_baseline_blocks: the copy of all entity baselines keeps blocks that have the right size. Tested offline only
 packet_baseline_blocks=0
 # client_value_history: every frame each animated entity notes its changed values for interpolation. The same histories, with the memory of the
@@ -72,13 +82,24 @@ packet_baseline_blocks=0
 # shipped functions' results in the offline test, not tested in game
 client_value_history=1
 client_nearest_player=1
+# client_entity_lookups: entities that think are fetched into the cache ahead of their turn, the rate of a sequence looks up only the
+# animations that count, and pose parameters are remembered by name. client_prediction_copy: prediction saves and restores fields by a
+# list of memory runs prepared once per class. Both give the shipped functions' results in the offline test, not tested in game
+client_entity_lookups=1
+client_prediction_copy=1
 # jit_coverage: with lua_vm=1, more GMod Lua compiled; tested offline
 jit_coverage=1
+# jit_many_targets: with jit_coverage=1, a call that reaches many different functions (hook.Call with many hooks) is compiled once for all of
+# them instead of as a chain of checks, one per function. Tested offline; off until it has been seen at work in the game
+jit_many_targets=0
 # lua_pairs_order: with lua_vm=1, pairs() gives string keys in the order of the game's own Lua VM, the same in every start
 lua_pairs_order=1
 # jit_type_checks: with lua_vm=1, compiled Lua takes the answer of isstring, isnumber, istable, isfunction and isbool from the value's
 # type instead of calling the game. Off until its offline tests have passed and it has been seen at work in the game
 jit_type_checks=0
+# jit_entity_calls: with lua_vm=1, compiled Lua reads whether an entity is valid, and the entity's table, without a call to the game. Same
+# results as the shipped functions in the offline test. Off until it has been seen at work in the game
+jit_entity_calls=0
 # jit_limits: LuaJIT may compile more and longer pieces of a script and keep more machine code, and a garbage collection cycle starts
 # when the Lua heap has doubled; in the game's own Lua VM and in ours
 jit_limits=1
@@ -130,12 +151,18 @@ pack_cache=1
 fs_lookup_cache=1
 # PNG and JPG files that scripts turn into materials are scaled with AVX2 on several threads, same pixels
 image_resize=1
+# picture_store: PNG and JPG files that scripts turn into materials are decoded and scaled once; the finished pixels are kept in
+# gthruster64\pictures (at most 1 GB, the longest unused go first, only on a solid-state disk) and read from there on the next visit.
+# A PNG seen for the first time is unpacked by a faster decoder. Same pixels, in the same call
+picture_store=1
 # the spawn menu: model icons load over several frames instead of all in the first, their files read ahead on other threads; adding and
 # removing icons in long lists no longer searches the whole list each time
 spawn_menu=1
 # workshop_progress: while a server's Workshop addons download, the progress shown is asked for on a thread of its own, so frames do not
-# wait for Steam's answer. At work in a session of 29 Dec 2026
+# wait for Steam's answer. The files of addons that are installed already are read ahead there as soon as a script asks for them
 workshop_progress=1
+# sql_file_checks: the game's database (sql.Query, cookies) is checked for leftovers of a crash without opening files, same answers
+sql_file_checks=1
 # a model whose IK locks no longer fit its animation files (replaced by a server's addon) is animated without them instead of crashing
 ik_lock_check=1
 # an addon mount (game.MountGMA) drops the cached model data only of the entities that use a model it reloads, instead of

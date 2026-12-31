@@ -29,10 +29,9 @@ namespace
 constexpr int ScopesPerFrame = 900, LuaCallsPerFrame = 150, SlowEvery = 100, SlowTimes = 3;
 enum class Parts { None, AllButLua, All };
 constexpr double FrameMs = 3, RenderMs = 2.5;
-// The middle round's cost of everything above, the Lua cost recorder included, in % of the game thread's 3 ms frame, 1.2 ms of which
-// are Lua. With a script that called no C function it was 1.7 to 2.4 %, 0.1 to 1.0 of them for the Lua cost recorder; every call of
-// a C function adds a few instructions on its way. The limit is about twice that: it leaves room for those calls and for another
-// processor, and over it something became much more expensive.
+// The middle round's cost of everything above, the Lua cost recorder included, in % of the game thread's 3 ms frame, 2.1 ms of which
+// are Lua: 1.9 to 2.3 %, 0.3 to 1.7 of them for the Lua cost recorder (3.5 to 3.7 % and 2.0 to 2.8 with exact times in every frame).
+// The limit is about twice that: it leaves room for another processor, and over it something became much more expensive.
 constexpr double MostOnGameThread = 5, MostOnRenderThread = 1;
 
 double g_ticksPerMs;

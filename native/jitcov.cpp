@@ -11,14 +11,14 @@
 // arguments, in order) must be identical in all four. The recorder events (trace
 // stops, aborts by reason, stitches, C calls that end a trace and why, type checks
 // recorded as results) are counted per workload, with the places that cost most.
-// The hook.Call workloads give what one call costs with 1, 4 and 16 handlers.
+// The hook.Call workloads give what one call costs with 1, 4 and 16 handlers, and with a server's 283.
 //   jitcov.exe        run, print the summary; exit 0 when every result matches
 //   jitcov.exe -v     also the top places per workload
 //   jitcov.exe -r N   time the best of N runs (default 5)
 //   jitcov.exe -w s   only the workloads whose name contains s
 //   jitcov.exe -t     with -v: also where the compiled traces start
 //   jitcov.exe -m M   jit+cov with only these changes (GMOD_JC_*: 1 varargs, 2 C metamethods,
-//                     4 C results to *M; default 7)
+//                     4 C results to *M, 8 call sites with many targets; default 15)
 #define NOMINMAX
 #include <windows.h>
 #include <cstdio>
@@ -625,6 +625,19 @@ return acc )" },
     { "hook.Call, 1 handler", "hook.Add('Tick', 'h1', function(n) acc = acc + n end)", HookFrame, 150 },
     { "hook.Call, 4 handlers", "for i = 1, 4 do hook.Add('Tick', 'h' .. i, CompileString('return function(n) acc = acc + n end', 'h' .. i)()) end", HookFrame, 150 },
     { "hook.Call, 16 handlers", "for i = 1, 16 do hook.Add('Tick', 'h' .. i, CompileString('return function(n) acc = acc + n end', 'h' .. i)()) end", HookFrame, 150 },
+    // As on a large server: 24 events with 1 to 69 handlers, 283 in all, and 111 calls a frame that run 735 of them. More
+    // targets at one call than side traces are good for (lj_record.c, rec_call_manytargets).
+    { "hook.Call, 283 handlers", R"(
+local handlers = { 69, 56, 34, 13, 11, 11, 9, 8, 8, 8, 6, 6, 5, 5, 5, 4, 4, 3, 4, 4, 3, 3, 2, 2 }
+local calls = { 1, 1, 2, 12, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 4, 22, 22, 22, 5, 2, 1, 2, 1, 1 }
+hook_order = {}
+local bodies = { 'acc = acc + n', 'if n % 3 == 0 then acc = acc + 1 end', 'local s = 0 for i = 1, 4 do s = s + (i % 2) * n end acc = acc + s' }
+for e, count in ipairs( handlers ) do
+  for i = 1, count do
+    hook.Add( 'Ev' .. e, 'h' .. i, CompileString( 'return function( n ) ' .. bodies[ i % 3 + 1 ] .. ' end', 'e' .. e .. 'h' .. i )() )
+  end
+  for i = 1, calls[ e ] do hook_order[ #hook_order + 1 ] = 'Ev' .. e end
+end )", "for i = 1, hook_calls do hook.Call( hook_order[ i ], GAMEMODE, i ) end return acc", 111 },
     // edge cases, not timed for the summary
     { "edge: varargs", R"(
 function vsum(...)
@@ -720,6 +733,12 @@ static void OnEvent(const GmodJitEvent* e)
     if (e->kind == GMOD_JE_TYPECHECK)
     {
         snprintf(b, sizeof b, "check  %-26s %s:%d -> %s", e->aux ? "recorded as true" : "recorded as false", e->chunk, e->line, CName(e->cfunc));
+        g_sites[b]++;
+        return;
+    }
+    if (e->kind == GMOD_JE_MANYCALL)
+    {
+        snprintf(b, sizeof b, "stitch %-26s %s:%d", "stitch (many targets)", e->chunk, e->line);
         g_sites[b]++;
         return;
     }
@@ -868,6 +887,7 @@ int main(int argc, char** argv)
         printf("\n%s, all workloads: %.1f Mcyc (interpreter %.1f Mcyc)\n", m == 1 ? "jit" : m == 2 ? "jit+cov" : "jit+cov+checks", ms[m], ms[0]);
         printf("   aborts by reason:");
         for (int i = 0; i < 35; i++) if (tot[m][GMOD_JE_ABORT][i]) printf(" %s %llu,", ErrName[i], (unsigned long long)tot[m][GMOD_JE_ABORT][i]);
+        printf("\n   calls stitched at sites with many targets: %llu", (unsigned long long)tot[m][GMOD_JE_MANYCALL][0]);
         printf("\n   C calls that ended a trace:");
         for (int i = 0; i < GMOD_CSTOP__MAX; i++) printf(" %s %llu,", CstopName[i], (unsigned long long)tot[m][GMOD_JE_CSTOP][i]);
         uint64_t checks = 0;

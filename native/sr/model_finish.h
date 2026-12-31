@@ -138,8 +138,9 @@ MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int 
 // The same without waiting: false while a material the answer depends on is being loaded. The next call goes on from `*search`.
 bool tryResolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, TextureSearch* search, MaterialInfo* info, uint32_t* headerFlags);
 
-// Starts the load of the material the search for `texture` looks at first (game thread), and answers nothing: the search does that.
-void requestMaterial(const MdlView& mdl, MaterialSource& materials, int texture);
+// The material resolveMaterial finds (game thread), with its load started and not waited for (MaterialSource::locateMaterial). The textures
+// of a model have to be asked for in their order.
+void* locateMaterial(const MdlView& mdl, MaterialSource& materials, int texture, bool complain);
 
 // One vertex buffer of the model: the groups of one LOD that share a vertex format.
 struct GeometryJob {

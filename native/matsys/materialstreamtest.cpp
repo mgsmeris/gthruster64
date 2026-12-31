@@ -6,6 +6,7 @@
 //   - a material that is not ready is bound as the hidden stand-in, and draws nothing, until its job ended;
 //   - once everything is ready, the pixels equal those of the synchronous path;
 //   - the frame times of both paths are reported.
+// And of the materials of a model, looked up one after the other without waiting for each: they are what they are with the wait.
 // And of materials prefetched by name: they are what they are without the prefetch, whoever asks for them first, with the same messages.
 //   materialstreamtest [path to GMod's bin\win64]
 #include <windows.h>
@@ -21,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -328,6 +330,54 @@ void testPrefetchedMaterials(ShaderSystem& shaders) {
           std::to_string(modelMatters) + " materials, " + std::to_string(withMessages) + " with messages");
     check(wronglyAdded == 0, "a prefetch adds the materials that depend on their file alone", std::to_string(wronglyAdded) + " wrong");
     check(readTwice == 0, "the file of a prefetched material is read once", std::to_string(readTwice) + " read again");
+}
+
+// Lists as a model names them: a page before and after a part of it, twice the same, a missing one, files with mistakes.
+void testModelMaterials(ShaderSystem& shaders) {
+    std::printf("materials of a model\n");
+    constexpr int kRounds = 40;   // the loads end in another order each time
+    std::map<std::string, std::string> made = madeMaterials();
+    const auto part = [](const char* page) { return std::string("\"Subrect\"\n{\n\"$Pos\" \"8 8\"\n\"$Size\" \"32 32\"\n\"$Material\" \"") + page + "\"\n}\n"; };
+    made["materials/made/part.vmt"] = part("made/ignorez");
+    made["materials/made/parttwo.vmt"] = part("made/patchinserts");
+    made["materials/made/partpatch.vmt"] = "patch\n{\ninclude \"materials/made/part.vmt\"\ninsert\n{\n\"$mine\" 1\n}\n}\n";
+    made["materials/made/partless.vmt"] = part("made/nothere");
+    const std::vector<std::vector<std::string>> lists = {
+        {"made/part", "made/ignorez", "made/plain"},
+        {"made/ignorez", "made/part", "made/ignorezcase"},
+        {"made/plain", "made/partpatch", "made/nothere", "made/ignorez", "made/ignorez"},
+        {"made/parttwo", "made/part", "made/patchinserts", "made/ignorez", "made/section"},
+        {"made/partless", "made/conditional", "made/shadersection", "made/patchincludes", "made/patchmissing"},
+    };
+    Warnings warnings;
+    const auto look = [&](const std::vector<std::string>& list, bool ahead) {
+        MemoryFiles files(made);
+        MaterialDict dict(files, shaders.catalog());
+        dict.enableStreaming(G64CoreGet());
+        dict.setShaderRuntime(&shaders);
+        (void)warnings.take();
+        std::vector<Material*> found;
+        for (const std::string& name : list) {
+            found.push_back(dict.find(name, "Other textures", true, G64_LOAD, true));
+            if (ahead) found.back()->loadAhead();
+            else (void)found.back()->GetVertexFormat();
+        }
+        std::vector<std::string> seen;
+        for (Material* material : found) seen.push_back(described(material));
+        std::istringstream messages(warnings.take());   // of loads side by side: in any order
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(messages, line);) lines.push_back(line);
+        std::sort(lines.begin(), lines.end());
+        seen.insert(seen.end(), lines.begin(), lines.end());
+        return seen;
+    };
+    int differences = 0;
+    for (const std::vector<std::string>& list : lists) {
+        const std::vector<std::string> waited = look(list, false);
+        for (int round = 0; round < kRounds; ++round) differences += look(list, true) != waited;
+    }
+    check(look({"made/part", "made/ignorez"}, false)[1] != look({"made/ignorez", "made/part"}, false)[0], "a page is another material when a model asks for it before its part");
+    check(differences == 0, "loaded ahead the materials of a model have the same variables, flags and messages", std::to_string(differences) + " differ");
 }
 
 // An addon with another file of the name is mounted between the prefetch and the first find.
@@ -903,6 +953,7 @@ int main(int argc, char** argv) {
         check(same, "the names are the same loaded by the workers, forwards and backwards");
     }
 
+    testModelMaterials(shaders);
     testPrefetchedMaterials(shaders);
     testPrefetchBeforeMount(shaders);
     testUncachedMaterialsReadAgain(shaders);

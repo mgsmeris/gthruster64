@@ -12,6 +12,12 @@
 #include "lj_jit.h"
 #endif
 
+/* gthruster64: where a trace stitched around a call with many targets ends:
+** not at a header of its own but at the one of the function in the call frame,
+** which vm_exit_interp looks up (lj_ffrecord.c, lj_ffrecord_stitch_call).
+*/
+#define GMOD_BCINS_CALLFRAME	BCINS_AD(BC_FUNCC, BCMAX_A, BCMAX_D)
+
 #if LJ_TARGET_MIPS
 /* Need our own global offset table for the dreaded MIPS calling conventions. */
 

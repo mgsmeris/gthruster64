@@ -193,8 +193,15 @@ extern GmodJitEventFn volatile gmod_jitevent;
 extern int gmod_jitcov;
 /* Which C functions are type checks of the game (gmod_set_typecheck). */
 extern GmodTypeCheckFn gmod_typecheck;
+/* Which C functions are pure questions about an object (gmod_set_objectcall),
+** and the calls compiled code asks them with. */
+extern GmodObjectCallFn gmod_objectcall;
+LJ_FUNC int32_t lj_gmod_objtest(GCudata *ud, void *ask);
+LJ_FUNC GCtab *lj_gmod_objtab(lua_State *L, GCudata *ud, void *ask);
 /* Most varargs a trace passes on in its base frame (lj_record.c, rec_varg). */
 #define GMOD_VARG_MAX	8
+/* Targets of a call site inlined in one tree of traces, at most (lj_record.c). */
+#define GMOD_CALL_TARGETS	16
 #if LJ_HASJIT
 LJ_FUNC void gmod_jit_event(struct jit_State *J, int kind, int reason, int aux);
 #define GMOD_JIT_EVENT(J, k, r, a) \

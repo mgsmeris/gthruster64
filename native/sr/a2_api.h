@@ -249,6 +249,9 @@ public:
     // Game thread: whether the load of a material that FindMaterialEx answered is still running, without waiting for it. `start`: a load it
     // needs and that has not been asked for is started. False where materials are loaded inside the call that finds them.
     virtual bool materialLoading(void* material, bool start) { (void)material; (void)start; return false; }
+    // Game thread: starts the load of such a material when it needs one, and waits for it only when it decides what a later FindMaterialEx
+    // answers.
+    virtual void loadAhead(void* material) { (void)material; }
 };
 
 // Fills a procedural texture's pixels on the game thread when the texture is downloaded (ITextureRegenerator). The surface is

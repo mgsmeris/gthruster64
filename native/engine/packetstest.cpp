@@ -1,4 +1,4 @@
-// Offline test of engine/packets.h, deltamerge.h, interptime.h and longframe.h: packetstest.exe
+// Offline test of engine/packets.h, deltamerge.h, interptime.h, savedreferences.h and longframe.h: packetstest.exe
 // In the installed engine.dll and client.dll the game's own functions answer first, then the rewritten ones are installed over
 // them and have to answer the same.
 #include <windows.h>
@@ -20,6 +20,7 @@
 #include "interptime.h"
 #include "longframe.h"
 #include "packets.h"
+#include "savedreferences.h"
 
 static int g_fail;
 static void Check(bool ok, const char* what)
@@ -750,6 +751,253 @@ static void TestInterpTime(unsigned char* client)
           "removal restores the functions");
 }
 
+// ---- the saved Lua references ---------------------------------------------------------------
+
+namespace references
+{
+using namespace savedreferences;
+
+// Every call the client makes into Lua or an entity's Lua objects is written down here.
+std::string g_calls;
+int32_t g_nextReference;
+
+void Note(const char* format, ...)
+{
+    char line[64];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(line, sizeof line, format, arguments);
+    va_end(arguments);
+    g_calls += line;
+}
+
+struct FakeObject
+{
+    void* functions[0x640 / sizeof(void*)] = {};
+    void Set(size_t slot, const void* function) { functions[slot / sizeof(void*)] = const_cast<void*>(function); }
+};
+template <class Function> const void* Code(Function* function) { return reinterpret_cast<const void*>(function); }
+
+struct LuaObject
+{
+    FakeObject* functions;
+    int number;
+    bool usable;
+};
+
+struct Entity
+{
+    alignas(8) char bytes[0x9A0] = {};
+    LuaObject table, entity;
+    int32_t index;
+    uint32_t handle;
+    char* Address() { return bytes; }
+};
+Entity* EntityOf(char* address) { return reinterpret_cast<Entity*>(address); }
+
+class World
+{
+public:
+    static constexpr int Indices = 600;
+
+    explicit World(unsigned char* client) : client_(client)
+    {
+        lua_.Set(VPop, Code(+[](char*, int count) { Note("pop %d;", count); }));
+        lua_.Set(VReferencePush, Code(+[](char*, int32_t reference) { Note("push %d;", reference); }));
+        lua_.Set(VReferenceFree, Code(+[](char*, int32_t reference) { Note("free %d;", reference); }));
+        lua_.Set(VReferenceCreate, Code(+[](char*) { Note("create %d;", g_nextReference); return g_nextReference++; }));
+        object_.Set(VSetFromStack, Code(+[](LuaObject* self, int at) { Note("set %d from %d;", self->number, at); self->usable = true; }));
+        object_.Set(VGetMember, Code(+[](LuaObject* self, const char* name, char*) { Note("member %s of %d;", name, self->number); }));
+        object_.Set(VPush, Code(+[](LuaObject* self) { Note("push object %d;", self->number); }));
+        object_.Set(VIsTable, Code(+[](LuaObject* self) { return self->usable; }));
+        object_.Set(VIsValid, Code(+[](LuaObject* self) { return self->usable; }));
+        entity_.Set(VGetHandle, Code(+[](char* self) -> const uint32_t* { return &EntityOf(self)->handle; }));
+        entity_.Set(VGetLuaTable, Code(+[](char* self) { return &EntityOf(self)->table; }));
+        entity_.Set(VGetLuaEntity, Code(+[](char* self) { return &EntityOf(self)->entity; }));
+        networkable_.Set(VEntityIndex, Code(+[](char* self) { return EntityOf(self - Networkable)->index; }));
+        Poke(client_ + RvaLua, &luaPointer_);
+        Poke(client_ + RvaEntityList, slots_.data());
+        SetLuaState(1);
+    }
+
+    void SetLuaState(int32_t state) { Poke(client_ + RvaLuaState, state); }
+
+    Entity* At(int index) { return entities_[index].get(); }
+
+    void Create(int index, bool usable)
+    {
+        Destroy(index);
+        auto made = std::make_unique<Entity>();
+        made->index = index;
+        made->handle = uint32_t(index) | ++serials_[index] << SerialShift;
+        made->table = { &object_, index * 2, usable };
+        made->entity = { &object_, index * 2 + 1, usable };
+        Put(made->Address(), 0, &entity_);
+        Put(made->Address(), Networkable, &networkable_);
+        Put(made->Address(), LuaTable, &made->table);
+        Put(made->Address(), LuaEntity, &made->entity);
+        Put(Slot(index), SlotEntity, made->Address());
+        Put(Slot(index), SlotSerial, serials_[index]);
+        entities_[index] = std::move(made);
+    }
+
+    void Destroy(int index)
+    {
+        Put<char*>(Slot(index), SlotEntity, nullptr);
+        Put(Slot(index), SlotSerial, ++serials_[index]);
+        entities_[index].reset();
+    }
+
+private:
+    template <class T> static void Put(char* base, size_t offset, T value) { memcpy(base + offset, &value, sizeof value); }
+    char* Slot(int index) { return slots_.data() + size_t(index) * SlotSize; }
+
+    unsigned char* client_;
+    FakeObject lua_, object_, entity_, networkable_;
+    FakeObject* luaPointer_ = &lua_;
+    std::vector<char> slots_ = std::vector<char>(Slots * SlotSize);
+    std::vector<uint32_t> serials_ = std::vector<uint32_t>(Indices);
+    std::vector<std::unique_ptr<Entity>> entities_ = std::vector<std::unique_ptr<Entity>>(Indices);
+};
+
+using RestoreFn = bool (*)(char*);
+using SaveFn = void (*)(char*);
+
+std::string ListAsText(unsigned char* client)
+{
+    std::string text;
+    Entry* const head = enginepatch::At<Entry*>(client, RvaListHead);
+    uint64_t count = 0;
+    for (Entry* entry = head->next; entry != head; entry = entry->next, count++)
+    {
+        char line[96];
+        snprintf(line, sizeof line, "%d %d %d %d %x|", entry->luaState, entry->tableReference, entry->entityReference, entry->entityIndex, entry->handle);
+        text += entry->next->previous == entry ? line : "broken|";
+    }
+    return text + (count == enginepatch::At<uint64_t>(client, RvaListCount) ? "" : "wrong count");
+}
+
+struct Outcome
+{
+    std::string calls, lists;
+    size_t restored = 0;
+    bool operator==(const Outcome&) const = default;
+};
+
+// Entities that come, go, save and ask again in any order, and Lua started anew now and then. The list goes on from what it holds.
+Outcome Play(unsigned char* client, World& world, unsigned seed, int steps)
+{
+    const auto restore = reinterpret_cast<RestoreFn>(client + RestoreSite.rva);
+    const auto save = reinterpret_cast<SaveFn>(client + SaveSite.rva);
+    std::mt19937 random(seed);
+    Outcome outcome;
+    g_calls.clear();
+    int32_t luaState = enginepatch::At<int32_t>(client, RvaLuaState);
+    for (int step = 0; step < steps; step++)
+    {
+        const int index = int(random() % World::Indices);
+        const unsigned choice = random() % 1000;
+        if (choice < 3) world.SetLuaState(++luaState);
+        else if (choice < 4 && luaState > 1) world.SetLuaState(--luaState);
+        else if (choice < 120) world.Destroy(index);
+        else if (choice < 250) world.Create(index, random() % 4 != 0);
+        else if (Entity* const entity = world.At(index))
+        {
+            if (choice < 310) entity->index = -1;
+            if (choice < 320) entity->entity.usable = false;
+            if (choice < 550) save(entity->Address());
+            else outcome.restored += restore(entity->Address());
+        }
+        else if (choice < 300) save(nullptr), restore(nullptr);
+        if (step % 500 == 0) outcome.lists += ListAsText(client) + "\n";
+    }
+    outcome.calls = g_calls;
+    outcome.lists += ListAsText(client);
+    return outcome;
+}
+
+Outcome PlayFromEmpty(unsigned char* client, unsigned seed)
+{
+    World world(client);
+    g_nextReference = 1;
+    // An entity that asks under a new Lua state empties the list of all others.
+    world.Create(0, false);
+    world.SetLuaState(1000000);
+    reinterpret_cast<RestoreFn>(client + RestoreSite.rva)(world.At(0)->Address());
+    world.SetLuaState(1);
+    return Play(client, world, seed, 60000);
+}
+
+// 400 new entities ask for their Lua objects, are saved and ask again, with 2,000 entries in the list.
+double TimePacket(unsigned char* client)
+{
+    constexpr int Kept = 2000, Fresh = 400;
+    World world(client);
+    world.SetLuaState(2000000);
+    world.Create(0, true);
+    const auto restore = reinterpret_cast<RestoreFn>(client + RestoreSite.rva);
+    const auto save = reinterpret_cast<SaveFn>(client + SaveSite.rva);
+    restore(world.At(0)->Address());
+    Entity* const entity = world.At(0);
+    for (int i = 1; i <= Kept; i++)
+    {
+        entity->index = World::Indices + i;
+        entity->handle = uint32_t(entity->index) | 1u << SerialShift;
+        save(entity->Address());
+    }
+    double best = 1e9;
+    for (int run = 0; run < 20; run++)
+    {
+        for (int i = 1; i <= Fresh; i++) world.Create(i, true);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 1; i <= Fresh; i++)
+        {
+            restore(world.At(i)->Address());
+            save(world.At(i)->Address());
+        }
+        best = (std::min)(best, Milliseconds(start));
+    }
+    return best;
+}
+
+void Test(unsigned char* client)
+{
+    puts("saved Lua references (client.dll 1BA360, 1BC260)");
+    constexpr unsigned Seeds[] = { 1, 2, 3 };
+    std::vector<Outcome> expected;
+    for (unsigned seed : Seeds) expected.push_back(PlayFromEmpty(client, seed));
+    const double shippedMs = TimePacket(client);
+
+    const char* const why = Install(client);
+    Check(!why, why ? why : "installed over the known build, with 2,400 entries in the list");
+    if (why) return;
+    Check(Install(client) != nullptr, "not installed twice");
+    size_t restored = 0;
+    bool same = true;
+    for (size_t i = 0; i < std::size(Seeds); i++)
+    {
+        const Outcome ours = PlayFromEmpty(client, Seeds[i]);
+        same = same && ours == expected[i];
+        restored += ours.restored;
+    }
+    char what[160];
+    snprintf(what, sizeof what, "180,000 steps make the same calls into Lua in the same order and leave the same list (%zu restored)", restored);
+    Check(same, what);
+    Check(restored > 1000, "and entities get their Lua objects back in them");
+
+    // Installed in the middle: the list the shipped functions left is taken over.
+    Remove();
+    World world(client);
+    g_nextReference = 1;
+    Play(client, world, 9, 20000);
+    const std::string between = ListAsText(client);
+    Check(!Install(client) && ListAsText(client) == between, "installing leaves the list as it is");
+    const double oursMs = TimePacket(client);
+    printf("  INFO  400 new entities beside 2,000 entries: %.3f ms shipped, %.3f ms rewritten\n", shippedMs, oursMs);
+    Check(!Remove() && enginepatch::MatchesBuild(client, RestoreSite) && enginepatch::MatchesBuild(client, SaveSite), "removal restores the functions");
+}
+}
+
 // ---- the stacks of a long frame -------------------------------------------------------------
 
 static void TestStacks()
@@ -792,6 +1040,7 @@ int main()
     TestAmmoLimits(client);
     TestNumbers(client);
     TestInterpTime(client);
+    references::Test(client);
     TestStacks();
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail != 0;

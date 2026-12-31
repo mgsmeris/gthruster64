@@ -89,6 +89,11 @@ enum {
   GMOD_JE_TYPECHECK,	/* A call to a type check of the game was recorded as its
 			** result (gmod_set_typecheck). reason = the LUA_T* it
 			** tests for, aux = the result. */
+  GMOD_JE_MANYCALL,	/* A trace ended to stitch around the call of a function
+			** at a call site with many targets (GMOD_JC_MANYCALL). */
+  GMOD_JE_OBJECTCALL,	/* A call to a function that reads something of an object
+			** was recorded as that (gmod_set_objectcall). reason =
+			** the LUA_T* it returns. */
   GMOD_JE__MAX
 };
 /* reason of GMOD_JE_CSTOP: why the call could not be stitched. */
@@ -119,7 +124,8 @@ enum {
   GMOD_JC_VARG = 1,	/* Pass on varargs in a trace's base frame (lj_record.c). */
   GMOD_JC_MMSTITCH = 2,	/* Stitch around C metamethods (lj_ffrecord.c). */
   GMOD_JC_MRES = 4,	/* Stitch before *M instructions (lj_ffrecord.c). */
-  GMOD_JC_ALL = 7
+  GMOD_JC_MANYCALL = 8,	/* Stitch at call sites with many targets (lj_record.c). */
+  GMOD_JC_ALL = 15
 };
 LUA_API void gmod_set_jitcov(int mask);
 /* The game's type checks (isstring, isnumber, istable, isfunction, isbool) in
@@ -138,6 +144,25 @@ typedef struct GmodTypeCheck {
 } GmodTypeCheck;
 typedef int (*GmodTypeCheckFn)(lua_State *L, lua_CFunction f, GmodTypeCheck *tc);
 LUA_API void gmod_set_typecheck(GmodTypeCheckFn fn);
+/* The game's functions that only read something of an object (Entity:IsValid,
+** Entity:GetTable) in compiled code: a call to one becomes a call to ask
+** (lj_ffrecord.c, recff_gmod_objectcall). The VM asks fn as it does for type
+** checks; the function has to do the same as one of those but for its answer.
+** ask gets the userdata's memory, runs on the thread the trace runs on, and
+** must neither change anything nor call into Lua. Negative: the function itself
+** has to be called; else the boolean it returns, or the registry reference of
+** the table it returns. Null (the default): every call is made. Before any Lua
+** state is made. */
+typedef int (*GmodObjectAsk)(const void *object);
+typedef struct GmodObjectCall {
+  int result;		/* LUA_TBOOLEAN or LUA_TTABLE. */
+  GmodObjectAsk ask;
+  void **iface;		/* These three as in GmodTypeCheck. */
+  void *base;
+  lua_State **state;
+} GmodObjectCall;
+typedef int (*GmodObjectCallFn)(lua_State *L, lua_CFunction f, GmodObjectCall *oc);
+LUA_API void gmod_set_objectcall(GmodObjectCallFn fn);
 /* pairs() over string keys in the stock VM's order (lj_gmod.h); on by default.
 ** Before any Lua state is made. */
 LUA_API void gmod_set_pairsorder(int on);

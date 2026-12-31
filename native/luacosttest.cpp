@@ -1,6 +1,7 @@
 // Tests of the Lua cost recorder (luacost.h) on the new VM, without the game.
 //   luacosttest.exe            accuracy, attribution, states apart, invisibility, names of C functions, resting
 //   luacosttest.exe overhead   what recording costs (needs a quiet machine)
+//   luacosttest.exe share      only: exact times in a share of the frames
 //   luacosttest.exe long       ten times the samples for the accuracy
 //   luacosttest.exe rows       prints the rows of the accuracy run
 // The truth comes from two C functions, enter(id) and leave(), that the test's Lua calls at the start
@@ -70,7 +71,14 @@ static void Spin(double us)
     const uint64_t end = __rdtsc() + static_cast<uint64_t>(us * g_ticksPerUs);
     while (__rdtsc() < end) _mm_pause();
 }
-static int SlowC(lua_State* L) { Spin(luaL_checknumber(L, 1)); return 0; }
+static uint64_t g_slowTicks;     // what SlowC really took: on a busy computer it is longer than it spins
+static int SlowC(lua_State* L)
+{
+    const uint64_t t = __rdtsc();
+    Spin(luaL_checknumber(L, 1));
+    g_slowTicks += __rdtsc() - t;
+    return 0;
+}
 static int QuickC(lua_State* L) { lua_pushnumber(L, lua_tonumber(L, 1) + 1); return 1; }
 static int CallBack(lua_State* L) { lua_pushvalue(L, 1); lua_call(L, 0, 0); return 0; }   // a C function that calls Lua
 
@@ -321,6 +329,14 @@ static void Print(const std::vector<Row>& rows)
 }
 
 static uint32_t g_intervalMs = 2;
+static bool g_everyFrame = true;        // exact times in every frame, or as in the game in a share of them
+static void ExactTimes(bool everyFrame) { luacost::TimeEveryFrame(g_everyFrame = everyFrame); }
+// Every call is counted, or those of a share of the frames stand for all: at most two rounds of frames off.
+static bool Counted(uint64_t calls, uint64_t truth, uint64_t perFrame)
+{
+    const uint64_t off = calls > truth ? calls - truth : truth - calls;
+    return off <= (g_everyFrame ? 0 : 2 * luacost::ExactTimesOneFrameIn * perFrame);
+}
 // Sampled time against the truth: within four standard errors and 3 %.
 static void Compare(const Row* row, uint64_t trueTicks, bool exclusive, const char* what)
 {
@@ -349,12 +365,13 @@ static void RunFrames(Vm& vm, int frames)
 
 static void Accuracy(bool jit, bool print, int frames)
 {
-    printf("-- accuracy, compiler %s\n", jit ? "on" : "off");
+    printf("-- accuracy, compiler %s, exact times in %s\n", jit ? "on" : "off", g_everyFrame ? "every frame" : "a share of the frames");
     Vm vm(jit);
     vm.Addons();
     g_realm[0] = vm.L;
     Check(luacost::Start(), "recording starts");
     g_truth.clear();
+    g_slowTicks = 0;
     RunFrames(vm, frames);
     auto rows = Rows();
     luacost::Stop();
@@ -386,17 +403,16 @@ static void Accuracy(bool jit, bool print, int frames)
     Compare(withOthers(Kind::NetMessage, "MyMessage", gm), g_truth["net.MyMessage"].inclusive, false, "net message MyMessage");
     const Row* panel = Find(rows, Realm::Client, Kind::Panel, "Paint", gm);
     Compare(panel, g_truth["panel.Paint"].inclusive, false, "panel function (exact)");
-    Check(panel && panel->calls == static_cast<uint64_t>(frames) && panel->counted, "panel function: every call counted");
-    const uint64_t slow = static_cast<uint64_t>(1.0 * frames * (3 * 12 + 5 + 20 + 20 + 15 + 25 + 18) * g_ticksPerUs);
+    Check(panel && Counted(panel->calls, frames, 1) && panel->counted, "panel function: every call counted");
     const Row* slowC = Find(rows, Realm::Client, Kind::CFunction, "util.SlowC", nullptr);
-    Compare(slowC, slow, true, "C function util.SlowC");
-    Check(slowC && slowC->counted && slowC->calls > frames * 10u * 9 / 10 && slowC->calls <= frames * 10u, "util.SlowC: its calls are counted");
+    Compare(slowC, g_slowTicks, true, "C function util.SlowC");
+    Check(slowC && slowC->counted && slowC->calls > frames * 10u * 9 / 10 && (slowC->calls <= frames * 10u || Counted(slowC->calls, frames * 10u, 10)), "util.SlowC: its calls are counted");
     const Row* quick = Find(rows, Realm::Client, Kind::CFunction, "util.QuickC", nullptr);
     Check(!quick || !quick->counted, "util.QuickC is too cheap to count");
     const Row* think = Find(rows, Realm::Client, Kind::Hook, "Think", "");
     Check(think && think->inclusiveNs / 1e3 * g_ticksPerUs > g_truth["alpha.Think"].inclusive + g_truth["beta.Think"].inclusive + g_truth["gamma.Think"].inclusive + g_truth["gm.Think"].inclusive,
           "hook Think (exact): more than its handlers");
-    Check(think && think->calls == static_cast<uint64_t>(frames), "hook Think: every call counted");
+    Check(think && Counted(think->calls, frames, 1), "hook Think: every call counted");
     bool stray = false;
     for (const Row& r : rows) stray |= r.kind == Kind::Handler && (!strcmp(r.source, "@lua/includes/util.lua") || !strcmp(r.source, hookLua) || !strcmp(r.name, "?"));
     Check(!stray, "no handler row for the hook library's own calls, none without its event");
@@ -728,12 +744,88 @@ static void ShortCalls()
     g_realm[0] = nullptr;
     const double truth = (before + run()) / 2, got = r.inclusiveNs / 1e6;
     char line[160];
-    Check(r.calls == uint64_t(Frames) * Calls, "every call counted");
+    Check(Counted(r.calls, uint64_t(Frames) * Calls, Calls), "every call counted");
     snprintf(line, sizeof line, "time of %d calls: truth %.1f ms without and %.1f ms with the recorder's own time, recorded %.1f ms (%+.1f %%)", Frames * Calls, truth, during, got, 100 * (got - truth) / truth);
-    Check(got > 0.9 * std::min(truth, during) && got < 1.1 * std::max(truth, during), line);
+    const double part = g_everyFrame ? 0.1 : 0.1 + 4 / std::sqrt(truth / g_intervalMs);
+    Check(got > (1 - part) * std::min(truth, during) && got < (1 + part) * std::max(truth, during), line);
 }
 
 // ---- the APC never meets the engine's code ------------------------------------------------
+// Exact times in a share of the frames: calls far longer than the ring of samples lasts, what a single frame shows, and frames
+// that end inside a call, as while a map loads.
+static int EndFrames(lua_State* L)
+{
+    for (int i = static_cast<int>(lua_tonumber(L, 1)); i > 0; i--) { Spin(1000); luacost::EndFrame(); }
+    return 0;
+}
+static int StartAgain(lua_State*)
+{
+    luacost::Stop();
+    luacost::Start();
+    return 0;
+}
+static void ShareOfFrames()
+{
+    printf("-- exact times in a share of the frames\n");
+    Vm vm(true);
+    lua_register(vm.L, "EndFrames", EndFrames);
+    lua_register(vm.L, "StartAgain", StartAgain);
+    vm.Run(R"(hook.Add("Think", "long", function() util.SlowC(300000) end)
+              hook.Add("Tick", "loads", function() EndFrames(40) end)
+              hook.Add("PostRender", "again", function() StartAgain() end)
+              hook.Add("HUDPaint", "usual", function() util.SlowC(20000) end))", "@addons/long/l.lua");
+    g_realm[0] = vm.L;
+    luacost::Start();
+    constexpr int Long = 20, Loads = 40, Usual = 100;
+    char line[200];
+    auto milliseconds = [&](const char* event) { const auto rows = Rows(); const Row* row = Find(rows, Realm::Client, Kind::Hook, event, nullptr); return row ? row->inclusiveNs / 1e6 : 0; };
+    // the calls' own times: on a busy computer they take longer than they spin
+    auto timed = [&](const char* event) { const uint64_t t = __rdtsc(); vm.Hook(event); return (__rdtsc() - t) / g_ticksPerUs / 1000; };
+    double all = 0, longest = 0;
+    for (int i = 0; i < Long; i++)
+    {
+        const double ms = timed("Think");
+        all += ms;
+        longest = std::max(longest, ms);
+        luacost::EndFrame();
+    }
+    {
+        const auto rows = Rows();
+        const Row* hook = Find(rows, Realm::Client, Kind::Hook, "Think", nullptr), *slow = Find(rows, Realm::Client, Kind::CFunction, "util.SlowC", nullptr);
+        const double ofHook = hook ? hook->inclusiveNs / 1e6 : 0, ofFunction = slow ? slow->exclusiveNs / 1e6 : 0, worst = hook ? hook->worstNs / 1e6 : 0;
+        snprintf(line, sizeof line, "%d calls of %.0f ms in all, the longest %.1f ms: hook %.0f ms, C function %.0f ms, the longest %.1f ms", Long, all, longest, ofHook, ofFunction, worst);
+        Check(std::fabs(ofHook - all) < all * 0.05 && std::fabs(ofFunction - all) < all * 0.05 && std::fabs(worst - longest) < longest * 0.05, line);
+    }
+    int shown = 0, exact = 0;
+    for (int i = 0; i < Usual; i++)
+    {
+        const double ms = timed("HUDPaint");
+        luacost::EndFrame();
+        Row rows[16];
+        for (uint32_t k = luacost::FrameRows(rows, 16); k-- > 0;)
+        {
+            if (rows[k].kind != Kind::Hook || strcmp(rows[k].name, "HUDPaint")) continue;
+            shown += std::fabs(rows[k].inclusiveNs / 1e6 - ms) < 3.0 * g_intervalMs;
+            exact += rows[k].calls == 1 && !rows[k].samples;
+        }
+    }
+    snprintf(line, sizeof line, "a frame with a call of 20 ms shows it: %d of %d, %d of them with an exact time", shown, Usual, exact);
+    Check(shown >= Usual * 9 / 10 && exact >= Usual / 8 - 3 && exact <= Usual / 8 + 3, line);
+    const double before = milliseconds("Tick");
+    double truth = 0;
+    for (int i = 0; i < Loads; i++) { truth += timed("Tick"); luacost::EndFrame(); }
+    const double loads = milliseconds("Tick") - before;
+    snprintf(line, sizeof line, "%d calls with 40 frames inside each: %.0f ms, truth %.0f ms", Loads, loads, truth);
+    Check(std::fabs(loads - truth) < truth * 0.15, line);
+    for (int i = 0; i < 16; i++) { vm.Hook("PostRender"); luacost::EndFrame(); }
+    const double again = timed("HUDPaint"), shownAgain = milliseconds("HUDPaint");
+    luacost::EndFrame();
+    snprintf(line, sizeof line, "after recordings stopped and started inside calls: %.1f ms, truth %.1f ms", milliseconds("HUDPaint") - shownAgain, again);
+    Check(std::fabs(milliseconds("HUDPaint") - shownAgain - again) < 3.0 * g_intervalMs, line);
+    luacost::Stop();
+    g_realm[0] = nullptr;
+}
+
 static int g_waitFrames = 4000;
 static uint64_t g_waits, g_waitsCut;
 static void Alertable(DWORD ms) { g_waits++; g_waitsCut += SleepEx(ms, TRUE) == WAIT_IO_COMPLETION; }
@@ -914,6 +1006,16 @@ int main(int argc, char** argv)
     TakeRandom();
     luacost::SetStates(StateOf);
     if (argc > 1 && !strcmp(argv[1], "overhead")) { Overhead(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "share")) 
+    {
+        gmod_set_gctimer(OnCollector);
+        ExactTimes(false);
+        for (bool jit : { true, false }) Accuracy(jit, false, 9000);
+        ShortCalls();
+        ShareOfFrames();
+        return g_failed != 0;
+    }
+    ExactTimes(true);
     gmod_set_gctimer(OnCollector);
     const bool print = argc > 1 && !strcmp(argv[1], "rows");
     const int frames = argc > 1 && !strcmp(argv[1], "long") ? 90000 : 9000;
@@ -932,7 +1034,15 @@ int main(int argc, char** argv)
     Frames();
     Names();
     Rests();
+    ExactTimes(false);
+    Accuracy(true, print, frames);
+    Accuracy(false, print, frames);
+    ShortCalls();
+    Waits();
+    ShareOfFrames();
     if (!g_random) { printf("the VM's seed was not found\n"); return 2; }
+    Invisible();
+    ExactTimes(true);
     Invisible();
     printf(g_failed ? "%d checks failed\n" : "all checks passed\n", g_failed);
     return g_failed != 0;

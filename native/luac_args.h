@@ -36,6 +36,14 @@ inline void* Typed(void* meta, int index)
     return g_origTyped(meta, index);
 }
 
+// The entity a handle stands for in the entity list of client.dll, mapped at `client`.
+inline void* EntityOf(const unsigned char* client, const unsigned* handle)
+{
+    if (!handle || *handle == InvalidHandle) return nullptr;
+    const char* slot = At<const char*>(client, RvaEntitySlots) + size_t(*handle & SlotMask) * SlotSize;
+    return At<unsigned>(slot, SlotSerial) == *handle >> SerialShift ? At<void*>(slot, SlotEntity) : nullptr;
+}
+
 inline void* Entity(void* iface, int index)
 {
     if (At<void*>(iface, 0) != g_ifaceVt) return g_origEntity(iface, index);
@@ -43,9 +51,6 @@ inline void* Entity(void* iface, int index)
     if (api.type(L, index) != LuaUserdata) return nullptr;
     void* block = api.touserdata(L, index);
     if (!block || At<unsigned char>(block, BlockType) != TypeEntity) return nullptr;
-    const unsigned* value = At<const unsigned*>(block, 0);
-    if (!value || *value == InvalidHandle) return nullptr;
-    const char* slot = At<const char*>(g_cl, RvaEntitySlots) + size_t(*value & SlotMask) * SlotSize;
-    return At<unsigned>(slot, SlotSerial) == *value >> SerialShift ? At<void*>(slot, SlotEntity) : nullptr;
+    return EntityOf(g_cl, At<const unsigned*>(block, 0));
 }
 }

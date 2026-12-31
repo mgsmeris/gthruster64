@@ -291,6 +291,7 @@ static void Start()
     s.ticksPerMs = g_tscMs;
     s.game = { ReadTotals, ReadState, ReadSurroundings };
     const bool luaRows = luacost::Start();
+    if (luaRows) s.info += "lua_exact_one_frame_in=" + std::to_string(luacost::ExactTimesOneFrameIn) + "\n";     // for the report
     if (luaRows) s.lua = { luacost::EndFrame, luacost::FrameRows, luacost::Snapshot, luacost::Generation, luacost::Rest };
     s.inFront = GameWindowInFront;
     s.stackOf = StackOf;

@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "diag.h"
@@ -22,6 +25,34 @@ constexpr const char kHiddenMaterialName[] = "___hidden";
 constexpr const char kHiddenMaterialVmt[] = "\"Wireframe\"\n{\n\t\"$no_draw\" \"1\"\n}\n";
 // TEXTURE_GROUP_OTHER, the group stock CreateMaterial gives every material it makes (RVA 0x19B83).
 constexpr const char kManualGroup[] = "Other textures";
+
+// The table of varSymbol. The load jobs intern names while they build variables, so it has a lock of its own.
+struct VarNames {
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(std::string_view name) const {
+            constexpr uint64_t kOffset = 0xCBF29CE484222325ull, kPrime = 0x100000001B3ull;   // FNV-1a
+            uint64_t hash = kOffset;
+            for (const char c : name) hash = (hash ^ lowered(c)) * kPrime;
+            return static_cast<size_t>(hash);
+        }
+    };
+    struct Equal {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return lowered(x) == lowered(y); });
+        }
+    };
+    static unsigned char lowered(char c) { return static_cast<unsigned char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c); }
+
+    std::shared_mutex mutex;
+    std::unordered_map<std::string, uint16_t, Hash, Equal> symbols;
+};
+
+VarNames& varNames() {
+    static VarNames names;
+    return names;
+}
 
 bool isUncName(std::string_view name) {
     return name.size() >= 2 && name[0] == '/' && name[1] == '/' && !(name.size() >= 3 && name[2] == '/');
@@ -86,9 +117,11 @@ void MaterialDict::setShaderRuntime(MaterialShaderRuntime* runtime) {
     if (runtime) hidden_->Precache();
 }
 
-std::unique_ptr<VmtDoc> MaterialDict::readDocument(std::string_view name) {
+std::unique_ptr<VmtDoc> MaterialDict::readDocument(std::string_view name, bool printErrors) {
+    VmtParseOptions options;
+    options.printErrors = printErrors;
     VmtLoadResult loaded;
-    LoadVmt(files_, name, isUncName(name), {}, loaded);
+    LoadVmt(files_, name, isUncName(name), options, loaded);
     if (loaded.status == VmtLoadStatus::FileNotFound) return nullptr;
     return std::make_unique<VmtDoc>(std::move(loaded.vmt));
 }
@@ -304,19 +337,17 @@ void MaterialDict::clearMissing() {
 }
 
 uint16_t MaterialDict::varSymbol(std::string_view name, bool create) {
-    std::string lower(name);
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    VarNames& names = varNames();
     {
-        std::shared_lock lookup(varSymbolMutex_);
-        const auto it = varSymbols_.find(lower);
-        if (it != varSymbols_.end()) return it->second;
+        std::shared_lock lookup(names.mutex);
+        if (const auto it = names.symbols.find(name); it != names.symbols.end()) return it->second;
     }
     if (!create) return kInvalidVarSymbol;
-    std::unique_lock insertion(varSymbolMutex_);
-    if (const auto it = varSymbols_.find(lower); it != varSymbols_.end()) return it->second;   // another thread was first
-    if (varSymbols_.size() >= kMaxVarSymbols) return kInvalidVarSymbol;
-    const uint16_t symbol = static_cast<uint16_t>(varSymbols_.size());
-    varSymbols_.emplace(std::move(lower), symbol);
+    std::unique_lock insertion(names.mutex);
+    if (const auto it = names.symbols.find(name); it != names.symbols.end()) return it->second;   // another thread was first
+    if (names.symbols.size() >= kMaxVarSymbols) return kInvalidVarSymbol;
+    const uint16_t symbol = static_cast<uint16_t>(names.symbols.size());
+    names.symbols.emplace(name, symbol);
     return symbol;
 }
 

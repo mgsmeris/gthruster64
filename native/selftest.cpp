@@ -1857,8 +1857,9 @@ static bool TestModelRefresh()
             }
             wides = &all;
             std::vector<void*> want, got;
+            modelrefresh::IncludeSearch includes(target);
             for (void* e = wide.next(nullptr, nullptr); e; e = wide.next(nullptr, e))
-                if (void* part = Cast(e, 0, nullptr, nullptr, 0); part && modelrefresh::HoldsModel(part, wide.handleOffset, wide.studioOffset, target, header)) want.push_back(part);
+                if (void* part = Cast(e, 0, nullptr, nullptr, 0); part && modelrefresh::HoldsModel(part, wide.handleOffset, wide.studioOffset, target, header, includes)) want.push_back(part);
             invalidated = &got;
             g_casts = 0;
             modelrefresh::DropHolders(wide, target, header);
@@ -4204,7 +4205,7 @@ static int NewVmChild(const wchar_t* moduleDir, const wchar_t* wantRun, const wc
 {
     int bad = 0;
     auto expect = [&](bool ok, const std::string& what) { printf("  new VM: %s: %s\n", ok ? "ok" : "FAIL", what.c_str()); bad += !ok; };
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\njit_type_checks=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\nsession_recording=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-newvm", "lua_vm=1\njit_coverage=1\njit_type_checks=1\njit_many_targets=1\njit_entity_calls=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\nsession_recording=1\n");
     if (dir.empty()) return 2;
     for (const std::wstring& old : SessionFiles(dir)) DeleteFileW(old.c_str());
     HMODULE mod = LoadLibraryW((dir + L"/gthruster64-ingame.dll").c_str());
@@ -4310,7 +4311,7 @@ static int LaunchProbe()
 // thread (which also runs the loader's process initialisation), then resume the main thread.
 static bool TestLaunch(const wchar_t* moduleDir)
 {
-    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\njit_coverage=1\njit_type_checks=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\n");
+    std::wstring dir = PrivateCopy(moduleDir, L"gthruster-selftest-launch", "lua_vm=1\njit_coverage=1\njit_type_checks=1\njit_many_targets=1\njit_entity_calls=1\ngc_udata_move=1\njit_limits=1\ngc_pacing=1\n");
     if (dir.empty()) return false;
     std::wstring dll = dir + L"\\gthruster64-ingame.dll";
     wchar_t self[MAX_PATH];

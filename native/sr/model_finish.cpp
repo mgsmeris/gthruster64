@@ -28,15 +28,16 @@ const char* text(const char* string) { return string ? string : ""; }   // null 
 // Stock walks the model's cd-texture directories and keeps the first real material; when none is, it keeps the last
 // (the error material) and, to get the warning printed, looks every directory up again with complaints on (063100).
 // Material errors do not create a material of their own: the model keeps the error material.
-// Whether a material is an error is known only after its load, so the search stops at a material that is being loaded: false then,
-// unless `wait` is set. `search->found` is the answer when it is true.
-bool searchTexture(const MdlView& mdl, MaterialSource& source, int texture, TextureSearch* search, bool wait, bool complain) {
+// Step stops at a material that is being loaded: false then. `search->found` is the answer when it is true, for Locate as far as
+// MaterialSource::locateMaterial fills it in.
+enum class SearchMode { Wait, Locate, Step };
+bool searchTexture(const MdlView& mdl, MaterialSource& source, int texture, TextureSearch* search, SearchMode mode, bool complain) {
     // Once more after the load it started has ended: only then a material that is a part of a page names the page, which has its own.
     constexpr int kLoadsAskedFor = 2;
     const auto found = [&](const char* path) {
-        void* const material = wait ? nullptr : source.lookUp(path);
+        void* const material = mode == SearchMode::Step ? source.lookUp(path) : nullptr;
         if (!material) {
-            search->found = source.findMaterial(path);
+            search->found = mode == SearchMode::Locate ? source.locateMaterial(path) : source.findMaterial(path);
             return true;
         }
         if (source.loading(material, false)) return false;
@@ -168,32 +169,22 @@ void unloadModel(StudioHardwareData* hardwareData) {
 
 MaterialInfo resolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, uint32_t* headerFlags, bool complain) {
     TextureSearch search;
-    searchTexture(mdl, materials, texture, &search, true, complain);
+    searchTexture(mdl, materials, texture, &search, SearchMode::Wait, complain);
     *headerFlags |= headerFlagsOf(search.found);
     return search.found;
 }
 
 bool tryResolveMaterial(const MdlView& mdl, MaterialSource& materials, int texture, TextureSearch* search, MaterialInfo* info, uint32_t* headerFlags) {
-    if (!searchTexture(mdl, materials, texture, search, false, true)) return false;
+    if (!searchTexture(mdl, materials, texture, search, SearchMode::Step, true)) return false;
     *info = search->found;
     *headerFlags |= headerFlagsOf(*info);
     return true;
 }
 
-void requestMaterial(const MdlView& mdl, MaterialSource& materials, int texture) {
-    // Whether the walk goes on to the next directory: only past an error that is loaded.
-    const auto isError = [&](const char* path) {
-        void* const material = materials.lookUp(path);
-        return material && !materials.loading(material, true) && materials.describe(material).isError;
-    };
-    const char* name = text(mdl.textureName(texture));
-    if (mdl.header().flags & kHeaderObsoleteMaterials) {
-        isError(kObsoleteMaterial);
-        return;
-    }
-    if (mdl.header().numCdTextures == 0) isError(name);
-    for (int dir = 0; dir < mdl.header().numCdTextures; ++dir)
-        if (!isError(joinPath(text(mdl.cdTexture(dir)), name).c_str())) return;
+void* locateMaterial(const MdlView& mdl, MaterialSource& materials, int texture, bool complain) {
+    TextureSearch search;
+    searchTexture(mdl, materials, texture, &search, SearchMode::Locate, complain);
+    return search.found.material;
 }
 
 std::vector<GeometryJob> planGeometry(const MdlView& mdl, const ModelData& data, const std::vector<MaterialInfo>& infos) {

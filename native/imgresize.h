@@ -20,8 +20,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <utility>
+
+#include "parallelfor.h"
 
 namespace imgresize
 {
@@ -117,42 +118,6 @@ inline void Columns(const unsigned char* src, size_t sp, unsigned char* dst, siz
     _mm256_zeroupper();
 }
 
-// ---- on several threads ----------------------------------------------------------------------
-// The calling thread takes part, so a pass never waits for a thread to become free. A helper that
-// starts late finds nothing left and touches only the shared block.
-struct Job
-{
-    const unsigned char* src; unsigned char* dst;
-    size_t sp, dp;
-    Table table;
-    uint32_t width, total, step;
-    bool columns;
-    unsigned mxcsr;
-    std::atomic<uint32_t> next{ 0 }, done{ 0 };
-    void Work()
-    {
-        for (uint32_t at; (at = next.fetch_add(step)) < total;)
-        {
-            const uint32_t to = (std::min)(total, at + step);
-            if (columns) Columns(src, sp, dst, dp, table, width, at, to); else Rows(src, sp, dst, dp, table, at, to);
-            done += to - at;
-        }
-    }
-};
-inline void CALLBACK Helper(PTP_CALLBACK_INSTANCE, void* p)
-{
-    std::unique_ptr<std::shared_ptr<Job>> job(static_cast<std::shared_ptr<Job>*>(p));
-    const unsigned saved = _mm_getcsr();
-    _mm_setcsr((*job)->mxcsr);                                             // the caller's rounding
-    (*job)->Work();
-    _mm_setcsr(saved);
-}
-inline int Helpers()
-{
-    static const int n = [] { SYSTEM_INFO si; GetSystemInfo(&si); return (std::min)(6, static_cast<int>(si.dwNumberOfProcessors) / 2 - 1); }();
-    return n;
-}
-
 // False: not a picture for this code; nothing was written.
 inline bool Pass(void* engine, void* src, uint32_t size, uint32_t source, uint32_t left, int top, void* dst, uint32_t target, bool columns)
 {
@@ -169,23 +134,15 @@ inline bool Pass(void* engine, void* src, uint32_t size, uint32_t source, uint32
     for (uint32_t i = 0; i < t.count; i++) { ok &= t.line[i].end >= t.line[i].first && t.line[i].end <= source; used += t.line[i].end - t.line[i].first; }
     if (ok)
     {
-        auto j = std::make_shared<Job>();
-        j->sp = u32(RvaPitch, src); j->dp = u32(RvaPitch, dst);
-        j->src = from + static_cast<size_t>(top) * j->sp + size_t(left) * 4;
-        j->dst = to;
-        j->table = t; j->width = size; j->columns = columns; j->mxcsr = _mm_getcsr();
-        j->total = columns ? target : size;
+        const size_t sp = u32(RvaPitch, src), dp = u32(RvaPitch, dst);
+        const unsigned char* const first = from + static_cast<size_t>(top) * sp + size_t(left) * 4;
+        const uint32_t total = columns ? target : size;
         const uint64_t work = used * size;                                 // pixels times weights: about 1 ns each on one thread
-        int helpers = static_cast<int>((std::min)(static_cast<uint64_t>((std::max)(Helpers(), 0)), work / 50000));
-        j->step = helpers ? (std::max)(4u, (j->total / (static_cast<uint32_t>(helpers + 1) * 8) + 3) & ~3u) : j->total;
-        helpers = (std::min)(helpers, static_cast<int>((j->total - 1) / j->step));
-        for (int i = 0; i < helpers; i++)
-        {
-            auto p = new std::shared_ptr<Job>(j);
-            if (!TrySubmitThreadpoolCallback(Helper, p, nullptr)) { delete p; break; }
-        }
-        j->Work();
-        for (int spin = 0; j->done.load() < j->total; spin++) if (spin < 4000) _mm_pause(); else SwitchToThread();
+        const uint32_t helpers = static_cast<uint32_t>((std::min)(uint64_t(parallelfor::MaxHelpers()), work / 50000));
+        const uint32_t step = (std::max)(4u, (total / ((helpers + 1) * 8) + 3) & ~3u);
+        parallelfor::Run(total, step, helpers, [&](uint32_t y0, uint32_t y1) {
+            if (columns) Columns(first, sp, to, dp, t, size, y0, y1); else Rows(first, sp, to, dp, t, y0, y1);
+        });
     }
     auto release = reinterpret_cast<void (*)(void*)>(g_base + RvaFree);
     for (uint32_t i = 0; i < t.count; i++) release(const_cast<double*>(t.line[i].w));

@@ -2650,6 +2650,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  // RD = MULTRES or negated error code, BASE, PC and DISPATCH set.
   |  endbr
   |.if JIT
+  |  cmp dword [PC], GMOD_BCINS_CALLFRAME	// gthruster64: see 7 below.
+  |  je >7
+  |8:
   |  // Restore additional callee-save registers only used in compiled code.
   |.if X64WIN
   |  lea RA, [rsp+10*16+4*8]
@@ -2688,6 +2691,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  set_vmstate INTERP
   |  // Modified copy of ins_next which handles function header dispatch, too.
   |  mov RCd, [PC]
+  |  cmp RCd, GMOD_BCINS_CALLFRAME	// gthruster64: at a call with many targets?
+  |  je >6
   |  movzx RAd, RCH
   |  movzx OP, RCL
   |  add PC, 4
@@ -2724,6 +2729,44 @@ static void build_subroutines(BuildCtx *ctx)
   |  movzx OP, RCL
   |  shr RCd, 16
   |  jmp aword [DISPATCH+OP*8+GG_DISP2STATIC]
+  |
+  |6:  // gthruster64: enter the function of the call frame through its header.
+  |  mov LFUNC:RB, [BASE-16]
+  |  cleartp LFUNC:RB
+  |  mov NARGS:RDd, MULTRES
+  |  ins_callt
+  |
+  |7:  // gthruster64: end of a trace stitched around a call with many targets.
+  |  // A function with a trace of its own is entered from here, as BC_JFUNCF and
+  |  // BC_JLOOP do it, without leaving machine code. All others, and calls while
+  |  // something waits at the header (a hook, a recorder), take the way above.
+  |  // RD = nargs+1
+  |  mov LFUNC:RB, [BASE-16]
+  |  cleartp LFUNC:RB
+  |  mov RB, LFUNC:RB->pc
+  |  cmp byte [RB], BC_JFUNCF
+  |  jne <8
+  |  mov TMPR, [DISPATCH+BC_JFUNCF*8]
+  |  cmp TMPR, [DISPATCH+BC_JFUNCF*8+GG_DISP2STATIC]
+  |  jne <8
+  |  movzx RAd, byte [RB+1]
+  |  lea RA, [BASE+RA*8]			// Top of frame.
+  |  mov L:TMPR, [DISPATCH+DISPATCH_GL(cur_L)]
+  |  cmp RA, L:TMPR->maxstack
+  |  ja <8
+  |  movzx RAd, byte [RB+PC2PROTO(numparams)]
+  |  jmp >2
+  |1:  // Clear missing parameters.
+  |  mov aword [BASE+NARGS:RD*8-8], LJ_TNIL
+  |  add NARGS:RDd, 1
+  |2:
+  |  cmp NARGS:RDd, RAd
+  |  jbe <1
+  |  movzx RDd, word [RB+2]
+  |  mov RA, [DISPATCH+DISPATCH_J(trace)]
+  |  mov TRACE:RD, [RA+RD*8]
+  |  mov [DISPATCH+DISPATCH_GL(jit_base)], BASE
+  |  jmp aword TRACE:RD->mcode
   |
   |9:  // Rethrow error from the right C frame.
   |  mov CARG2d, RDd

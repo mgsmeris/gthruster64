@@ -699,12 +699,12 @@ inline const std::vector<Feature>& Features()
         { "prop_lighting_once", {}, L"Shorter freeze after loading", L"static props are not lit a second time; untested", Group::Engine, true },
 
         { "lookup_cache", { "loading_readahead", "pack_cache", "lua_files_ahead" }, L"File caching", L"maps you played load from memory; our file system has its own", Group::Files, true },
-        { "workshop_progress", {}, L"Smoother addon downloads", L"no waiting for Steam during a download; untested", Group::Files, true },
+        { "workshop_progress", { "sql_file_checks" }, L"Smoother addon downloads", L"no waiting for Steam, addon files read ahead; untested", Group::Files, true },
         { "mod_filesystem", {}, L"Use our filesystem_stdio.dll", L"its own file caching, reads in the background; untested", Group::Files, false },
         { "mod_datacache", {}, L"Use our datacache.dll", L"needs the file system above; untested", Group::Files, false },
 
         { "render_thread", {}, L"Render thread", L"draw calls run on their own thread", Group::Materials, true },
-        { "texture_lowres", { "material_cache", "image_resize" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
+        { "texture_lowres", { "material_cache", "image_resize", "picture_store" }, L"Faster textures and materials", L"low-res first, faster lookups and PNG/JPG", Group::Materials, true },
         { "mod_materialsystem", {}, L"Use our materialsystem.dll", L"materials load on worker threads; untested", Group::Materials, false },
         { "vgui_glyph_lookup", { "vgui_text_draw" }, L"Faster text drawing", L"faster font lookups, fewer draw calls per text; untested", Group::Materials, false },
         { "vgui_font_cache", {}, L"Shorter freezes on new fonts", L"drawn text is kept when an addon makes a font; untested", Group::Materials, true },
@@ -730,12 +730,13 @@ inline const std::vector<Feature>& Features()
         { "particle_jobs", {}, L"Lighter particle threading", L"less waiting around the particle simulation", Group::Game, true },
         { "voxel_bitmap", {}, L"Faster traces and triggers", L"searches for nearby entities skip empty space", Group::Game, true },
         { "light_cache", { "light_styles", "disp_shadows" }, L"Faster lighting", L"lights out of view skipped, faster terrain shadows", Group::Game, true },
-        { "light_marks", {}, L"Faster dynamic lights", L"their reach is searched in a compact copy of the map; untested", Group::Game, true },
+        { "light_marks", { "light_blocks" }, L"Faster dynamic lights", L"less work to find and light the surfaces they reach; untested", Group::Game, true },
+        { "tree_walks", { "depth_fill" }, L"Faster world drawing", L"walls and water in view are found in fewer steps; untested", Group::Game, true },
         { "physics_isqrt", {}, L"Faster physics math", L"same results, less time", Group::Game, true },
         { "ik_lock_check", {}, L"Player model crash fix", L"for models a server's addon broke", Group::Game, true },
-        { "packet_delta_merge", { "packet_weapon_fields", "packet_interp_time", "packet_ammo_limits" }, L"Lighter server updates", L"less work when many entities come into view; untested", Group::Game, true },
+        { "packet_delta_merge", { "packet_weapon_fields", "packet_interp_time", "packet_ammo_limits", "packet_saved_references" }, L"Lighter server updates", L"less work when many entities come into view; untested", Group::Game, true },
         { "packet_baseline_blocks", {}, L"Reuse entity baselines", L"fewer allocations per server update; untested", Group::Game, false },
-        { "client_value_history", { "client_nearest_player" }, L"Faster entity updates", L"less waiting for memory with many players and props; untested", Group::Game, true },
+        { "client_value_history", { "client_nearest_player", "client_entity_lookups", "client_prediction_copy" }, L"Faster entity updates", L"less waiting for memory with many players and props; untested", Group::Game, true },
         { "full_batches", {}, L"Complete world and decals", L"nothing left out in views with many surfaces", Group::Game, true },
         { "model_refresh", {}, L"Lighter addon mounts", L"only models that changed are reloaded; untested", Group::Game, false },
 
@@ -757,7 +758,9 @@ inline const std::vector<Dependent>& DependentSwitches()
 {
     static const std::vector<Dependent> list = {
         { "jit_coverage", "lua_vm" }, { "gc_pacing", "lua_vm" },
-        { "lua_pairs_order", "lua_vm" }, { "jit_type_checks", "lua_vm" }, { "vgui_font_ahead", "vgui_font_cache" },
+        { "lua_pairs_order", "lua_vm" }, { "jit_type_checks", "lua_vm" }, { "jit_entity_calls", "lua_vm" },
+        { "jit_many_targets", "lua_vm" },   // and only with jit_coverage
+        { "vgui_font_ahead", "vgui_font_cache" },
         { "shaderapi_constant_reuse", "shaderapi_d3d12" }, { "shaderapi_depth_only_draws", "shaderapi_d3d12" },
         { "shaderapi_warmup", "shaderapi_d3d12" }, { "shaderapi_texture_heaps", "shaderapi_d3d12" },
         { "shaderapi_instanced_props", "shaderapi_d3d12" }, { "shaderapi_occluded_props", "shaderapi_d3d12" },

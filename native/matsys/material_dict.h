@@ -4,10 +4,8 @@
 #pragma once
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "material.h"
@@ -27,8 +25,7 @@ struct MaterialDictStats {
 };
 
 // Thread safety: the dictionary's tables are guarded by one mutex, so any thread may look materials up and create them (the
-// prefetch entry does); materials are destroyed, enumerated and uncached by the game thread. The variable-name table has its own
-// lock because the load jobs intern names while they build variables.
+// prefetch entry does); materials are destroyed, enumerated and uncached by the game thread.
 class MaterialDict {
 public:
     MaterialDict(VmtFileSource& files, const ShaderCatalog& shaders, MaterialConditions conditions = {});
@@ -59,7 +56,7 @@ public:
     bool prefetch(std::string_view name, std::string_view textureGroup, G64Priority priority);
 
     // Reads and expands the .vmt of a material the dictionary made unread (the load job's first step). Null when it cannot be read.
-    std::unique_ptr<VmtDoc> readDocument(std::string_view name);
+    std::unique_ptr<VmtDoc> readDocument(std::string_view name, bool printErrors);
     // OverlayPatchFile for the material `name`.
     void overlayPatchFile(std::string_view name, VmtDoc& target);
 
@@ -91,8 +88,9 @@ public:
     // Game thread. The game calls this after it has mounted an addon: names that had no file may have one now, and others another file.
     void clearMissing();
 
-    // Var names are interned: the 16-bit symbol IMaterialVar::GetNameAsSymbol returns.
-    uint16_t varSymbol(std::string_view name, bool create);
+    // Var names are interned: the 16-bit symbol IMaterialVar::GetNameAsSymbol returns. One table for the whole process, as in stock: the
+    // client keeps symbols in the tokens of FindVarFast for as long as it runs. Any thread.
+    static uint16_t varSymbol(std::string_view name, bool create);
 
     const ShaderCatalog& shaders() const { return shaders_; }
     // The shader binding that prepares and draws materials; null in a test that only reads files.
@@ -146,8 +144,6 @@ private:
     bool closing_ = false;   // cancelLoads was called
     std::vector<MaterialHandle> freeHandles_;
     std::vector<std::string> missing_;
-    std::shared_mutex varSymbolMutex_;
-    std::unordered_map<std::string, uint16_t> varSymbols_;
     MaterialShaderRuntime* runtime_ = nullptr;
     Material* error_ = nullptr;
     size_t live_ = 0;
