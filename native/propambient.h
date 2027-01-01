@@ -33,10 +33,13 @@
 //  - D6D80 (CDispInfo::TestRay), the collision tree walk 19B970 and D2BC0: stack data and read-only trees, plus
 //    IMaterialSystem::GetNumSortIDs and GetLightmapPageSize (slots 0x2E8, 0x2F8), which read the lightmap layout
 //    that is fixed while a map loads (stock and our material system alike).
-// The batch is used only while the loading screen is up (engine byte 7E22B4): no frame runs then, and the engine
-// is blocked in PrecacheLighting. Outside a load every call takes the engine's own path. Only the entry jump stays
-// in all session; the leaf step and the ray call site are written when a load's first batch is about to run
-// (BeginLoad) and put back by the first frame after the load (EndLoad), so traces in game run the engine's code.
+// While the loading screen is up (engine byte 7E22B4) the rays go to pool threads: no frame runs then, and the engine is
+// blocked in PrecacheLighting. In the game a prop that is lit for the first time gets its entry while a view is drawn, and
+// the same batch goes to the frame helpers (g_team), which are there at once and leave the other cores to the frame.
+// Nothing changes the world's data while the engine waits in 1E04C0, in a load or in a frame.
+// Only the entry jump stays in all session; the leaf step and the ray call site are written when the first batch is about
+// to run (WriteSites). With the frame helpers they stay, as the leaf step lists the same displacements; without them the
+// first frame after the load puts them back (EndLoad).
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
@@ -46,6 +49,7 @@
 #include <cstring>
 #include <memory>
 
+#include "core/g64core.h"
 #include "engine/patch.h"
 
 namespace propambient
@@ -129,6 +133,7 @@ inline void AddDisplacementOnce(char* list, void* const* disp, void* surface)
 
 constexpr int MaxRays = 256;
 constexpr int RaysPerClaim = 4;
+constexpr int TeamThreads = 4;
 
 struct Ray
 {
@@ -168,6 +173,9 @@ struct Batch
 };
 
 inline thread_local Batch* t_batch;
+
+// The frame helpers for batches in the game; null: outside a load the engine traces its rays itself.
+inline const G64Core* g_team;
 
 inline void CALLBACK Helper(PTP_CALLBACK_INSTANCE, void* p)
 {
@@ -214,20 +222,48 @@ inline bool TraceDebugOn(unsigned char* en)
 inline bool BatchAllowed(unsigned char* en)
 {
     const int count = At<int>(en, RvaSampleCount);
-    return At<unsigned char>(en, RvaLoading) != 0 && !t_batch && count > 1 && count <= MaxRays && Helpers() > 0 && !TraceDebugOn(en);
+    const bool threads = At<unsigned char>(en, RvaLoading) ? Helpers() > 0 : G64HasTeam(g_team);
+    return threads && !t_batch && count > 1 && count <= MaxRays && !TraceDebugOn(en);
 }
 
-inline bool g_loadSites;   // the leaf step and the ray call are rewritten (game thread only)
-inline bool BeginLoad();
+// Ray 0 is done; the others on pool threads and this one.
+inline void TraceOnPool(const std::shared_ptr<Batch>& batch)
+{
+    const int helpers = (std::min)(Helpers(), (batch->count - 1 + RaysPerClaim - 1) / RaysPerClaim - 1);
+    for (int i = 0; i < helpers; i++)
+    {
+        auto p = new std::shared_ptr<Batch>(batch);
+        if (!TrySubmitThreadpoolCallback(Helper, p, nullptr)) { delete p; break; }
+    }
+    batch->Work();
+    for (int spin = 0; batch->done.load(std::memory_order_acquire) < batch->count; spin++)
+        if (spin < 4000) _mm_pause(); else SwitchToThread();
+}
+
+// The same with the frame helpers.
+inline void TraceOnTeam(Batch& batch)
+{
+    static const int scope = g_team->ProfId("prop light rays");
+    G64ShareLoop(g_team, static_cast<uint32_t>(batch.count - 1), RaysPerClaim, TeamThreads, scope, [&batch](uint32_t from, uint32_t to, int)
+    {
+        for (uint32_t i = from; i < to; i++) batch.TraceRay(static_cast<int>(i) + 1);
+    });
+}
+
+inline bool g_sitesWritten;   // the leaf step and the ray call are rewritten (game thread only)
+inline bool g_loadSites;      // and a load used them that EndLoad has not seen the end of
+inline bool WriteSites();
 
 inline void Ambient(const float* origin, float* cube)
 {
     unsigned char* en = g_engine;
-    if (!BatchAllowed(en) || (!g_loadSites && !BeginLoad()))
+    if (!BatchAllowed(en) || (!g_sitesWritten && !WriteSites()))
     {
         g_orig(origin, cube);
         return;
     }
+    const bool loading = At<unsigned char>(en, RvaLoading) != 0;
+    if (loading) g_loadSites = true;
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     auto batch = std::make_shared<Batch>();
@@ -254,15 +290,8 @@ inline void Ambient(const float* origin, float* cube)
     if (warnings < NoSampleWarningLimit) warnings = NoSampleWarningLimit;
     batch->done.store(1, std::memory_order_relaxed);
 
-    const int helpers = (std::min)(Helpers(), (batch->count - 1 + RaysPerClaim - 1) / RaysPerClaim - 1);
-    for (int i = 0; i < helpers; i++)
-    {
-        auto p = new std::shared_ptr<Batch>(batch);
-        if (!TrySubmitThreadpoolCallback(Helper, p, nullptr)) { delete p; break; }
-    }
-    batch->Work();
-    for (int spin = 0; batch->done.load(std::memory_order_acquire) < batch->count; spin++)
-        if (spin < 4000) _mm_pause(); else SwitchToThread();
+    if (loading) TraceOnPool(batch);
+    else TraceOnTeam(*batch);
 
     traceCounter = counterBefore + batch->count;   // what the serial calls leave, whatever the racing increments did
     warnings = warningsBefore;
@@ -340,38 +369,37 @@ inline bool HookSite(unsigned char* engine, unsigned char* stubs)
     const int entryRel = Rel32(engine + RvaAmbient, 5, stubs + StubAmbient);
     memcpy(g_entryCode + 1, &entryRel, 4);
 
-    // Only the entry goes in now: on its own it changes nothing (Ambient hands every call outside a load to the
-    // engine's own function). The leaf step and the call site are written per load (BeginLoad, EndLoad).
+    // Only the entry goes in now: on its own it changes nothing. The leaf step and the call site are written before the
+    // first batch (WriteSites).
     return Write(engine + RvaAmbient, g_entryCode, sizeof g_entryCode);
 }
 
-// The leaf step and the ray call site, written when the first batch of a load is about to run. Called on the
-// game thread inside PrecacheLighting: no other thread traces then (the pool threads only run batches, and the
-// next batch starts after this returns). False, with nothing written, when a page could not be unprotected.
-inline bool BeginLoad()
+// The leaf step and the ray call site, written when a batch is about to run. Called on the game thread inside
+// 1E04C0: no other thread traces then (the other threads only run batches, and the next batch starts after this
+// returns). False, with nothing written, when a page could not be unprotected.
+inline bool WriteSites()
 {
     unsigned char* engine = g_engine;
-    // a site another module rewrote since (EndLoad left its bytes alone) is not written over: the load runs unbatched
+    // a site another module rewrote since (RestoreSites left its bytes alone) is not written over: no batches then
     if (memcmp(engine + RvaLeafMark, LeafMark, sizeof LeafMark) != 0 || memcmp(engine + RvaRayCall, RayCall, sizeof RayCall) != 0) return false;
     if (!Write(engine + RvaLeafMark, g_leafCode, sizeof g_leafCode)) return false;
     if (Write(engine + RvaRayCall, g_rayCallCode, sizeof g_rayCallCode))
     {
-        g_loadSites = true;
+        g_sitesWritten = true;
         return true;
     }
     Write(engine + RvaLeafMark, LeafMark, sizeof LeafMark);
     return false;
 }
 
-// The leaf step and the call site back to the engine's bytes once the load is over (game thread, between frames),
-// so the traces the engine makes in game (the shadow projection, the light cache of moving entities) run its own
-// mark check again. nullptr when both are restored; a site that no longer holds our bytes is left as it is.
-inline const char* EndLoad()
+// The leaf step and the call site back to the engine's bytes (game thread, between frames). nullptr when both are
+// restored; a site that no longer holds our bytes is left as it is.
+inline const char* RestoreSites()
 {
-    if (!g_loadSites) return nullptr;
+    if (!g_sitesWritten) return nullptr;
     using namespace enginepatch;
     unsigned char* engine = g_engine;
-    g_loadSites = false;
+    g_sitesWritten = false;
     const char* ray = RestoreWhy(RestoreCode(engine + RvaRayCall, g_rayCallCode, RayCall, sizeof RayCall),
                                  "the ambient sampling's ray call was rewritten by another module since");
     const char* leaf = RestoreWhy(RestoreCode(engine + RvaLeafMark, g_leafCode, LeafMark, sizeof LeafMark),
@@ -379,13 +407,23 @@ inline const char* EndLoad()
     return ray ? ray : leaf;
 }
 
+// Once the load is over (game thread, between frames): without batches in the game, the traces the engine makes there (the
+// shadow projection, the light cache of moving entities) run its own mark check again.
+inline const char* EndLoad()
+{
+    if (!g_loadSites) return nullptr;
+    g_loadSites = false;
+    return G64HasTeam(g_team) ? nullptr : RestoreSites();
+}
+
 // Every site back to the engine's bytes; nullptr when all are restored, else the first reason one was not.
 inline const char* Unhook(unsigned char* engine)
 {
     g_engine = engine;
-    const char* load = EndLoad();
+    g_loadSites = false;
+    const char* sites = RestoreSites();
     const char* entry = enginepatch::RestoreWhy(enginepatch::RestoreCode(engine + RvaAmbient, g_entryCode, AmbientEntry, sizeof g_entryCode),
                                                 "the ambient sampling's entry was rewritten by another module since");
-    return entry ? entry : load;
+    return entry ? entry : sites;
 }
 }

@@ -8,6 +8,8 @@
 // rectangle and hands every other call to the page. Here the same Material object becomes one when its file is read,
 // since with streaming the object is handed out before the file is: the calls stock forwards check subRectPage().
 #pragma once
+#include <xmmintrin.h>
+
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -193,6 +195,23 @@ public:
         uint64_t pass = 0;
         Material* drawn = nullptr;   // the material itself, or its page
     } passBind;
+    // Game thread only: the record of a model draw's bind (StudioServices::prepareBind) that lies in the render buffer `buffer`, which keeps
+    // the material and the published block. Every draw recorded into that buffer may use it until the material has another block.
+    struct HeldBind {
+        void* record = nullptr;
+        uint64_t buffer = ~0ull;
+    };
+    void holdBind(const HeldBind& bind) { heldBind_ = bind; }
+    // That record, when the bind of a draw would come out the same: after holdsDraw, which says no to a material that has to be loaded, has
+    // proxies or is a part of a page. `tinted`: the draw brings a colour of its own.
+    void* heldBind(uint64_t buffer, bool tinted) const {
+        const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
+        const bool holds = heldBind_.buffer == buffer && publishedVars_ && publishedChangeId_ == changeId && translucentAt_ == changeId &&
+                           (knownVarsFound_ & kLightmapHeld) && lightmapAt_ == changeId && (tinted || !tintMoved_ || !tintUnpublished());
+        return holds ? heldBind_.record : nullptr;
+    }
+    // Brings what heldBind and holdsDraw read near.
+    void expectDraw() const { _mm_prefetch(reinterpret_cast<const char*>(&changeId_), _MM_HINT_T0); }
     // ---- the modulation a model draw leaves in $color and $alpha (StudioServices::modulate). Game thread, on a loaded material.
     // The draw brings its own colour to the render thread, so the write is not reported as a change: the block of the variables and the
     // shader's caches stay good for the model draws, and a draw that does read the two variables is told by tintUnpublished.
@@ -280,6 +299,12 @@ public:
     MaterialVar* lightmapVar() { return knownVar(KnownVar::Lightmap); }
     // $translucent_material, asked for every mesh that is drawn into a shadow.
     MaterialVar* shadowedMaterialVar() { return knownVar(KnownVar::ShadowedMaterial); }
+    // One of the variables every draw of an eye writes: `which` is an sr::EyeVar.
+    MaterialVar* eyeVar(size_t which) {
+        completeVars();
+        if (Material* page = subRectPage()) page->completeVars();   // its load may still run
+        return knownVar(static_cast<KnownVar>(static_cast<size_t>(KnownVar::FirstEye) + which));
+    }
     // The mapping size of the representative texture; 64 without one (stock 0x11000). The engine divides the texture coordinates of the
     // world's surfaces by it: water, which has a normal map only, gets the size of its waves from it. vguimatsurface sizes its texture
     // regions by it. A sub-rectangle's is its $Size.
@@ -454,19 +479,23 @@ private:
     // Whether anything but recorded draws holds a reference.
     bool heldByGame() const { return GetReferenceCount() > frameReferences_; }
 
-    // What every mesh of a model draw asks (holdsDraw), on one cache line.
-    alignas(64) std::atomic<uint32_t> changeId_{0};
-    std::optional<uint32_t> translucentAt_;               // the change id translucentOpaque_ was found at
-    bool translucentOpaque_ = false;                      // whether the material is translucent at full $alpha
-    std::optional<uint32_t> matrixReadAt_;    // the change id at which matrixRead_ was found (readsModelMatrix)
-    bool matrixRead_ = true;
+    // What every mesh of a model draw asks (holdsDraw, heldBind), on two cache lines beside each other.
+    alignas(128) std::atomic<uint32_t> changeId_{0};
+    uint16_t knownVarsFound_ = 0;
+    bool translucentOpaque_ = false;          // whether the material is translucent at full $alpha
+    bool tintMoved_ = false;                  // modulateUnreported wrote since the block was published
+    std::optional<uint32_t> translucentAt_;   // the change id translucentOpaque_ was found at
     std::optional<uint32_t> modulationAt_;    // the change id at which modulation_ was written
     uint32_t lightmapAt_ = 0;
+    uint32_t publishedChangeId_ = 0;
     const void* lightmapHeld_ = nullptr;
+    VarBlock* publishedVars_ = nullptr;       // game thread; holds one reference
     float modulation_[4] = {};                // $color, NaN while only $alpha is known, and $alpha
-    uint8_t knownVarsFound_ = 0;
-    static constexpr uint8_t kLightmapHeld = 0x80;   // a bit of knownVarsFound_: lightmapHeld_ is the draw $lightmap was written for at lightmapAt_
-    static constexpr uint8_t kSolidHeld = 0x40;      // another: solid_ was found at solidAt_, with the shader state solidState_ and $alpha at solidAlpha_
+    HeldBind heldBind_;
+    std::optional<uint32_t> matrixReadAt_;    // the change id at which matrixRead_ was found (readsModelMatrix)
+    bool matrixRead_ = true;
+    static constexpr uint16_t kLightmapHeld = 0x8000;   // a bit of knownVarsFound_: lightmapHeld_ is the draw $lightmap was written for at lightmapAt_
+    static constexpr uint16_t kSolidHeld = 0x4000;      // another: solid_ was found at solidAt_, with the shader state solidState_ and $alpha at solidAlpha_
     // $alpha is in the key by its value, as modulateUnreported moves it under the same change id.
     bool solid_ = false;
     uint32_t solidAt_ = 0, solidAlpha_ = 0;
@@ -490,7 +519,7 @@ private:
     std::vector<std::unique_ptr<MaterialVar>> vars_;
     std::vector<IMaterialVar*> paramPointers_;
     // Vars asked for by name very often: in vars_, once their bit in knownVarsFound_ is set; every change of vars_ clears the bits.
-    enum class KnownVar : uint8_t { TreeSway, Lightmap, ShadowedMaterial, Count };   // at most six: kSolidHeld and kLightmapHeld are the other bits
+    enum class KnownVar : uint8_t { TreeSway, Lightmap, ShadowedMaterial, FirstEye, Count = FirstEye + 7 };   // at most 14: kSolidHeld and kLightmapHeld are the other bits
     MaterialVar* knownVar(KnownVar which);
     MaterialVar* knownVars_[static_cast<size_t>(KnownVar::Count)] = {};
     std::string shaderOverride_;
@@ -512,9 +541,6 @@ private:
     std::vector<const IMaterialVar*> varsChanged_;
     static inline std::atomic<uint64_t> s_nextSerial{0};
     const uint64_t serial_ = s_nextSerial.fetch_add(1, std::memory_order_relaxed);
-    VarBlock* publishedVars_ = nullptr;   // game thread; holds one reference
-    uint32_t publishedChangeId_ = 0;
-    bool tintMoved_ = false;                  // modulateUnreported wrote since the block was published
     float publishedTint_[4] = {};
     ShadowBlock shadowBlock_;
     std::shared_ptr<VarBlockPool> blockPool_;   // closed and dropped when the list of variables changes

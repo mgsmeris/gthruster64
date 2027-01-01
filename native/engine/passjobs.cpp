@@ -63,6 +63,15 @@ void RunShare(void* ctx)
     if (pass.processor->end) pass.processor->end();
 }
 
+// The same share on the core's frame helpers, which hand the items out themselves.
+void BeginShare(void* ctx, int) { if (const Processor& p = *static_cast<Pass*>(ctx)->processor; p.begin) p.begin(); }
+void EndShare(void* ctx, int) { if (const Processor& p = *static_cast<Pass*>(ctx)->processor; p.end) p.end(); }
+void RunItems(void* ctx, uint32_t from, uint32_t to, int)
+{
+    const Pass& pass = *static_cast<Pass*>(ctx);
+    for (uint32_t i = from; i < to; i++) pass.processor->work(pass.items + i * pass.stride);
+}
+
 const G64Core* g_core;
 int g_workers;
 
@@ -85,6 +94,16 @@ int HelperJobs(uint32_t count, int workers, int maxThreads, int threads)
     return std::max(0, std::min({ static_cast<int>(count) - 1, workers, maxThreads, std::min(threads, worthwhile) - 1 }));
 }
 
+// A loop of the frame helpers wakes a sleeping one only after the caller's first item, and a single item (a large particle effect) can take
+// longer than the rest of the pass. The job workers are woken before the caller begins.
+bool HelpersAwake(const G64Core& core, int wanted)
+{
+    if (!G64HasTeam(&core)) return false;
+    G64TeamStats team;
+    core.TeamRead(&team);
+    return team.helpers - team.asleep >= wanted;
+}
+
 // The replacement. Same arguments as the engine's: processor, items, count, thread limit, pool (unused).
 template <PassKind Kind, size_t Stride>
 void ParallelProcessHook(const Processor* processor, void* items, uint32_t count, int maxThreads, void*)
@@ -93,7 +112,7 @@ void ParallelProcessHook(const Processor* processor, void* items, uint32_t count
     Stats& stats = g_hooks[Kind].stats;
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
-    stats.jobs += static_cast<uint64_t>(RunPass(*g_core, g_workers, *processor, items, Stride, count, maxThreads, g_threads[Kind]));
+    stats.jobs += static_cast<uint64_t>(RunPass(*g_core, g_workers, *processor, items, Stride, count, maxThreads, g_threads[Kind], Kind != Queries));
     QueryPerformanceCounter(&end);
     stats.passes++;
     stats.items += count;
@@ -131,11 +150,16 @@ const char* CheckPass(const unsigned char* module, const enginepatch::FunctionSi
 }
 }   // namespace
 
-int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads, int threads)
+int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads, int threads, bool onGameThread)
 {
     if (!count) return 0;
     Pass pass{ &processor, static_cast<char*>(items), stride, count };
     const int jobs = HelperJobs(count, workers, maxThreads, threads);
+    if (onGameThread && jobs && HelpersAwake(core, jobs))
+    {
+        const G64Loop loop{ RunItems, BeginShare, EndShare, &pass, count, 1, jobs + 1, -1 };
+        return core.TeamRun(&loop);
+    }
     G64Counter done{};
     for (int i = 0; i < jobs; i++) core.Submit(RunShare, &pass, G64_FRAME, &done);
     RunShare(&pass);                        // the calling thread takes a share too

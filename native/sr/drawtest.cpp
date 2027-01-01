@@ -366,6 +366,43 @@ int main(int argc, char** argv) {
         printf("selection: %zu draws, %zu differ from the second reading of the .mdl\n", draws, wrong);
         check(wrong == 0, "the meshes drawn for a body and skin equal the .mdl's");
     }
+    // Stock asks for translucency after the proxies of each round: a mesh whose proxy makes it translucent after the opaque round has drawn it
+    // is drawn once more in the translucent one.
+    {
+        fake::FakeRenderFront front;
+        test::ThreadPool pool(1, 0);
+        StudioDrawer drawer(front, pool, StudioDrawer::Mode::Inline);
+        StudioContext context;
+        size_t calls = 0, calledInDraw = 0, twice = 0, wrong = 0;
+        size_t looks = 0;   // proxy calls of one round through the model
+        front.proxies = [&](void*) { ++calls; };
+        front.materialIsTranslucent = [&](void*) { return calls - calledInDraw >= looks; };   // the last of the first round, and all of the second
+        for (auto& model : models) {
+            std::vector<BoneMatrix> bones(static_cast<size_t>(hardwareModelOf(&model->hardware)->numBones));
+            DrawArgs args;
+            args.hardware = &model->hardware;
+            args.lod = model->hardware.rootLod;
+            args.bones = bones.data();
+            args.numBones = static_cast<int>(bones.size());
+            const auto bindsOfDraw = [&] {
+                calledInDraw = calls;
+                const size_t before = front.proxyOrder.size();
+                drawer.drawModel(context, args, nullptr);
+                front.presentFrame();
+                front.executeFrames();
+                drawer.releaseFinishedFrames(nullptr);
+                return front.proxyOrder.size() - before;
+            };
+            looks = SIZE_MAX;
+            const size_t once = bindsOfDraw();
+            if (once == 0) continue;
+            looks = calls - calledInDraw;
+            wrong += bindsOfDraw() != 2 * once - 1;
+            ++twice;
+        }
+        printf("translucent from a proxy: %zu models drawn in both rounds, %zu with a wrong number of meshes\n", twice, wrong);
+        check(twice > 0 && wrong == 0, "a mesh that turns translucent after the opaque round is drawn in both");
+    }
 
     // Static prop colour meshes: each drawn mesh gets the stream of its own index in the LOD, and the draws that follow return to the context's lighting.
     {

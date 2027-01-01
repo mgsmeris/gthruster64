@@ -24,6 +24,9 @@ voxel_bitmap=1
 pose_buffers=1
 physics_isqrt=1
 ents_getall=1
+# ents_find: ents.FindByClass and Entity:GetClass wait less for memory: entities are fetched ahead, the class
+# names that do not come from the server are kept per class. Same tables in the offline test, not tested in game
+ents_find=1
 trace_results=1
 # lua_c_calls: the helpers the game's own C functions read Lua arguments and table fields with, return entities with, and
 # Vector.__index and surface.DrawPoly: same results, errors and order, fewer steps. Proved offline against the shipped functions
@@ -35,11 +38,20 @@ light_marks=1
 # light_blocks: the light of dynamic lights and changing light styles is added to a surface's lightmap four texels at a time.
 # Same numbers in the offline test, not tested in game
 light_blocks=1
+# light_blocks_team: with light_blocks=1, when many surfaces need their lightmap again in one frame, the blocks are made on the frame helpers and
+# handed over in the same order. Same numbers in the offline test on three maps, not tested in game
+light_blocks_team=1
 # depth_fill: the mesh for the world's depth pass is written with fewer memory accesses. Same mesh in the offline test, not tested in game
 depth_fill=1
 # tree_walks: the list of world surfaces in view is gathered in fewer steps, and the search for water in view asks the map's leaves with
 # water first. Same lists in the same order in the offline test, not tested in game
 tree_walks=1
+# leaf_system: the map's leaves that moved entities are in are searched for by several threads, and their lists are fetched ahead.
+# Same lists in the offline test, not tested in game
+leaf_system=1
+# disp_shadow_cut: shadows on terrain are cut against its triangles by several threads. Same pieces in the same order in the offline test,
+# not tested in game
+disp_shadow_cut=1
 # full_batches: the world and decal passes draw a full batch list and go on, instead of leaving out the rest
 full_batches=1
 # prop_pass: with mod_studiorender=1, the loop over static props drops the hidden ones first and looks up each model and its lighting once
@@ -70,11 +82,15 @@ vgui_font_ahead=0
 # packet_interp_time: the interpolation time is worked out without the CRT's number parser
 # packet_ammo_limits: the ammunition limits read gmod_maxammo once
 # packet_saved_references: the Lua objects saved for an entity are found by the entity, not by searching the list of all
+# packet_read_ahead: a worker joins and decodes the entities that enter the view while the game takes them one after the other
+# packet_baseline_ahead: workers copy the list of all entity baselines while the packet is read
 packet_delta_merge=1
 packet_weapon_fields=1
 packet_interp_time=1
 packet_ammo_limits=1
 packet_saved_references=1
+packet_read_ahead=1
+packet_baseline_ahead=1
 # packet_baseline_blocks: the copy of all entity baselines keeps blocks that have the right size. Tested offline only
 packet_baseline_blocks=0
 # client_value_history: every frame each animated entity notes its changed values for interpolation. The same histories, with the memory of the
@@ -97,8 +113,9 @@ lua_pairs_order=1
 # jit_type_checks: with lua_vm=1, compiled Lua takes the answer of isstring, isnumber, istable, isfunction and isbool from the value's
 # type instead of calling the game. Off until its offline tests have passed and it has been seen at work in the game
 jit_type_checks=0
-# jit_entity_calls: with lua_vm=1, compiled Lua reads whether an entity is valid, and the entity's table, without a call to the game. Same
-# results as the shipped functions in the offline test. Off until it has been seen at work in the game
+# jit_entity_calls: with lua_vm=1, compiled Lua makes the common entity and vector calls itself (IsValid, GetTable, GetPos, GetClass,
+# EntIndex, distances, lengths, vector arithmetic), so loops over entities stay compiled. Same results as the interpreter in the
+# offline test, not tested in game
 jit_entity_calls=0
 # jit_limits: LuaJIT may compile more and longer pieces of a script and keep more machine code, and a garbage collection cycle starts
 # when the Lua heap has doubled; in the game's own Lua VM and in ours
@@ -114,6 +131,9 @@ engine_load=0
 load_frames=0
 # prop_lighting_threads: while a map loads, the ambient sample rays of each static prop's lighting (about half of the "PrecacheLighting" step) are traced on pool threads; the engine's own code then uses those results, so the lighting is the same. Not tested in game
 prop_lighting_threads=0
+# prop_lighting_team: with prop_lighting_threads=1, props lit for the first time while you play trace their ambient sample rays on the frame
+# helpers as well. The offline test uses a stand-in for the engine's ray function. Not tested in game
+prop_lighting_team=0
 # prop_lighting_once: the engine lights every static prop during the load and again in the first frame in the map; props whose light did not change in between keep the first result (proprelight.h). Not measured in game yet
 prop_lighting_once=1
 # gc_worker: with gc_pacing=1, a worker thread marks and sweeps while the game thread sleeps in the frame limiter
@@ -153,7 +173,7 @@ fs_lookup_cache=1
 image_resize=1
 # picture_store: PNG and JPG files that scripts turn into materials are decoded and scaled once; the finished pixels are kept in
 # gthruster64\pictures (at most 1 GB, the longest unused go first, only on a solid-state disk) and read from there on the next visit.
-# A PNG seen for the first time is unpacked by a faster decoder. Same pixels, in the same call
+# The first time, PNG and JPG files are decoded and scaled on several threads. Same pixels, in the same call
 picture_store=1
 # the spawn menu: model icons load over several frames instead of all in the first, their files read ahead on other threads; adding and
 # removing icons in long lists no longer searches the whole list each time

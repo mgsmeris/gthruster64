@@ -13,6 +13,7 @@
 //             flexes of faces); picturesagainst compares with it.
 //   proppass  1: times what the static prop pass asks for the props among the models, all of them loaded at once, and their draws as
 //             entities (model_prepare_test.h); ours only
+//   entities  a number of frames: times the draws of the models with bones as the engine makes them (entity_draw_test.h), all loaded at once
 //   lists     1: asks for each model's materials before it loads the model, as the engine does for a precached one; the times are printed
 //   shadows   only the shadow map of a flashlight on a prop (flashlight_shadow_test.h), with the renderer's options of quality;
 //             shots writes its pictures, moves prints what small steps of the light change in them, cost prints only the graphics card's
@@ -48,6 +49,7 @@
 #include "../sa12/gpu_passes.h"
 #include "model_proxy_test.h"
 #include "model_prepare_test.h"
+#include "entity_draw_test.h"
 #include "prop_pass_test.h"
 #include "test_console.h"
 #include "test_crash.h"
@@ -345,7 +347,8 @@ int main(int argc, char** argv) {
     if (flashlightShadows && !gameSystem) system->UpdateConfig(false);
     system->ModInit();
     parity::RecordedProxies proxies;
-    if (!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty() || option(argc, argv, "proppass", "0") == "1") system->SetMaterialProxyFactory(&proxies);
+    if (!calls.empty() || !callsAgainst.empty() || !pictures.empty() || !picturesAgainst.empty() || option(argc, argv, "proppass", "0") == "1" ||
+        option(argc, argv, "entities", "0") != "0") system->SetMaterialProxyFactory(&proxies);
 
     for (EmptyInterface* empty : {&g_studioDataCache, &g_modelCache}) {
         std::fill(std::begin(empty->slots), std::end(empty->slots), reinterpret_cast<void*>(&answerNothing));
@@ -569,8 +572,9 @@ int main(int argc, char** argv) {
     stand->IncrementReferenceCount();
     const bool propPass = option(argc, argv, "proppass", "") == "1", listsFirst = option(argc, argv, "lists", "0") == "1";
     std::chrono::duration<double, std::milli> listTime{}, loadTime{};
-    bool propsPassed = false;
-    const size_t loadedAtOnce = propPass ? chosen.size() : kLoadedAtOnce;
+    const int entityFrames = std::atoi(option(argc, argv, "entities", "0").c_str());
+    bool propsPassed = false, entitiesDrawn = false;
+    const size_t loadedAtOnce = propPass || entityFrames ? chosen.size() : kLoadedAtOnce;
     size_t next = 0, loaded = 0, drawn = 0, refused = 0, frames = 0, seen = 0;
     std::vector<unsigned char> pixels(static_cast<size_t>(g_width) * g_height * 4);
     const auto unload = [&](size_t index) {
@@ -861,6 +865,33 @@ int main(int argc, char** argv) {
             std::vector<sr::DrawModelInfo> infos;
             for (const auto& prop : props) infos.push_back(prop.info);
             parity::ModelPrepareTest(*system, *studio, g_width, g_height).run(std::move(infos));
+        }
+        if (entityFrames && next >= chosen.size() && !entitiesDrawn) {
+            entitiesDrawn = true;
+            std::vector<parity::EntityDrawTest::Entity> entities;
+            for (const auto& model : g_models) {
+                sr::MdlView mdl;
+                std::string error;
+                if (reinterpret_cast<const sr::MdlHeader*>(model->files.mdl.data())->numBones < 2 || !mdl.open(model->files.mdl.data(), model->files.mdl.size(), &error)) continue;
+                parity::EntityDrawTest::Entity& entity = entities.emplace_back();
+                entity.info = {};
+                entity.info.studioHdr = model->files.mdl.data();
+                entity.info.hardwareData = &model->hardware;
+                entity.bones.resize(model->bones.size());
+                setRestPose(sr::readBonePoses(mdl), reinterpret_cast<sr::Matrix3x4*>(entity.bones.data()));
+            }
+            const auto nextFrame = [&] {
+                studio->EndFrame();
+                system->GetRenderContext()->EndRender();
+                system->EndFrame();
+                system->SwapBuffers();
+                system->BeginFrame(0.015f);
+                system->GetRenderContext()->BeginRender();
+                system->GetRenderContext()->Viewport(0, 0, g_width, g_height);
+                studio->BeginFrame();
+            };
+            parity::EntityDrawTest(*system, *studio, g_width, g_height, nextFrame).run(std::move(entities), entityFrames);
+            ctx = system->GetRenderContext();
         }
         studio->EndFrame();
         if (frames % 8 == 0) {

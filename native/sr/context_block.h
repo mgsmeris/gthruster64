@@ -91,25 +91,34 @@ struct ContextBlock {
     float color[3] = {1, 1, 1};
     float alpha = 1;
     OverrideState overrides;
-    LightingState lighting;
     ViewState view;
     StudioRenderConfig config = {};
 };
 
 // The game thread's mutable copy. snapshot() returns the block of the current state, allocating a new one only after a change.
+// The lighting is not in the block: it is another for nearly every entity, and the jobs do not read it (the front sets it on its context).
 class StudioContext {
 public:
     void setColorModulation(const float rgb[3]) {
         if (std::memcmp(block_.color, rgb, sizeof block_.color) == 0) return;   // the same for most props: no new block for them
         block_.color[0] = rgb[0]; block_.color[1] = rgb[1]; block_.color[2] = rgb[2]; dirty_ = true;
     }
-    void setAlphaModulation(float alpha) { block_.alpha = alpha; dirty_ = true; }
+    void setAlphaModulation(float alpha) {
+        if (std::memcmp(&block_.alpha, &alpha, sizeof alpha) == 0) return;
+        block_.alpha = alpha;
+        dirty_ = true;
+    }
+    void setEyeTarget(const Vec3& target) {
+        if (std::memcmp(&block_.view.eyeTarget, &target, sizeof target) == 0) return;
+        editView().eyeTarget = target;
+    }
     OverrideState& editOverrides() { dirty_ = true; return block_.overrides; }
-    LightingState& editLighting() { dirty_ = true; return block_.lighting; }
+    LightingState& editLighting() { return lighting_; }
     ViewState& editView() { dirty_ = true; return block_.view; }
     StudioRenderConfig& editConfig() { dirty_ = true; return block_.config; }
 
     const ContextBlock& current() const { return block_; }
+    const LightingState& lighting() const { return lighting_; }
 
     const ContextBlock* snapshot(RenderFront& front) {
         if (dirty_ || !published_ || publishedFrame_ != front.recordingFrame()) {
@@ -123,6 +132,7 @@ public:
 
 private:
     ContextBlock block_;
+    LightingState lighting_;
     bool dirty_ = true;
     const ContextBlock* published_ = nullptr;
     uint64_t publishedFrame_ = 0;

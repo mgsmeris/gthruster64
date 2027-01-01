@@ -40,8 +40,12 @@ inline bool FindOnMeta(void* iface, int object, int key)
 }
 
 // 0, 1, 2 for x, y, z in either case; the first letter decides.
+// r, g and b name the axes as well, in lower case only.
 inline unsigned AxisOf(char letter)
 {
+    if (letter == 'r') return 0;
+    if (letter == 'g') return 1;
+    if (letter == 'b') return 2;
     const unsigned axis = static_cast<unsigned char>(letter | 0x20) - unsigned('x');
     return axis <= 2 ? axis : ~0u;
 }

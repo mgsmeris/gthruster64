@@ -235,13 +235,13 @@ int main()
         Check(!offeredAlone && underParent == 3, "Settings: a switch that needs one of our DLLs is not recommended without it");
         // a checkbox with several switches: on only when all are on; Save writes every one of them
         auto partial = FeatureStates({ { "light_cache", true }, { "light_styles", true } });
-        auto full = FeatureStates({ { "light_cache", true }, { "light_styles", true }, { "disp_shadows", true } });
+        auto full = FeatureStates({ { "light_cache", true }, { "light_styles", true }, { "disp_shadows", true }, { "disp_shadow_cut", true } });
         bool partialOff = true, fullOn = false;
         for (auto& o : partial) if (o.key == "light_cache") partialOff = !o.on;
         for (auto& o : full) if (o.key == "light_cache") fullOn = o.on;
         int lightingSaved = 0;
-        for (auto& o : SettingsToSave(full)) lightingSaved += (o.key == "light_cache" || o.key == "light_styles" || o.key == "disp_shadows") && o.on;
-        Check(partialOff && fullOn && lightingSaved == 3, "Settings: a combined checkbox shows on only with all its switches, and saves all of them");
+        for (auto& o : SettingsToSave(full)) lightingSaved += (o.key == "light_cache" || o.key == "light_styles" || o.key == "disp_shadows" || o.key == "disp_shadow_cut") && o.on;
+        Check(partialOff && fullOn && lightingSaved == 4, "Settings: a combined checkbox shows on only with all its switches, and saves all of them");
         // one switch of a group off in the file: a Save that changes another checkbox leaves the group as it is
         {
             const std::wstring mixed = Join(tmp, L"opts-mixed.txt");

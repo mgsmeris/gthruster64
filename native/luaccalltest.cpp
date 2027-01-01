@@ -5,8 +5,9 @@
 // CLuaObjects written and the memory taken must be the same (memory: not more). surface.DrawPoly also
 // has to hand the same vertices to the surface. Then all of them are hooked: util.TraceLine and the
 // __index functions of entities and panels must do the same as before, whole, and Lua code runs the
-// game's own Vector functions and DrawPoly through the shipped entries. On our VM, Entity:IsValid and
-// Entity:GetTable are also compared as compiled code asks them (luac_compiled.h).
+// game's own Vector functions and DrawPoly through the shipped entries. On our VM, the
+// functions on entities and vectors are also compared as compiled code asks them (luac_compiled.h): programs give the
+// same interpreted, stitched and compiled, while entities go, move and change, and with a collection at every check.
 //   luaccalltest.exe          on GMod's own Lua VM
 //   luaccalltest.exe newvm    on ours: lua_shared's exports lead to LuaJIT 2.1, as with lua_vm=1 in the game (luavm.h)
 #include <windows.h>
@@ -977,7 +978,8 @@ std::vector<std::string> CallEntries(LuaObject& table)
 }
 
 // ---- Entity:IsValid and Entity:GetTable in compiled Lua (luac_compiled.h) ----
-int g_compiledCalls[LUA_TUSERDATA];   // recorded, by the type they return
+int g_compiledCalls[GMOD_OC_INDEX + 1];   // recorded, by what they return
+int g_stitches;                            // traces that ended to stitch around a C call
 
 constexpr int WorldAt = 5, OwnTableAt = 4;     // entities: the world; one whose class has its own table function
 constexpr size_t SerialOf(int entity) { return size_t(entity * 37 + 1) * args::SlotSize + args::SlotSerial; }
@@ -1104,11 +1106,15 @@ void PushEntityMeta()
         t.setfield(g_L, -2, name);
     }
 }
-enum class Lua { Interpreted, Stitched, WithEntityCalls };
+enum class Lua { Interpreted, Stitched, WithValidAndTable, WithEntityCalls };   // the third: what 0.2.88 compiled
+int ValidAndTable(lua_State* L, lua_CFunction f, GmodObjectCall* call)
+{
+    return (f == Shipped<LuaFn>(compiled::RvaIsValid) || f == Shipped<LuaFn>(compiled::RvaGetTable)) && compiled::ObjectCall(L, f, call);
+}
 void SetMode(Lua mode)
 {
     RunChunk(mode == Lua::Interpreted ? "jit.off() jit.flush()" : "jit.on() jit.flush()", 0);
-    gmod_set_objectcall(mode == Lua::WithEntityCalls ? compiled::ObjectCall : nullptr);
+    gmod_set_objectcall(mode == Lua::WithEntityCalls ? compiled::ObjectCall : mode == Lua::WithValidAndTable ? ValidAndTable : nullptr);
 }
 std::string RunCompiled(Lua mode)
 {
@@ -1155,6 +1161,466 @@ double CompiledNanoseconds(Lua mode, int what)
     return best;
 }
 
+// ---- Loops over entities in compiled Lua: positions, classes and vectors (luac_compiled.h) ----
+constexpr size_t RvaStringTable = 0x8FC6C8, RvaAbsQueriesValid = 0x87D085;   // the networked strings; positions may be worked out
+constexpr size_t EntClassName = 0x790, EntAbsOrigin = 0x31C, EntLocalOrigin = 0x34C, EntAttachment = 0x938;
+constexpr size_t NetworkableIndex = 0x78;
+constexpr int ManyEntities = 1000;
+const char* const ClassNames[] = { "", "prop_physics", "gt64s_item", "ai_network", "prop_vehicle_jeep_old", "npc_citizen", "ai" };
+const std::pair<const char*, size_t> EntityFunctions[] = {
+    { "IsValid", compiled::RvaIsValid }, { "GetTable", compiled::RvaGetTable }, { "GetPos", compiled::RvaGetPos }, { "GetClass", compiled::RvaGetClass },
+    { "EntIndex", compiled::RvaEntIndex }, { "IsPlayer", 0x11D010 }, { "IsNPC", 0x11CE90 }, { "IsVehicle", 0x11D680 } };
+const std::pair<const char*, size_t> VectorFunctions[] = {
+    { "__index", index::RvaVector }, { "DistToSqr", compiled::RvaDistToSqr }, { "Distance", compiled::RvaDistance }, { "Length", compiled::RvaLength },
+    { "LengthSqr", compiled::RvaLengthSqr }, { "Dot", compiled::RvaDot }, { "__add", compiled::RvaAdd }, { "__sub", compiled::RvaSub },
+    { "__mul", compiled::RvaMul }, { "__div", compiled::RvaDiv }, { "__unm", compiled::RvaNegate } };
+
+struct ManyWorld
+{
+    std::vector<unsigned char> memory = std::vector<unsigned char>(size_t(ManyEntities) * EntitySize);
+    std::vector<unsigned> handles = std::vector<unsigned>(ManyEntities);
+} g_many;
+
+void PlaceEntity(unsigned char* entity, int index, float x, float y, float z)
+{
+    static void* networkable[compiled::SlotIndex / 8 + 1];
+    networkable[compiled::SlotIndex / 8] = g_client + compiled::RvaIndex;
+    At<void*>(entity, 0) = g_client + RvaEntityVtable;
+    At<void*>(entity, compiled::EntNetworkable) = networkable;
+    At<int>(entity, compiled::EntNetworkable + NetworkableIndex) = index;
+    At<unsigned>(entity, compiled::EntParent) = args::InvalidHandle;
+    At<int>(entity, EntAttachment) = -1;
+    At<LuaObject>(entity, compiled::EntPositionHook) = ObjectFor(-1, -1);
+    const float origin[3] = { x, y, z };
+    memcpy(entity + EntAbsOrigin, origin, sizeof origin);
+    memcpy(entity + EntLocalOrigin, origin, sizeof origin);
+}
+
+// change(kind, entity): what the game does to an entity between two calls, as ChangeEntity.
+int MoveEntity(lua_State* L)
+{
+    const int kind = static_cast<int>(api.tonumber(L, 1)), entity = static_cast<int>(api.tonumber(L, 2));
+    unsigned char* memory = g_world.At(entity);
+    switch (kind)
+    {
+    case 0: ++At<unsigned>(g_world.slots.data(), SerialOf(entity)); break;   // removed, and back
+    case 1: --At<unsigned>(g_world.slots.data(), SerialOf(entity)); break;
+    case 2:   // it has moved
+        At<float>(memory, EntLocalOrigin) += 1.25f;
+        At<unsigned>(memory, entsgetall::EntFlags) |= compiled::DirtyPosition;
+        break;
+    case 3: At<unsigned>(memory, compiled::EntParent) = At<unsigned>(memory, compiled::EntParent) == args::InvalidHandle ? g_world.handles[6] : args::InvalidHandle; break;
+    case 4: At<int>(memory, EntClassName) = At<int>(memory, EntClassName) % static_cast<int>(std::size(ClassNames)) + 1; break;
+    case 5: g_iface.L = g_other; break;
+    case 6: At<unsigned>(memory, entsgetall::EntFlags) ^= compiled::DirtyPosition; break;
+    }
+    return 0;
+}
+
+// Both programs begin with a line that names their arguments.
+const char LoopsPrelude[] = R"(
+local isValid, getTable = meta.IsValid, meta.GetTable
+-- entity.lua and util.lua of the game
+meta.__index = function(self, key)
+    local val = meta[key]
+    if val ~= nil then return val end
+    local tab = getTable(self)
+    if tab then
+        local tabval = tab[key]
+        if tabval ~= nil then return tabval end
+    end
+    return nil
+end
+local function IsValid(object)
+    if not object then return false end
+    local isvalid = object.IsValid
+    if not isvalid then return false end
+    return isvalid(object)
+end
+)";
+
+const char LoopsProgram[] = R"(
+local lines = {}
+local function add(...)
+    for i = 1, select('#', ...) do
+        local value = (select(i, ...))
+        local kind = type(value)
+        lines[#lines + 1] = (kind == 'userdata' or kind == 'number') and describe(value) or kind == 'function' and 'function' or kind == 'table' and 'table' or tostring(value)
+    end
+end
+local eye = vectors[1]
+local function scan(reach)
+    local list = {}
+    for _, e in ipairs(entities) do
+        if IsValid(e) then
+            local p = e:GetPos()
+            local d = p:DistToSqr(eye)
+            if d < reach then list[#list + 1] = { e = e, d = d, c = e:GetClass() } end
+            if e:GetClass() == 'gt64s_item' then list[#list + 1] = { e = e, d = -d, c = 'item' } end
+        end
+    end
+    return list
+end
+local function watch(aim)
+    local best, most = nil, -1e30
+    for i, e in ipairs(entities) do
+        if IsValid(e) and not e:IsNPC() and not e:IsVehicle() then
+            local way = e:GetPos() - eye
+            local share = way:Dot(aim) / (way:Length() + 1)
+            local ahead = eye + way * 0.5 - aim * 2 + 3 * aim + (-way) / 4
+            if share > most then best, most = e, share + ahead.x - ahead.y * ahead.z end
+        end
+    end
+    return best, most
+end
+local function shown(list) for i = 1, #list do add(list[i].e:EntIndex(), list[i].d, list[i].c) end end
+
+-- the same loops while entities go, come back, move, get a parent and another class
+for round = 1, 400 do
+    local list = scan(round % 3 * 4e6 + 1)
+    if round % 20 == 0 then shown(list) add(#list, (watch(vectors[2]) or {}) ~= nil, select(2, watch(vectors[2]))) end
+    if round > 80 then change(round % 5 == 1 and 3 or 2, round % 16) end
+    if round > 200 and round % 7 == 0 then change(round % 14 == 0 and 0 or 1, 2) end
+    if round % 11 == 0 then change(4, round % 16) end
+end
+for i = 0, 15 do add(entities[i + 1]:EntIndex()) end
+
+-- every function with every kind of argument, in a loop that is compiled for the right ones
+local functions = {}
+for _, from in ipairs { meta, vmeta } do
+    local names = {}
+    for name, f in pairs(from) do if type(f) == 'function' and debug.getinfo(f).what == 'C' then names[#names + 1] = name end end
+    table.sort(names)
+    for _, name in ipairs(names) do functions[#functions + 1] = { name, from[name], from == meta and entities or vectors } end
+end
+for _, entry in ipairs(functions) do
+    local name, f, right = entry[1], entry[2], entry[3]
+    add(name)
+    local second = name == '__index' and 'x' or vectors[3]
+    local function work(a, b) return describe(f(a, b)) end
+    for i = 1, 260 do
+        local a, b = right[i % #right + 1], second
+        if i > 130 then
+            if i % 5 == 0 then a = others[i % #others + 1] end
+            if i % 7 == 0 then b = others[i % #others + 1] end
+        end
+        add(select(2, pcall(f, a, b)))
+        if i % 90 == 0 then add(pcall(f)) add(pcall(f, a)) add(select(2, xpcall(function() return work(a, b) end, debug.traceback))) end
+    end
+end
+-- numbers on either side
+for i = 1, 300 do
+    local v = vectors[i % #vectors + 1]
+    add(v * i, i * v, v * 0.1, v / i, v / 0, v * (0 / 0), v.x, v.Y, v.z, v.r, v.g, v.b, v.R, v['xfoo'], v.DistToSqr)
+    if i % 100 == 0 then add(pcall(function() return v * '2' end)) add(pcall(function() return v * {} end)) add(pcall(function() return v.foo end)) add(v[1], v[2], v[3]) end
+end
+
+-- methods and the metatables change while the same loop runs
+local original, x = meta.GetPos
+for i = 1, 600 do
+    if i == 200 then meta.GetPos = function() return eye end end
+    if i == 260 then meta.GetPos = original end
+    if i == 300 then vmeta.x = 'of the metatable' end
+    if i == 360 then vmeta.x = nil end
+    if i == 400 then setmetatable(vmeta, { __index = function(_, key) x = key return key == 'x' and i or nil end }) end
+    if i == 460 then setmetatable(vmeta, nil) end
+    local p = entities[1]:GetPos()
+    add(p.x, p:DistToSqr(eye), x)
+end
+
+-- an error in the middle of a compiled loop, with its traceback
+local function broken(list)
+    local sum = 0
+    for i = 1, 200 do
+        local e = list[i] or list[1]
+        sum = sum + e:GetPos():DistToSqr(eye)
+    end
+    return sum
+end
+for _, bad in ipairs { others[1], 'text', entities[17], false } do
+    add(select(2, xpcall(function() return broken { entities[1] } end, debug.traceback)))
+    local list = {}
+    for i = 1, 200 do list[i] = entities[1] end
+    list[150] = bad
+    add(select(2, xpcall(function() return broken(list) end, debug.traceback)))
+end
+
+-- coroutines, the interface left on another thread, and a hook that counts calls
+local co = coroutine.wrap(function() while true do coroutine.yield(#scan(4e6), select(2, watch(vectors[2]))) end end)
+for i = 1, 60 do add(co()) add(#scan(4e6)) if i % 7 == 0 then change(5, 0) end end
+local calls, known = 0, {}
+for _, entry in ipairs(functions) do known[entry[2]] = true end
+debug.sethook(function() if known[debug.getinfo(2, 'f').func] then calls = calls + 1 end end, 'cr')
+scan(4e6) watch(vectors[2])
+debug.sethook()
+add(calls)
+
+-- what __gc of the vectors sees: as many of them, and none twice
+local gone = 0
+collectgarbage() collectgarbage()
+vmeta.__gc = function() gone = gone + 1 end
+collectgarbage('stop')
+for i = 1, 100 do scan(4e6) watch(vectors[2]) end
+collectgarbage('restart')
+collectgarbage() collectgarbage()
+vmeta.__gc = nil
+add(gone)
+
+-- every check of the collector runs a whole collection
+if stress then collectgarbage('setpause', 0) collectgarbage('setstepmul', 1e8) end
+for i = 1, 10 do shown(scan(4e6)) add(select(2, watch(vectors[2]))) end
+if stress then collectgarbage('setpause', 200) collectgarbage('setstepmul', 200) end
+return table.concat(lines, '\n')
+)";
+
+// The entity scan of stress/gt64_stress.lua, and the search for what the player looks at.
+const char LoopsTimed[] = R"(
+if what == 0 then
+    for round = 1, rounds do
+        local list = {}
+        for _, e in ipairs(entities) do
+            if IsValid(e) then
+                local p = e:GetPos()
+                local d = p:DistToSqr(eye)
+                if d < 9000000 then list[#list + 1] = { e = e, d = d, c = e:GetClass() } end
+                if e:GetClass() == 'gt64s_item' then getNumber(e, 'gt64s_v', 0) getNumber(e, 'gt64s_p') end
+            end
+        end
+    end
+else
+    local best
+    for round = 1, rounds do
+        local most = 0.9
+        for _, e in ipairs(entities) do
+            if IsValid(e) and not e:IsNPC() then
+                local way = e:GetPos() - eye
+                local far = way:Length()
+                if far < 3000 and way:Dot(aim) / far > most then best, most = e, way:Dot(aim) / far end
+            end
+        end
+    end
+end
+)";
+
+void PushFunctions(const char* metatable, int type, const std::pair<const char*, size_t>* functions, size_t count)
+{
+    t.newmetatable_type(g_L, metatable, type);
+    for (size_t i = 0; i < count; i++)
+    {
+        t.pushcclosure(g_L, Shipped<LuaFn>(functions[i].second), 0);
+        t.setfield(g_L, -2, functions[i].first);
+    }
+}
+void PushVector(float x, float y, float z)
+{
+    char* block = NewBlock(nullptr, TypeVector, "Vector");
+    const float value[3] = { x, y, z };
+    memcpy(block + VectorValue, value, sizeof value);
+    At<void*>(block, 0) = block + VectorValue;
+}
+void ResetLoopWorld()
+{
+    for (int i = 0; i < EntityCount; i++)
+    {
+        unsigned char* entity = g_world.At(i);
+        PlaceEntity(entity, i == 3 ? -1 : i * 37 + 1, i * 300.5f - 900, i * -77.25f, i * 10.f);
+        At<int>(entity, EntClassName) = i % static_cast<int>(std::size(ClassNames));
+        At<unsigned>(entity, entsgetall::EntFlags) = i % 5 == 1 ? compiled::DirtyPosition : 0;
+        At<unsigned>(g_world.slots.data(), SerialOf(i)) = (i * 5 + 3) + (i % 8 == 1);
+        At<void*>(g_world.slots.data(), SerialOf(i) - args::SlotSerial + args::SlotEntity) = i % 8 == 3 ? nullptr : entity;
+    }
+}
+std::string RunLoops(Lua mode, bool stress)
+{
+    SetMode(mode);
+    ResetLoopWorld();
+    api.settop(g_L, 0);
+    g_iface.L = g_L;
+    g_log.clear();
+    t.gc(g_L, GcCollect, 0);
+    const std::string program = "local entities, others, vectors, meta, vmeta, change, describe, stress = ... " + std::string(LoopsPrelude) + LoopsProgram;
+    t.loadbuffer(g_L, program.c_str(), program.size(), "=loops");
+    RunChunk("return {}", 1);
+    for (int i = 0; i < EntityCount + 2; i++) { NewBlock(&g_world.handles[i], TypeEntity, "Entity"); t.rawseti(g_L, -2, i + 1); }
+    RunChunk("return { 5, 'text', false, {}, print, '12' }", 1);
+    int others = 6;
+    api.rawgeti(g_L, RegistryIndex, g_pool.back()); t.rawseti(g_L, -2, ++others);   // a vector
+    NewBlock(nullptr, TypeEntity, "Entity"); t.rawseti(g_L, -2, ++others);
+    NewBlock(&g_world.handles[0], TypeEntity, "Entity"); t.rawseti(g_L, -2, ++others);
+    NewBlock(nullptr, TypeOther, nullptr); t.rawseti(g_L, -2, ++others);
+    t.pushlightuserdata(g_L, &g_failures); t.rawseti(g_L, -2, ++others);
+    RunChunk("return {}", 1);
+    int vectors = 0;
+    PushVector(10.5f, -20.25f, 64.f); t.rawseti(g_L, -2, ++vectors);
+    PushVector(0.6f, 0.8f, 0.f); t.rawseti(g_L, -2, ++vectors);
+    PushVector(1e20f, -0.f, 3e-42f); t.rawseti(g_L, -2, ++vectors);
+    std::mt19937 bits(20270101);
+    for (int i = 0; i < 24; i++)   // any bits: infinities and NaNs of both signs among them
+    {
+        float value[3];
+        for (float& v : value)
+        {
+            const unsigned some = bits();
+            v = std::bit_cast<float>(i % 3 ? some : some | 0x7F800000u);
+        }
+        PushVector(value[0], value[1], value[2]);
+        t.rawseti(g_L, -2, ++vectors);
+    }
+    PushFunctions("Entity", TypeEntity, EntityFunctions, std::size(EntityFunctions));
+    PushFunctions("Vector", TypeVector, VectorFunctions, std::size(VectorFunctions));
+    t.pushcclosure(g_L, MoveEntity, 0);
+    t.pushcclosure(g_L, DescribeForLua, 0);
+    RunChunk(stress ? "return true" : "return false", 1);
+    t.pcall(g_L, 8, 1, 0);
+    const char* text = t.tolstring(g_L, -1, nullptr);
+    std::string result = (text ? text : "no result") + g_log;
+    api.settop(g_L, 0);
+    return result;
+}
+
+// How often a hot function that ends in "return e:GetPos()" failed to compile. Blacklisted in the end, it would end the traces of its callers.
+int g_tailCallAborts;
+int TailCallAborts(Lua mode)
+{
+    SetMode(mode);
+    ResetLoopWorld();
+    api.settop(g_L, 0);
+    const char program[] = "local e, getPos = ...\n"
+                           "local function position(of) return getPos(of) end\n"
+                           "for i = 1, 2000 do\n"
+                           "  local _ = function() end   -- keeps the loop itself from being compiled\n"
+                           "  position(e)\n"
+                           "end";
+    t.loadbuffer(g_L, program, sizeof program - 1, "=tailcall");
+    NewBlock(&g_world.handles[0], TypeEntity, "Entity");
+    t.pushcclosure(g_L, Shipped<LuaFn>(compiled::RvaGetPos), 0);
+    g_tailCallAborts = 0;
+    gmod_set_jitabort([](const GmodJitAbort* abort) { g_tailCallAborts += abort->line == 2; });
+    Expect(!t.pcall(g_L, 2, 0, 0), "the function that ends in an entity call runs");
+    gmod_set_jitabort(nullptr);
+    api.settop(g_L, 0);
+    return g_tailCallAborts;
+}
+
+// Microseconds a round of a timed loop takes over ManyEntities entities, the best of several.
+double LoopMicroseconds(Lua mode, int what)
+{
+    constexpr int Rounds = 40;
+    SetMode(mode);
+    LARGE_INTEGER frequency, start, end;
+    QueryPerformanceFrequency(&frequency);
+    const std::string program = "local entities, meta, eye, aim, getNumber, what, rounds = ... " + std::string(LoopsPrelude) + LoopsTimed;
+    double best = 1e9;
+    for (int run = 0; run < 8; run++)
+    {
+        api.settop(g_L, 0);
+        t.loadbuffer(g_L, program.c_str(), program.size(), "=timed");
+        RunChunk("return {}", 1);
+        for (int i = 0; i < ManyEntities; i++) { NewBlock(&g_many.handles[i], TypeEntity, "Entity"); t.rawseti(g_L, -2, i + 1); }
+        PushFunctions("Entity", TypeEntity, EntityFunctions, std::size(EntityFunctions));
+        PushVector(0, 0, 64);
+        PushVector(0.6f, 0.8f, 0);
+        t.pushcclosure(g_L, +[](lua_State* L) { api.pushnumber(L, 0); return 1; }, 0);
+        api.pushnumber(g_L, what);
+        api.pushnumber(g_L, Rounds);
+        QueryPerformanceCounter(&start);
+        const int failed = t.pcall(g_L, 7, 0, 0);
+        QueryPerformanceCounter(&end);
+        Expect(!failed, "the timed loop over entities runs to its end");
+        best = min(best, double(end.QuadPart - start.QuadPart) * 1e6 / frequency.QuadPart / Rounds);
+    }
+    api.settop(g_L, 0);
+    return best;
+}
+
+void CompareLoops(const std::function<bool()>& hookAll, const std::function<void()>& unhookAll)
+{
+    static void* stringsVtable[10];
+    stringsVtable[9] = Code(+[](void*, int at) { return ClassNames[at - 1]; });
+    static void** strings = stringsVtable;
+    At<void*>(g_client, RvaStringTable) = &strings;
+    At<bool>(g_client, RvaAbsQueriesValid) = true;
+    std::mt19937 places(7);
+    for (int i = 0; i < ManyEntities; i++)
+    {
+        unsigned char* entity = g_many.memory.data() + i * EntitySize;
+        const auto place = [&] { return float(places() % 8000) - 4000.f; };
+        PlaceEntity(entity, 1000 + i, place(), place(), place() / 8);
+        At<int>(entity, EntClassName) = i % 12 == 0 ? 3 : 2;
+        const unsigned slot = 1000 + i;
+        g_many.handles[i] = slot | 9u << args::SerialShift;
+        At<void*>(g_world.slots.data() + slot * args::SlotSize, args::SlotEntity) = entity;
+        At<unsigned>(g_world.slots.data() + slot * args::SlotSize, args::SlotSerial) = 9;
+    }
+
+    // A position that is out of date: worked out here only if no script and no parent can take part in it.
+    ResetLoopWorld();
+    unsigned char* moved = g_world.At(1);
+    At<unsigned>(g_world.slots.data(), SerialOf(1)) = g_world.handles[1] >> args::SerialShift;
+    char block[16]{};
+    At<void*>(block, 0) = &g_world.handles[1];
+    block[BlockType] = TypeEntity;
+    GmodStruct made{};
+    Expect(compiled::Position(&made, block, nullptr) && made.value[0] == At<float>(moved, EntLocalOrigin) && !(At<unsigned>(moved, entsgetall::EntFlags) & compiled::DirtyPosition),
+           "a position out of date is worked out");
+    const auto left = [&](const char* what)
+    {
+        At<unsigned>(moved, entsgetall::EntFlags) |= compiled::DirtyPosition;
+        Expect(!compiled::Position(&made, block, nullptr) && At<unsigned>(moved, entsgetall::EntFlags) & compiled::DirtyPosition, what);
+    };
+    At<unsigned>(moved, compiled::EntParent) = g_world.handles[0];
+    left("the position of an entity with a parent is left to the shipped function");
+    At<unsigned>(moved, compiled::EntParent) = args::InvalidHandle;
+    At<LuaObject>(moved, compiled::EntPositionHook).type = LUA_TFUNCTION;
+    left("the position a script takes part in is left to the shipped function");
+
+    const auto recorded = [](const char* what) { for (int kind = 0; kind <= GMOD_OC_INDEX; kind++) if (!g_compiledCalls[kind]) { Expect(false, what); printf("    kind %d\n", kind); } };
+    const std::string interpreted = RunLoops(Lua::Interpreted, false);
+    Expect(interpreted.size() > 300000, "the program for loops over entities runs to its end");
+    if (interpreted.size() <= 300000) printf("    %s\n", interpreted.substr(interpreted.size() > 2000 ? interpreted.size() - 2000 : 0).c_str());
+    const auto same = [&](Lua mode, bool stress, const char* what)
+    {
+        const std::string other = RunLoops(mode, stress);
+        Expect(other == interpreted, what);
+        const size_t at = std::mismatch(interpreted.begin(), interpreted.end(), other.begin(), other.end()).first - interpreted.begin();
+        if (other != interpreted)
+            printf("    at %zu of %zu\n    %s\n  not\n    %s\n", at, interpreted.size(), other.substr(at > 200 ? at - 200 : 0, 400).c_str(), interpreted.substr(at > 200 ? at - 200 : 0, 400).c_str());
+    };
+    same(Lua::Stitched, false, "stitched loops over entities give the shipped answers");
+    std::fill(std::begin(g_compiledCalls), std::end(g_compiledCalls), 0);
+    same(Lua::WithEntityCalls, false, "compiled loops over entities give the shipped answers and errors");
+    recorded("every kind of entity and vector call is recorded");
+    Expect(!TailCallAborts(Lua::Stitched) && !TailCallAborts(Lua::WithEntityCalls), "a function that ends in an entity call is compiled");
+    same(Lua::WithEntityCalls, true, "the same with a collection at every check");
+    entsgetall::g_cl = g_client;
+    Expect(!entsfind::g_classNamePatch.Install(g_client, entsfind::ClassNameSite, entsfind::ClassNameMoved, &entsfind::ClassName, entsfind::g_shippedClassName), "the class name is rewritten");
+    std::fill(std::begin(g_compiledCalls), std::end(g_compiledCalls), 0);
+    same(Lua::WithEntityCalls, false, "the same with the class name of entsfind.h");
+    recorded("every kind of call is recorded with the class name of entsfind.h");
+    unsigned char* const behind = g_client + compiled::RvaClassName + 0x40;
+    unsigned char shipped[8], patched[8];
+    memcpy(shipped, behind, 8);
+    memcpy(patched, shipped, 8);
+    patched[0] ^= 1;
+    WriteEntry(behind, patched);
+    GmodObjectCall call;
+    NewBlock(&g_world.handles[0], TypeEntity, "Entity");
+    Expect(!compiled::ObjectCall(g_L, Shipped<LuaFn>(compiled::RvaGetClass), &call), "a patch behind our own is noticed");
+    WriteEntry(behind, shipped);
+    Expect(!entsfind::g_classNamePatch.Remove(), "the class name is restored");
+    double times[2][3];
+    for (int what = 0; what < 2; what++) times[what][0] = LoopMicroseconds(Lua::Stitched, what), times[what][1] = LoopMicroseconds(Lua::WithValidAndTable, what);
+    Expect(hookAll(), "all hooks go in");
+    same(Lua::WithEntityCalls, false, "the same with the C functions hooked");
+    g_stitches = 0;
+    LoopMicroseconds(Lua::WithEntityCalls, 1);
+    Expect(!g_stitches, "the search for the watched entity never leaves compiled code");
+    for (int what = 0; what < 2; what++)
+        printf("%-20s %6.1f us stitched, %6.1f us with IsValid and GetTable, %6.1f us hooked as well -> %6.1f us in the trace\n", what ? "watched entity" : "entity scan",
+            times[what][0], times[what][1], LoopMicroseconds(Lua::WithValidAndTable, what), LoopMicroseconds(Lua::WithEntityCalls, what));
+    unhookAll();
+}
+
 // The interface is the game's own class here, with the test's error function in its vtable: another class is not known.
 void CompareCompiled(unsigned char* shared, const std::function<bool()>& hookAll, const std::function<void()>& unhookAll)
 {
@@ -1173,12 +1639,12 @@ void CompareCompiled(unsigned char* shared, const std::function<bool()>& hookAll
         At<void*>(g_world.At(i), 0) = i == OwnTableAt ? g_world.ownPushVtable : g_world.vtable;
     }
     At<void*>(g_client, compiled::RvaWorld) = g_world.At(WorldAt);
-    gmod_set_jitevent([](const GmodJitEvent* e) { if (e->kind == GMOD_JE_OBJECTCALL) g_compiledCalls[e->reason]++; });
+    gmod_set_jitevent([](const GmodJitEvent* e) { if (e->kind == GMOD_JE_OBJECTCALL) g_compiledCalls[e->reason]++; else if (e->kind == GMOD_JE_STITCH) g_stitches++; });
 
     const std::string interpreted = RunCompiled(Lua::Interpreted), stitched = RunCompiled(Lua::Stitched);
-    Expect(!g_compiledCalls[LUA_TBOOLEAN] && !g_compiledCalls[LUA_TTABLE], "no entity call is recorded with the switch off");
+    Expect(!g_compiledCalls[GMOD_OC_BOOLEAN] && !g_compiledCalls[GMOD_OC_TABLE], "no entity call is recorded with the switch off");
     const std::string calls = RunCompiled(Lua::WithEntityCalls);
-    Expect(g_compiledCalls[LUA_TBOOLEAN] > 0 && g_compiledCalls[LUA_TTABLE] > 0, "both entity functions are recorded");
+    Expect(g_compiledCalls[GMOD_OC_BOOLEAN] > 0 && g_compiledCalls[GMOD_OC_TABLE] > 0, "both entity functions are recorded");
     Expect(interpreted.size() > 100000, "the program for compiled entity calls runs to its end");
     if (interpreted.size() <= 100000) printf("    %s\n", interpreted.c_str());
     Expect(stitched == interpreted && calls == interpreted, "compiled entity calls give the shipped answers and errors");
@@ -1190,23 +1656,29 @@ void CompareCompiled(unsigned char* shared, const std::function<bool()>& hookAll
         timed[what].hooked = CompiledNanoseconds(Lua::Stitched, what);
         timed[what].asked = CompiledNanoseconds(Lua::WithEntityCalls, what);
     }
-    g_compiledCalls[LUA_TTABLE] = 0;
-    Expect(RunCompiled(Lua::WithEntityCalls) == interpreted && g_compiledCalls[LUA_TTABLE] > 0, "the same with the C functions hooked");
+    g_compiledCalls[GMOD_OC_TABLE] = 0;
+    Expect(RunCompiled(Lua::WithEntityCalls) == interpreted && g_compiledCalls[GMOD_OC_TABLE] > 0, "the same with the C functions hooked");
     unhookAll();
-    for (size_t rva : { compiled::RvaIsValid, compiled::RvaLuaTable, args::RvaEntity })   // somebody patched one of them
+    const std::pair<size_t, size_t> goesThrough[] = {   // a function, and what it is no longer known with when somebody patched that
+        { compiled::RvaIsValid, compiled::RvaIsValid }, { compiled::RvaIsValid, args::RvaEntity }, { compiled::RvaGetTable, compiled::RvaLuaTable },
+        { compiled::RvaGetPos, compiled::RvaAbsOrigin }, { compiled::RvaGetPos, entsgetall::RvaObjPush }, { compiled::RvaGetClass, compiled::RvaClassName } };
+    for (auto [function, rva] : goesThrough)
     {
         unsigned char shipped[8], patched[8];
         memcpy(shipped, g_client + rva, 8);
         memcpy(patched, shipped, 8);
         patched[7] ^= 1;
         GmodObjectCall call;
-        Expect(compiled::ObjectCall(g_L, Shipped<LuaFn>(compiled::RvaIsValid), &call), "the shipped function is known");
+        api.settop(g_L, 0);
+        NewBlock(&g_world.handles[0], TypeEntity, "Entity");
+        Expect(compiled::ObjectCall(g_L, Shipped<LuaFn>(function), &call), "the shipped function is known");
         WriteEntry(g_client + rva, patched);
-        Expect(!compiled::ObjectCall(g_L, Shipped<LuaFn>(compiled::RvaIsValid), &call), "a patched function is not known");
+        Expect(!compiled::ObjectCall(g_L, Shipped<LuaFn>(function), &call), "a patched function is not known");
         WriteEntry(g_client + rva, shipped);
     }
     for (const Timed& call : timed)
         printf("%-20s %6.1f ns stitched, %6.1f ns with lua_c_calls -> %6.1f ns in the trace\n", call.name, call.stitched, call.hooked, call.asked);
+    CompareLoops(hookAll, unhookAll);
 
     SetMode(Lua::Stitched);
     gmod_set_jitevent(nullptr);

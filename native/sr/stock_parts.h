@@ -139,6 +139,7 @@ public:
 private:
     class Regenerator;
     g64ms::IMaterialSystem& system_;
+    mutable void* hardware_ = nullptr;
     std::unordered_map<TextureHandle, std::unique_ptr<Regenerator>> regenerators_;
 };
 

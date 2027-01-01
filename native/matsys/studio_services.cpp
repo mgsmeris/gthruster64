@@ -59,10 +59,8 @@ public:
 };
 
 struct StudioServices::Slot {
-    explicit Slot(StudioServices& owner) : owner(owner) { commands.slot = this; }
-    StudioServices& owner;
+    Slot() { commands.slot = this; }
     SlotStream commands;
-    std::vector<BindRecord*> binds;
     impostor::Capture picture;             // the draw is to be taken as a picture as well (stamp 0: it is not)
     std::atomic<bool> filled{false};
 };
@@ -78,39 +76,42 @@ struct StudioServices::Geometry {
 std::atomic<uint64_t> StudioServices::s_slotWaitNanoseconds{0};
 
 StudioServices::StudioServices() = default;
-StudioServices::~StudioServices() {
-    for (BindRecord* record : spareRecords_) delete record;
+StudioServices::~StudioServices() = default;
+
+std::unique_ptr<StudioServices::Slot> StudioServices::takeSlot() {
+    if (spareSlots_.empty()) return std::make_unique<Slot>();
+    std::unique_ptr<Slot> slot = std::move(spareSlots_.back());
+    spareSlots_.pop_back();
+    slot->filled.store(false, std::memory_order_relaxed);
+    return slot;
 }
 
-StudioServices::BindRecord* StudioServices::takeRecord(Material* material, VarBlock* block, bool ownTint) {
-    if (spareRecords_.empty()) return new BindRecord{material, block, ownTint};
-    BindRecord* record = spareRecords_.back();
-    spareRecords_.pop_back();
-    *record = BindRecord{material, block, ownTint};
-    return record;
-}
-
-// The slot itself is kept too. The spares are capped near what one busy frame uses; what is over the cap is freed.
-void StudioServices::giveBack(Slot& slot) {
-    constexpr size_t kMaxSpareRecords = 16384;
-    constexpr size_t kMaxSpareLists = 4096;
-    for (BindRecord* record : slot.binds) {
-        if (spareRecords_.size() < kMaxSpareRecords) spareRecords_.push_back(record);
-        else delete record;
-    }
-    slot.binds.clear();
-    if (slot.binds.capacity() != 0 && spareBindLists_.size() < kMaxSpareLists) spareBindLists_.push_back(std::move(slot.binds));
+// The spares are capped near what one busy frame uses.
+void StudioServices::releaseSlots(void* object) {
     constexpr size_t kMaxSpareSlots = 8192;
-    constexpr size_t kMaxRecordingKept = 4096;   // a static prop's recording takes a few hundred bytes
-    if (spareSlots_.size() >= kMaxSpareSlots) {
-        delete &slot;
-        return;
+    std::unique_ptr<SlotList> list(static_cast<SlotList*>(object));
+    StudioServices& owner = *list->owner;
+    const size_t kept = (std::min)(list->slots.size(), kMaxSpareSlots - owner.spareSlots_.size());
+    std::move(list->slots.begin(), list->slots.begin() + static_cast<ptrdiff_t>(kept), std::back_inserter(owner.spareSlots_));
+    list->slots.clear();
+    owner.spareLists_.push_back(std::move(list));
+}
+
+StudioServices::BindRecord* StudioServices::recordBind(Material& material, VarBlock& block, bool ownTint) {
+    FrameBuffer& buffer = queue_->recording();
+    const uint64_t serial = queue_->bufferSerial();
+    buffer.holdForFrame();   // the draw may end up in a later buffer
+    if (material.lastQueuedFrame() != serial) {
+        material.keepForFrame();
+        buffer.retain(&material, [](void* kept) { static_cast<Material*>(kept)->dropFromFrame(); });
+        material.setLastQueuedFrame(serial);
     }
-    slot.commands.reset(kMaxRecordingKept);
-    slot.binds.clear();
-    slot.picture = {};
-    slot.filled.store(false, std::memory_order_relaxed);
-    spareSlots_.emplace_back(&slot);
+    if (block.lastBuffer != serial) {
+        block.addRef();
+        buffer.retain(&block, [](void* kept) { static_cast<VarBlock*>(kept)->release(); });
+        block.lastBuffer = serial;
+    }
+    return new (buffer.allocateData(sizeof(BindRecord))) BindRecord{&material, &block, ownTint};
 }
 
 void StudioServices::setPendingFlush(void (*flush)(void* context), void* context) {
@@ -144,12 +145,9 @@ void StudioServices::attach(RenderQueue& queue, QueuedRenderContext& context, Re
 }
 
 void StudioServices::detach() {
-    for (BindRecord* record : pendingBinds_) {
-        record->material->dropFromFrame();
-        record->block->release();
-        delete record;
-    }
-    pendingBinds_.clear();
+    propBinds_.clear();
+    openList_ = nullptr;
+    openListBuffer_ = ~0ull;
     depth_.release();
     if (glintMaterial_) glintMaterial_->DecrementReferenceCount();
     glintMaterial_ = nullptr;
@@ -162,36 +160,37 @@ void StudioServices::detach() {
 // ---- RenderFront
 
 sr::OrderedSlot StudioServices::reserveOrdered() {
-    Slot* slot;
-    if (spareSlots_.empty()) {
-        slot = new Slot(*this);
-    } else {
-        slot = spareSlots_.back().release();
-        spareSlots_.pop_back();
-    }
+    std::unique_ptr<Slot> taken = takeSlot();
+    Slot* const slot = taken.get();
     const FarImpostors::Materials materials = impostors_.propOpen() ? pendingMaterials() : FarImpostors::Materials::Plain;
     bindMissing_ = false;
-    slot->binds = std::move(pendingBinds_);
-    pendingBinds_.clear();
-    if (!spareBindLists_.empty()) {
-        pendingBinds_ = std::move(spareBindLists_.back());
-        spareBindLists_.pop_back();
-    }
+    propBinds_.clear();
     FrameBuffer& buffer = queue_->recording();
-    // A proxy that draws a model takes the binds the draw around it has prepared so far, which may end up in a later buffer.
-    buffer.holdForFrame();
     occluded_.markCapture(buffer, *context_, queue_->frameNumber());
     slot->picture = impostors_.slotCapture(buffer, materials);
     auto* command = buffer.append<SlotCommand>(&runSlot, CommandKind::Slot);
     command->services = this;
     command->slot = slot;
-    buffer.retain(slot, &releaseSlot);
+    if (openListBuffer_ != queue_->bufferSerial()) {
+        if (spareLists_.empty()) spareLists_.push_back(std::make_unique<SlotList>(SlotList{this, {}}));
+        openList_ = spareLists_.back().release();
+        spareLists_.pop_back();
+        openListBuffer_ = queue_->bufferSerial();
+        buffer.retain(openList_, &releaseSlots);
+    }
+    openList_->slots.push_back(std::move(taken));
+    // The next draw's: a worker and the render thread wrote to it last.
+    if (!spareSlots_.empty()) _mm_prefetch(reinterpret_cast<const char*>(&spareSlots_.back()->filled), _MM_HINT_T0);
     return reinterpret_cast<sr::OrderedSlot>(slot);
 }
 
 sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool tinted) {
-    QueuedRenderContext::PreparedBind prepared;
     Material& asked = *materialOf(material);
+    if (void* record = asked.heldBind(queue_->bufferSerial(), tinted)) {
+        if (impostors_.propOpen()) propBinds_.push_back(static_cast<const BindRecord*>(record));
+        return {reinterpret_cast<uint64_t>(record)};
+    }
+    QueuedRenderContext::PreparedBind prepared;
     bool ownTint = false;
     if (!heldBind(asked, tinted, &prepared)) {
         const VarBlock* const before = asked.publishedVars();
@@ -206,10 +205,9 @@ sr::BindToken StudioServices::prepareBind(void* material, void* proxyData, bool 
     }
     // A sub-rectangle's bind is prepared with its page: the page is what the record keeps and draws.
     Material& target = *prepared.material;
-    target.keepForFrame();
-    prepared.block->addRef();
-    BindRecord* record = takeRecord(&target, prepared.block, ownTint);
-    pendingBinds_.push_back(record);
+    BindRecord* record = recordBind(target, *prepared.block, ownTint);
+    if (prepared.block == target.publishedVars()) target.holdBind({record, queue_->bufferSerial()});
+    if (impostors_.propOpen()) propBinds_.push_back(record);
     return {reinterpret_cast<uint64_t>(record)};
 }
 
@@ -253,6 +251,10 @@ bool StudioServices::holdsDrawState(void* handle, const float* color, float alph
 
 void StudioServices::setLightmap(void* handle, void* texture) {
     writeLightmap(*materialOf(handle), static_cast<ITexture*>(texture), [&](const char* name) { return context_->textures().find(name, sr::kLightmapGroup, 0); });
+}
+
+void StudioServices::expectDraw(void* material) {
+    if (material) materialOf(material)->expectDraw();
 }
 
 // One look at a material that has it all, as nearly every mesh of a pass over static props finds it.
@@ -329,9 +331,13 @@ void StudioServices::holdShadow(const Material& shadow, VarBlock& block) {
     shown.keepShadowBlock(held);
 }
 
-void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) { sr::storeEyeVars(*materialOf(material), vars); }
-void StudioServices::writeEyeGlint(void* material, sr::TextureHandle glint) { sr::storeEyeGlint<ITexture>(*materialOf(material), glint); }
-bool StudioServices::takesGlint(void* material) { return sr::eyeGlintVar(*materialOf(material)) != nullptr; }
+void StudioServices::writeEyeVars(void* material, const sr::EyeVars& vars) {
+    sr::storeEyeVars(vars, [&](sr::EyeVar which) { return materialOf(material)->eyeVar(static_cast<size_t>(which)); });
+}
+void StudioServices::writeEyeGlint(void* material, sr::TextureHandle glint) {
+    if (MaterialVar* var = materialOf(material)->eyeVar(static_cast<size_t>(sr::EyeVar::Glint))) var->SetTextureValue(static_cast<ITexture*>(glint));
+}
+bool StudioServices::takesGlint(void* material) { return materialOf(material)->eyeVar(static_cast<size_t>(sr::EyeVar::Glint)) != nullptr; }
 
 // Lua may read the values right after the draw, so a material that is still loading (one the shaders were just reset for) is waited for.
 bool StudioServices::modulate(void* handle, const float* color, float alpha) {
@@ -378,6 +384,7 @@ bool StudioServices::drawsPastDepth(void* handle) {
 
 bool StudioServices::drawPropPicture(const sr::PropPicture& prop) {
     bindMissing_ = false;
+    propBinds_.clear();
     return impostors_.drawProp(*queue_, *context_, prop);
 }
 
@@ -385,12 +392,12 @@ void StudioServices::endPropPicture() { impostors_.endProp(); }
 
 // What the binds prepared for the next slot allow: a picture stands for an opaque or alpha-tested material that looks the same every frame.
 FarImpostors::Materials StudioServices::pendingMaterials() const {
-    for (const BindRecord* record : pendingBinds_) {
+    for (const BindRecord* record : propBinds_) {
         Material& material = *record->material;
         if (material.IsTranslucent() || material.HasProxy() || material.NeedsPowerOfTwoFrameBufferTexture(false) || material.NeedsFullFrameBufferTexture(false))
             return FarImpostors::Materials::Unsuited;
     }
-    return bindMissing_ || pendingBinds_.empty() ? FarImpostors::Materials::NotReady : FarImpostors::Materials::Plain;
+    return bindMissing_ || propBinds_.empty() ? FarImpostors::Materials::NotReady : FarImpostors::Materials::Plain;
 }
 
 void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
@@ -401,7 +408,10 @@ void* StudioServices::allocFrameData(size_t bytes, size_t alignment) {
 }
 
 sr::SubStream* StudioServices::openSubStream(sr::OrderedSlot slot) {
-    return &reinterpret_cast<Slot*>(slot)->commands;
+    constexpr size_t kMaxRecordingKept = 4096;   // a static prop's recording takes a few hundred bytes
+    sr::StreamRecording& commands = reinterpret_cast<Slot*>(slot)->commands;
+    commands.reset(kMaxRecordingKept);           // of the last draw that had the slot
+    return &commands;
 }
 
 void StudioServices::closeSubStream(sr::SubStream* stream) {
@@ -451,15 +461,6 @@ void StudioServices::runSlot(void* executor, const void* payload) {
     }
     if (slot.picture.stamp != 0) Sa12FarImpostorEnd(slot.commands.draws());
     services.scratch_[static_cast<size_t>(drawSlot())].boundRecord = nullptr;
-}
-
-void StudioServices::releaseSlot(void* object) {
-    auto* slot = static_cast<Slot*>(object);
-    for (BindRecord* record : slot->binds) {
-        record->material->dropFromFrame();
-        record->block->release();
-    }
-    slot->owner.giveBack(*slot);
 }
 
 void StudioServices::bind(IMatRenderContext& context, sr::BindToken token, const sr::DrawConstants& constants) {

@@ -91,9 +91,9 @@ enum {
 			** tests for, aux = the result. */
   GMOD_JE_MANYCALL,	/* A trace ended to stitch around the call of a function
 			** at a call site with many targets (GMOD_JC_MANYCALL). */
-  GMOD_JE_OBJECTCALL,	/* A call to a function that reads something of an object
+  GMOD_JE_OBJECTCALL,	/* A call to a function that returns something of an object
 			** was recorded as that (gmod_set_objectcall). reason =
-			** the LUA_T* it returns. */
+			** GMOD_OC_*. */
   GMOD_JE__MAX
 };
 /* reason of GMOD_JE_CSTOP: why the call could not be stitched. */
@@ -144,19 +144,50 @@ typedef struct GmodTypeCheck {
 } GmodTypeCheck;
 typedef int (*GmodTypeCheckFn)(lua_State *L, lua_CFunction f, GmodTypeCheck *tc);
 LUA_API void gmod_set_typecheck(GmodTypeCheckFn fn);
-/* The game's functions that only read something of an object (Entity:IsValid,
-** Entity:GetTable) in compiled code: a call to one becomes a call to ask
-** (lj_ffrecord.c, recff_gmod_objectcall). The VM asks fn as it does for type
-** checks; the function has to do the same as one of those but for its answer.
-** ask gets the userdata's memory, runs on the thread the trace runs on, and
-** must neither change anything nor call into Lua. Negative: the function itself
-** has to be called; else the boolean it returns, or the registry reference of
-** the table it returns. Null (the default): every call is made. Before any Lua
-** state is made. */
-typedef int (*GmodObjectAsk)(const void *object);
+/* The game's functions on entities and vectors that do nothing a script could
+** see but return a value (Entity:GetPos, Vector:DistToSqr) in compiled code: a
+** call to one becomes a call to ask (lj_ffrecord.c, recff_gmod_objectcall). The
+** VM asks fn as it does for type checks; the function has to do the same as one
+** of those but for its answer. ask runs on the thread the trace runs on and must
+** not call into Lua: the Lua stack is not in order then. "Shipped" below means
+** that the function itself has to be called, which is always right; ask must not
+** have changed anything a script or that call could tell. Null (the default):
+** every call is made. Before any Lua state is made. */
+enum {			/* GmodObjectCall.kind: what is returned; the type of ask. */
+  GMOD_OC_CONST,	/* The boolean in value, whatever the arguments. No ask. */
+  GMOD_OC_BOOLEAN,	/* GmodAskInt. Negative: shipped. */
+  GMOD_OC_TABLE,	/* GmodAskInt: a table's registry reference. Negative: shipped. */
+  GMOD_OC_INTEGER,	/* GmodAskInt. GMOD_ASK_SHIPPED: shipped. */
+  GMOD_OC_STRING,	/* GmodAskString. NULL: shipped. */
+  GMOD_OC_NUMBER,	/* GmodAskNumber. Never shipped. */
+  GMOD_OC_STRUCT,	/* GmodAskStruct: a new structure. 0: shipped. */
+  GMOD_OC_INDEX		/* __index of a structure of three floats: what its metatable
+			** holds, else x, y or z by the first letter. No ask. */
+};
+enum {			/* GmodObjectCall.args: what ask gets for an argument. */
+  GMOD_ARG_NONE,	/* NULL; the argument is not looked at. */
+  GMOD_ARG_OBJECT,	/* A userdata: its memory. ask checks what it is. */
+  GMOD_ARG_STRUCT,	/* A userdata of type byte structtype: its value, not NULL. */
+  GMOD_ARG_NUMBER	/* A number: a pointer to the double. */
+};
+#define GMOD_ASK_SHIPPED	(-2147483647-1)
+/* A structure as the game keeps it in a userdata: { void *value; uint8_t type; },
+** and the value behind it. */
+typedef struct GmodStruct {
+  float value[3];
+  int type;		/* The type byte. */
+  int metatable;	/* Registry reference of its metatable. */
+} GmodStruct;
+typedef int (*GmodAskInt)(const void *a, const void *b);
+typedef const char *(*GmodAskString)(const void *a, const void *b);
+typedef double (*GmodAskNumber)(const void *a, const void *b);
+typedef int (*GmodAskStruct)(GmodStruct *s, const void *a, const void *b);
 typedef struct GmodObjectCall {
-  int result;		/* LUA_TBOOLEAN or LUA_TTABLE. */
-  GmodObjectAsk ask;
+  int kind;
+  int value;
+  int args[2];
+  int structtype;
+  void (*ask)(void);	/* Cast to the type of kind. */
   void **iface;		/* These three as in GmodTypeCheck. */
   void *base;
   lua_State **state;

@@ -38,16 +38,21 @@ cl /nologo /LD /MT /DFAKE_WHICH=1 /Foobj\redirectfake1.obj redirectfake.cpp /Feo
 cl /nologo /LD /MT /DFAKE_WHICH=2 /Foobj\redirectfake2.obj redirectfake.cpp /Feobj\redirectfake-ours.dll >nul || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ redirecttest.cpp /Feobj\redirecttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\packetstest.cpp /Feobj\packetstest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\packetreadertest.cpp /Feobj\packetreadertest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\sqlfilestest.cpp /Feobj\sqlfilestest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\entitywalktest.cpp /Feobj\entitywalktest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\predictioncopytest.cpp /Feobj\predictioncopytest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\sequencetest.cpp /Feobj\sequencetest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\lightmarkstest.cpp /Feobj\lightmarkstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\lightblockstest.cpp /Feobj\lightblockstest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\lightmapteamtest.cpp /Feobj\lightmapteamtest.exe /link synchronization.lib || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\lightcachetest.cpp /Feobj\lightcachetest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\depthfilltest.cpp /Feobj\depthfilltest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\treewalkstest.cpp /Feobj\treewalkstest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\leafsystemtest.cpp /Feobj\leafsystemtest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\shadowcuttest.cpp /Feobj\shadowcuttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ memstattest.cpp /Feobj\memstattest.exe || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ propambienttest.cpp /Feobj\propambienttest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ propambienttest.cpp /Feobj\propambienttest.exe /link synchronization.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ spawnmenutest.cpp /Feobj\spawnmenutest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ steamprogresstest.cpp /Feobj\steamprogresstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ modelrefreshtest.cpp /Feobj\modelrefreshtest.exe || exit /b 1
@@ -56,8 +61,9 @@ cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ textdrawtest.cpp /Feo
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ picturestest.cpp /Feobj\picturestest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ proprelighttest.cpp /Feobj\proprelighttest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\sessiontest.cpp session\recorder.cpp /Feobj\sessiontest.exe advapi32.lib user32.lib || exit /b 1
-rem luaccalltest and weaponfieldstest run on GMod's Lua VM and, with "newvm", on ours
+rem luaccalltest, entsfindtest and weaponfieldstest run on GMod's Lua VM and, with "newvm", on ours
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ luaccalltest.cpp obj\luajit\src\lua51.lib /Feobj\luaccalltest.exe || exit /b 1
+cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ entsfindtest.cpp obj\luajit\src\lua51.lib /Feobj\entsfindtest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /DNOMINMAX /Foobj\ engine\weaponfieldstest.cpp obj\luajit\src\lua51.lib /Feobj\weaponfieldstest.exe || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\luasessiontest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\luasessiontest.exe advapi32.lib || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /W4 /MT /Foobj\ session\costtest.cpp session\recorder.cpp luacost.cpp obj\luajit\src\lua51.lib /Feobj\costtest.exe advapi32.lib || exit /b 1

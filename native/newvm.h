@@ -42,7 +42,7 @@ struct NvJitCounts
     uint32_t stitches, stitchesMm;  // traces ended to stitch around a C call; of these, C metamethods
     uint32_t cstops[4];             // C calls that ended a trace: multres next, metamethod/C, special, base-frame tail call
     uint32_t typeChecks;            // calls to the game's type checks recorded as their result (jit_type_checks)
-    uint32_t objectCalls;           // calls to Entity:IsValid and Entity:GetTable recorded without leaving the trace (jit_entity_calls)
+    uint32_t objectCalls;           // calls to the game's entity and vector functions recorded without leaving the trace (jit_entity_calls)
     uint32_t manyCalls;             // traces ended at a call site with many targets (jit_many_targets)
 };
 

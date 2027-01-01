@@ -460,6 +460,9 @@ private:
     std::unique_ptr<QueuedMesh> flexMesh_;   // GetFlexMesh: the game fills it here; SetFlexMesh copies it into the shader API's flex mesh
     VertexFormat_t flexFormat_ = 0;
     std::unordered_set<QueuedMesh*> staticMeshes_;
+    // Whether CreateStaticMesh made it. The draws of the world ask several times each for the few meshes its surfaces are in.
+    bool isStaticMesh(const IMesh* mesh) const;
+    mutable const IMesh* lastStaticMesh_ = nullptr;   // the last one it was true for
     RenderData renderData_;
     std::vector<std::string> unsupportedNames_;
     std::unordered_set<std::string> unsupportedSeen_;

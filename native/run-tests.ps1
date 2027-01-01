@@ -60,6 +60,8 @@ $tests = @(
     New-Test jitcov
     New-Test luaccalltest
     New-Test luaccalltest 'newvm'
+    New-Test entsfindtest
+    New-Test entsfindtest 'newvm'
     New-Test weaponfieldstest
     New-Test weaponfieldstest 'newvm'
     New-Test allocbench "`"$gameBin`""
@@ -67,14 +69,19 @@ $tests = @(
     New-Test engineframetest
     New-Test posebufferstest
     New-Test packetstest
+    New-Test packetreadertest "`"$obj\gthruster64_core.dll`""
     New-Test sqlfilestest
     New-Test entitywalktest
     New-Test predictioncopytest
     New-Test sequencetest
     New-Test lightmarkstest
     New-Test lightblockstest
+    New-Test lightmapteamtest
+    New-Test lightcachetest
     New-Test depthfilltest
     New-Test treewalkstest
+    New-Test leafsystemtest
+    New-Test shadowcuttest "`"$obj\gthruster64_core.dll`""
     New-Test farviewtest
     New-Test propdrawtest
     New-Test propambienttest
@@ -116,7 +123,7 @@ $tests = @(
     foreach ($mode in 1, 2) { New-Test studiotest $mode -GameDlls }
     foreach ($arguments in '0', '1', '2', '1 studio=ours decals=1', '2 studio=ours decals=1', '2 system=game studio=ours files=game decals=1',
                            '1 studio=ours files=game shadows=1', '2 studio=ours files=game shadows=1 quality=soft,reversed map=2048', '1 studio=ours',
-                           '2 studio=ours files=ours', '2 studio=ours files=game', '2 studio=game files=ours', '2 system=game files=ours') {
+                           '2 studio=ours files=ours', '2 studio=ours files=game entities=60', '2 studio=ours files=game', '2 studio=game files=ours', '2 system=game files=ours') {
         New-Test moduletest $arguments -GameDlls
     }
 )

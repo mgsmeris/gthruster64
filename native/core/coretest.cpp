@@ -1,7 +1,7 @@
 // Offline test of gthruster64_core.dll: coretest.exe <path to gthruster64_core.dll>
 // Checks the log (every line from many threads arrives whole and in each thread's order, flush,
-// cost per line), the jobs (all run once, waits help only with urgent enough work) and the slow-frame
-// report of the profiler.
+// cost per line), the jobs (all run once, waits help only with urgent enough work), the slow-frame
+// report of the profiler and the frame helpers (teamtest.h).
 #include <windows.h>
 #include <atomic>
 #include <cstdio>
@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include "g64core.h"
+#include "teamtest.h"
 
 static int g_fail;
 static void Check(bool ok, const char* what) { printf("  %s  %s\n", ok ? "PASS" : "FAIL", what); if (!ok) g_fail++; }
@@ -25,6 +26,7 @@ int wmain(int argc, wchar_t** argv)
     const G64Core* c = get ? get() : nullptr;
     Check(c && c->size == sizeof(G64Core), "the core hands out its table");
     if (!c) return 1;
+    if (argc > 2) return wcscmp(argv[2], L"exit") ? teamtest::FewProcessorsChild(c) : teamtest::ExitChild(c);
 
     // ---- log
     wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
@@ -102,6 +104,8 @@ int wmain(int argc, wchar_t** argv)
     Check(all.find("[render] draw", at) == std::string::npos && all.find("150.0 ms") == std::string::npos,
           "time from an earlier fast frame is not carried over");
     DeleteFileW(path.c_str());
+
+    teamtest::Run(c, argv[1], Check);
 
     printf("coretest: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;

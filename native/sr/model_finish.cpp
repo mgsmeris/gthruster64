@@ -309,6 +309,10 @@ bool publishModel(const MdlView& mdl, ModelData&& data, const std::vector<Materi
     model->palettes = std::move(data.palettes);
     model->eyes = std::move(data.eyes);
     model->body = std::move(data.body);
+    model->bodyValues = model->body.distinctBodies();
+    model->hasEyes = !model->eyes.empty();
+    for (size_t lod = 0; lod < model->lodGeometry.size(); ++lod)
+        if (!model->lodGeometry[lod].groups.empty()) model->lodsWithGroups |= 1u << lod;
     model->numBones = data.numBones;
     model->bonePoses = std::move(data.bonePoses);
     model->boneReach = std::move(data.boneReach);

@@ -35,11 +35,12 @@ struct Processor
 // bone passes alone, more with our datacache.dll and with box corners that no longer come from a shared ring (boxcorners.h).
 constexpr int FrameLockThreads = 4, BonePassThreads = 8;
 
-// The replacement's contract, for any thread count: runs every item once and returns how many helper jobs it submitted.
+// The replacement's contract, for any thread count: runs every item once and returns how many helper jobs it submitted, or how many frame helpers came.
 // workers: threads the scheduler has besides the caller. stride: bytes from one item to the next. maxThreads: the caller's limit for
-// the helpers.
+// the helpers. onGameThread: the pass runs on the thread that runs the frames, so the frame helpers (core TeamRun) may share it; when fewer
+// of them are awake than the pass wants, it goes to the job workers.
 int RunPass(const G64Core& core, int workers, const Processor& processor, void* items, size_t stride, uint32_t count, int maxThreads,
-            int threads = FrameLockThreads);
+            int threads = FrameLockThreads, bool onGameThread = false);
 
 enum PassKind { Bones, Particles, Queries, PassKinds };
 

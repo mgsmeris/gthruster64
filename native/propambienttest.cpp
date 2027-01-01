@@ -11,6 +11,7 @@
 // Also: the patched and relied-on functions have no relocated bytes (loaded bytes equal the file's), and removal
 // restores every byte.
 #include "propambient.h"
+#include "engine/testteam.h"
 
 #include <array>
 #include <cmath>
@@ -59,11 +60,13 @@ void** g_studio = g_studioVtable;
 std::mutex g_threadsLock;
 std::set<DWORD> g_threads;
 int g_rayWork = 400;
+bool g_noteThreads = true;      // off while timing: the lock would hold the threads up
 
 // R_LightVec's stand-in: deterministic in the end point, about a microsecond of work.
 void* FakeLightVec(const float* start, const float* end, uint64_t, float* color, void*, void*, void*, void*)
 {
     propambient::At<int>(g_en, propambient::RvaTraceCounter)++;
+    if (g_noteThreads)
     {
         std::lock_guard<std::mutex> lock(g_threadsLock);
         g_threads.insert(GetCurrentThreadId());
@@ -227,7 +230,7 @@ void TestLeaf()
     Check(want.size() == 5, "the engine's leaf step lists each displacement once");
 
     unsigned char* stubs = AllocNear(g_en, propambient::StubSize);
-    Check(stubs && propambient::HookSite(g_en, stubs) && propambient::BeginLoad(), "hook and load sites go in");
+    Check(stubs && propambient::HookSite(g_en, stubs) && propambient::WriteSites(), "hook and load sites go in");
     resetMarks();
     counter = 42;
     const std::vector<void*> got = RunLeaves(leaves);
@@ -308,6 +311,32 @@ void TestAmbient()
     Check(!propambient::EndLoad() && LoadSitesOriginal() && !PatchSitesOriginal(), "the load's end restores them, the entry stays");
     std::printf("  %zu origins x %d rays: engine %.1f ms, batched %.1f ms on %zu threads (%.1fx)\n", origins.size(), samples,
                 Seconds(t0, t1) * 1e3, Seconds(t2, t3) * 1e3, g_threads.size(), Seconds(t0, t1) / Seconds(t2, t3));
+
+    // In the game with the frame helpers: the same batches, and the sites stay written when a load ends.
+    propambient::g_team = testteam::Start();
+    counter = 1000;
+    g_threads.clear();
+    propambient::g_missedRays = 0;
+    const std::vector<Cube> inGame = RunAmbient(origins);
+    Check(SameCubes(inGame, want) && counter == wantCounter && propambient::g_missedRays == 0, "cubes made in the game are the engine's own");
+    Check(g_threads.size() > 1, "the frame helpers trace rays");
+    Check(!propambient::g_loadSites && !LoadSitesOriginal(), "the sites are written without a load");
+    g_noteThreads = false;
+    Cube cube;
+    LARGE_INTEGER t4, t5, t6;
+    QueryPerformanceCounter(&t4);
+    RunAmbient(origins);
+    QueryPerformanceCounter(&t5);
+    for (size_t i = 0; i < origins.size(); i++) propambient::g_orig(origins[i].data(), &cube.face[0][0]);
+    QueryPerformanceCounter(&t6);
+    g_noteThreads = true;
+    std::printf("  in the game: engine %.1f ms, with the frame helpers %.1f ms (%.1fx)\n", Seconds(t5, t6) * 1e3, Seconds(t4, t5) * 1e3, Seconds(t5, t6) / Seconds(t4, t5));
+    loading = 1;
+    Check(SameCubes(RunAmbient(origins), want), "a load with the frame helpers gives the same cubes");
+    loading = 0;
+    Check(!propambient::EndLoad() && !LoadSitesOriginal(), "the sites stay after it");
+    propambient::g_team = nullptr;
+    Check(!propambient::RestoreSites() && LoadSitesOriginal(), "without the helpers they are put back");
 
     // The light-trace debug convar on: the engine's path, since its debug lines are not drawn from other threads.
     alignas(16) static unsigned char debugCvar[0x80] = {};

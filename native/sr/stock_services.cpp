@@ -170,10 +170,20 @@ bool StockFront::hasProxies(void* material) { return static_cast<IMaterial*>(mat
 void StockFront::runProxies(void* material, void* proxyData) { static_cast<IMaterial*>(material)->CallBindProxy(proxyData); }
 bool StockFront::isTranslucent(void* material) { return static_cast<IMaterial*>(material)->IsTranslucent(); }
 
-void StockFront::writeEyeVars(void* material, const EyeVars& vars) { storeEyeVars(*static_cast<IMaterial*>(material), vars); }
-void StockFront::writeEyeGlint(void* material, TextureHandle glint) { storeEyeGlint<g64ms::ITexture>(*static_cast<IMaterial*>(material), glint); }
+static g64ms::IMaterialVar* eyeVar(void* material, EyeVar which) {
+    static unsigned int tokens[std::size(kEyeVarNames)] = {};
+    const size_t index = static_cast<size_t>(which);
+    return static_cast<IMaterial*>(material)->FindVarFast(kEyeVarNames[index], &tokens[index]);
+}
 
-bool StockFront::takesGlint(void* material) { return eyeGlintVar(*static_cast<IMaterial*>(material)) != nullptr; }
+void StockFront::writeEyeVars(void* material, const EyeVars& vars) {
+    storeEyeVars(vars, [material](EyeVar which) { return eyeVar(material, which); });
+}
+void StockFront::writeEyeGlint(void* material, TextureHandle glint) {
+    if (g64ms::IMaterialVar* var = eyeVar(material, EyeVar::Glint)) var->SetTextureValue(static_cast<g64ms::ITexture*>(glint));
+}
+
+bool StockFront::takesGlint(void* material) { return eyeVar(material, EyeVar::Glint) != nullptr; }
 
 void StockFront::setLightmap(void* material, void* texture) {
     if (plainBind_) return plainBind_->setLightmap(plainBind_->system, material, texture);
@@ -538,8 +548,10 @@ TextureHandle StockTextures::findTexture(const char* name) {
 }
 
 bool StockTextures::drawsGlintTarget() const {
+    // Asked for every eye: the object is one for as long as the material system is there.
     int code = 0;
-    auto* hardware = static_cast<IMaterialSystemHardwareConfig*>(system_.GetHardwareConfig(kHardwareConfigInterface, &code));
+    if (!hardware_) hardware_ = system_.GetHardwareConfig(kHardwareConfigInterface, &code);
+    const auto* hardware = static_cast<const IMaterialSystemHardwareConfig*>(hardware_);
     return hardware && hardware->GetDXSupportLevel() >= kGlintTargetDxLevel;
 }
 

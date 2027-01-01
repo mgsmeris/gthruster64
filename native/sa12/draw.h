@@ -365,6 +365,7 @@ public:
     {
         frame = &f; dev = f.dev.Get(); serializeRoot = serialize;
         upload.dev = dev;
+        Stream::spares.Start(dev);
         heaps.Init(dev); retire.heaps = &heaps;
         Mesh::s_dev = dev; Mesh::s_retire = &retire; Mesh::s_colorPool = &colorPool; colorPool.dev = dev;
         meshHeap.Init(dev); retire.meshes = &meshHeap; Mesh::s_heap = &meshHeap; Mesh::s_frame = frame; Mesh::s_uploadEpoch = &uploadEpoch;
@@ -429,7 +430,7 @@ public:
         impostorShots.Clear(); impostorPipelines.Clear(); impostors.Release();
         sky.Release(); coveragePipelines.Clear();
         instancedPipelines.Clear(); instancedPsoCache.clear(); instancedRoot.Reset();
-        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); meshHeap.Destroy(); upload.Release();
+        psos.clear(); layouts.clear(); ffShaders.clear(); samplerIds.clear(); ClearShaderCache(); retire.Clear(); colorPool.Clear(); heaps.Destroy(); meshHeap.Destroy(); upload.Release(); Stream::spares.Stop();
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
         DropRenderScale(); scaler.Release(); passWidth = passHeight = 0;

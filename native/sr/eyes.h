@@ -31,32 +31,21 @@ EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bo
 
 // What stock writes into the eye material (0xFFC0): the origin without the configured shift, the eyeball's own up vector, and the planes of
 // the glint, which faces the viewer (0x24A60).
-EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const ViewState& view, const StudioRenderConfig& config);
+// `frame` is the eye's, for the same bone.
+EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const EyeFrame& frame, const ViewState& view);
 
-// For both kinds of IMaterial, the game's and ours. Game thread only.
-template <class Material>
-void storeEyeVars(Material& material, const EyeVars& vars) {
-    static unsigned int tokens[6] = {};
-    const auto store = [&](const char* name, unsigned int& token, const float* values, int count) {
-        if (auto* var = material.FindVarFast(name, &token)) var->SetVecValue(values, count);
+// `find` gives the material's variable of an EyeVar, null when it has none. Game thread only.
+template <class Find>
+void storeEyeVars(const EyeVars& vars, Find&& find) {
+    const auto store = [&](EyeVar which, const float* values, int count) {
+        if (auto* var = find(which)) var->SetVecValue(values, count);
     };
-    store("$eyeorigin", tokens[0], vars.origin, 3);
-    store("$eyeup", tokens[1], vars.up, 3);
-    store("$irisu", tokens[2], vars.irisU, 4);
-    store("$irisv", tokens[3], vars.irisV, 4);
-    store("$glintu", tokens[4], vars.glintU, 4);
-    store("$glintv", tokens[5], vars.glintV, 4);
-}
-
-template <class Material>
-auto* eyeGlintVar(Material& material) {
-    static unsigned int token = 0;
-    return material.FindVarFast("$glint", &token);
-}
-
-template <class Texture, class Material>
-void storeEyeGlint(Material& material, TextureHandle glint) {
-    if (auto* var = eyeGlintVar(material)) var->SetTextureValue(static_cast<Texture*>(glint));
+    store(EyeVar::Origin, vars.origin, 3);
+    store(EyeVar::Up, vars.up, 3);
+    store(EyeVar::IrisU, vars.irisU, 4);
+    store(EyeVar::IrisV, vars.irisV, 4);
+    store(EyeVar::GlintU, vars.glintU, 4);
+    store(EyeVar::GlintV, vars.glintV, 4);
 }
 
 // The eyelids of an eyeball (stock 0x180025550): the lids turn with the eye. Each lid's angle comes from its three flexes (raiser, neutral,

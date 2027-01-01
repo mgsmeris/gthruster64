@@ -50,6 +50,10 @@ struct EyeVars {
     float glintU[4], glintV[4];
 };
 
+// The variables of an eye's material a draw writes: those of EyeVars in its order, and the glint's texture.
+enum class EyeVar : uint8_t { Origin, Up, IrisU, IrisV, GlintU, GlintV, Glint };
+inline constexpr const char* kEyeVarNames[] = {"$eyeorigin", "$eyeup", "$irisu", "$irisv", "$glintu", "$glintv", "$glint"};
+
 // A texture of the material system, as the front sees it: opaque, reference counted by the front.
 using TextureHandle = void*;
 
@@ -179,6 +183,8 @@ public:
     // $translucent_material of a material that builds shadows, if it has one: `behind`, the material it stands in front of (may be null),
     // when that has holes or is blended, and none otherwise. The shader cuts the shadow with its texture.
     virtual void setShadowedMaterial(void* shadow, void* behind) { (void)shadow; (void)behind; }
+    // The calls below come soon for this material: brings what they read first near. Changes nothing.
+    virtual void expectDraw(void* material) { (void)material; }
     // modulate, and what follows for a material without proxies: setLightmap and isTranslucent. With proxies they run in between.
     enum class Ready : uint8_t { Proxies, Opaque, Translucent };
     virtual Ready ready(void* material, const float* color, float alpha, void* lightmap) {

@@ -24,6 +24,7 @@
 #include "frame.h"
 #include "passjobs.h"
 #include "renderwait.h"
+#include "testteam.h"
 
 struct lua_State;
 #include "../gcworker.h"
@@ -214,7 +215,7 @@ static void TestPassSites()
     DWORD old;
     VirtualProtect(client, 0x1000, PAGE_EXECUTE_READWRITE, &old);
     G64Core core{};
-    core.size = sizeof core; core.Workers = [] { return 2; };
+    core.size = offsetof(G64Core, TeamThreads); core.Workers = [] { return 2; };
     core.Submit = [](G64JobFn, void*, G64Priority, G64Counter*) {}; core.Wait = [](G64Counter*, G64Priority) {};
     unsigned char original[5]; memcpy(original, client + ParallelProcess, sizeof original);
     const char* why = passjobs::Install(client, &core);
@@ -247,7 +248,7 @@ static void TestEventFreePass(const char* name, const wchar_t* file, const char*
     DWORD old;
     VirtualProtect(module, 0x1000, PAGE_EXECUTE_READWRITE, &old);
     G64Core core{};
-    core.size = sizeof core; core.Workers = [] { return 2; };
+    core.size = offsetof(G64Core, TeamThreads); core.Workers = [] { return 2; };
     core.Submit = [](G64JobFn, void*, G64Priority, G64Counter*) {}; core.Wait = [](G64Counter*, G64Priority) {};
     const char* why = install(module, &core);
     Check(!why && module[pass] == 0xE9, why ? why : "the function starts with a relative jump");
@@ -327,7 +328,7 @@ static void Stop() { g_stop = true; for (auto& t : g_threads) t.join(); g_thread
 static const G64Core& Table()
 {
     static G64Core core{};
-    core.size = sizeof core; core.Workers = [] { return 2; }; core.Submit = Submit; core.Wait = Wait;
+    core.size = offsetof(G64Core, TeamThreads); core.Workers = [] { return 2; }; core.Submit = Submit; core.Wait = Wait;
     return core;
 }
 }
@@ -662,6 +663,54 @@ static void TestPassJobs()
     fakecore::Stop();
 }
 
+// A pass of the game thread: on the frame helpers when enough of them are awake, else on the job workers, which begin with the caller.
+static void TestPassOnHelpers()
+{
+    printf("bone pass on the frame helpers\n");
+    G64Core core = *testteam::Start();
+    core.Submit = fakecore::Submit; core.Wait = fakecore::Wait;
+    const auto read = [&core] { G64TeamStats stats; core.TeamRead(&stats); return stats; };
+    if (!read().helpers) { printf("  (this processor has no cores for frame helpers)\n"); return; }
+    fakecore::Start();
+
+    for (int i = 0; i < 2000 && read().asleep < read().helpers; i++) Sleep(1);
+    static std::atomic<int> started, met;
+    const passjobs::Processor meeting{ [](void*) {
+        started++;
+        for (int i = 0; i < 1000 && started < 2; i++) Spin(1000);
+        met += started == 2;
+    }, nullptr, nullptr };
+    void* pair[2] = {};
+    passjobs::RunPass(core, 2, meeting, pair, sizeof(void*), 2, 0x7FFFFFFF, passjobs::FrameLockThreads, true);
+    Check(met == 2, "helpers asleep: two long items run side by side from the start");
+
+    constexpr int Items = 200;
+    std::vector<std::atomic<int>> counts(Items);
+    passtest::g_counts = &counts;
+    std::vector<void*> items(Items);
+    for (int i = 0; i < Items; i++) items[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(i));
+    const passjobs::Processor processor{ passtest::Work, passtest::Begin, passtest::End };
+    passtest::g_begins = passtest::g_ends = passtest::g_outsideShare = 0;
+    bool shared = false, right = true;
+    for (int i = 0; i < 50 && !shared; i++)
+    {
+        testteam::g_team.Begin();
+        G64ShareLoop(&core, 8, 1, 4, -1, [](uint32_t, uint32_t, int) { Spin(50); });     // wakes them, and they stay awake in the next frame
+        testteam::g_team.End();
+        testteam::g_team.Begin();
+        G64ShareLoop(&core, 8, 1, 4, -1, [](uint32_t, uint32_t, int) { Spin(50); });
+        for (auto& c : counts) c = 0;
+        const uint64_t loops = read().loops;
+        const int helpers = passjobs::RunPass(core, 2, processor, items.data(), sizeof(void*), Items, 1, passjobs::FrameLockThreads, true);
+        shared = helpers == 1 && read().loops == loops + 1;
+        for (auto& c : counts) right &= c == 1;
+        testteam::g_team.End();
+    }
+    Check(shared, "helpers awake: one of them takes a share of the pass");
+    Check(right && passtest::g_begins == passtest::g_ends && passtest::g_outsideShare == 0, "every item ran once, between its thread's begin and end");
+    fakecore::Stop();
+}
+
 int main()
 {
     TestEngineSites();
@@ -674,6 +723,7 @@ int main()
     TestLimiterArithmetic();
     TestLoop();
     TestPassJobs();
+    TestPassOnHelpers();
     printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

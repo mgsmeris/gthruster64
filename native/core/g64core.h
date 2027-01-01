@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdarg>
+#include <type_traits>
 
 extern "C" {
 
@@ -27,6 +28,29 @@ typedef void (*G64JobFn)(void* ctx);
 
 // What the game thread itself read from files (a frame stands still meanwhile). Totals; ticks of QueryPerformanceCounter.
 struct G64FileReads { uint64_t reads, bytes, ticks; };
+
+// A loop over 0..count inside a frame, shared with the frame helpers (TeamRun). Every thread takes pieces of `step` items until
+// none is left. thread: 0 is the caller, helpers are 1 to threads - 1, each number once per loop (for memory of its own).
+// enter and leave, null if not needed, run once on every thread that takes part, around its pieces.
+// The functions must not throw, call Lua or wait for the game thread; a helper has the caller's floating-point mode.
+struct G64Loop
+{
+    void (*body)(void* ctx, uint32_t from, uint32_t to, int thread);
+    void (*enter)(void* ctx, int thread);
+    void (*leave)(void* ctx, int thread);
+    void* ctx;
+    uint32_t count, step;
+    int threads;                // at most this many, the caller among them
+    int profId;                 // the scope the helpers' time is counted under (ProfId); -1: none
+};
+
+struct G64TeamStats
+{
+    int helpers, asleep;        // threads there are, and how many of them sleep now
+    bool haltingWait;           // the processor can halt until a loop is announced; otherwise helpers that are awake spin
+    uint64_t loops, helped;     // loops offered to the helpers, and those at least one helper joined
+    uint64_t wakes;
+};
 
 struct G64Core
 {
@@ -68,6 +92,19 @@ struct G64Core
     bool (*OnGameThread)();
     void (*CountGameRead)(uint64_t bytes, uint64_t ticks);   // game thread
     void (*GameReads)(G64FileReads* totals);                 // game thread
+
+    // ---- frame helpers (frameteam.h): one short loop of the game thread shared with a few threads, without the cost of Submit.
+    // The caller works along and waits only for helpers that have begun. From another thread than the game thread, from
+    // inside a loop and on computers with fewer than five cores the caller runs the loop alone, in the same pieces.
+    int  (*TeamThreads)();                                // most threads a loop can have, the caller among them. Starts the helpers
+    int  (*TeamRun)(const G64Loop* loop);                 // returns how many helpers took part
+    // Game thread. Between begin and end of a frame helpers wait awake if one of the last frames used them; otherwise they sleep,
+    // and a loop wakes them once it proves long enough. At rest (menu, load, window in the background) no frame keeps them awake.
+    void (*TeamFrameBegin)();
+    void (*TeamFrameEnd)();
+    void (*TeamRest)(bool rest);
+    void (*TeamPlace)();                                  // after the game thread was given CPU sets: the helpers take other cores
+    void (*TeamRead)(G64TeamStats* stats);                // any thread
 };
 
 enum G64Patch : uint32_t
@@ -79,3 +116,19 @@ enum G64Patch : uint32_t
 typedef const G64Core* (*G64CoreGetFn)();
 
 }  // extern "C"
+
+inline bool G64HasTeam(const G64Core* core)
+{
+    return core && core->size >= offsetof(G64Core, TeamRead) + sizeof core->TeamRead;
+}
+
+// body(from, to, thread) for 0..count; alone where the core has no team.
+template <class Body>
+void G64ShareLoop(const G64Core* core, uint32_t count, uint32_t step, int threads, int profId, Body&& body)
+{
+    using BodyType = std::remove_reference_t<Body>;
+    const G64Loop loop{ [](void* ctx, uint32_t from, uint32_t to, int thread) { (*static_cast<BodyType*>(ctx))(from, to, thread); },
+                        nullptr, nullptr, const_cast<std::remove_const_t<BodyType>*>(&body), count, step, threads, profId };
+    if (G64HasTeam(core)) core->TeamRun(&loop);
+    else if (count) body(0u, count, 0);
+}

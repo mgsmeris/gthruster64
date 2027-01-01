@@ -119,8 +119,7 @@ EyeShaderParams computeEyeParams(const MdlEyeball& eyeball, const BoneMatrix& bo
     return params;
 }
 
-EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const ViewState& view, const StudioRenderConfig& config) {
-    const EyeFrame frame = computeEyeFrame(eyeball, bone, view.eyeTarget, config);
+EyeVars computeEyeVars(const MdlEyeball& eyeball, const BoneMatrix& bone, const EyeFrame& frame, const ViewState& view) {
     EyeVars vars{};
     const Vec3 origin = transformPointLikeStock(eyeball.org, bone);
     std::copy_n(&origin.x, 3, vars.origin);

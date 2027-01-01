@@ -8,6 +8,7 @@
 #pragma once
 #include "context_block.h"
 #include "decals.h"
+#include "draw_recorder.h"
 #include "eye_glint.h"
 #include "flex.h"
 #include "lod.h"
@@ -59,6 +60,7 @@ struct DrawArgs {
     int numShadows = 0;
     const ColorMeshInfo* colorMeshes = nullptr;        // the model's baked light per vertex, one entry per group of every LOD
     EyeGlint* eyeGlint = nullptr;                      // makes the $glint of the eyes the draw shows; without it they are drawn without one
+    const LightingState* lighting = nullptr;           // what the glint shows; required with `eyeGlint`
     GlintOptions glintOptions;
 };
 
@@ -80,11 +82,10 @@ struct DrawRequest {
     float* eyelidRoom = nullptr;                // as many weights as there are; null when no eye drawn sets any
     const float* flexDelayedWeights = nullptr;  // null when the caller has no delayed ones: `flexWeights` stand for them, as in stock
     uint32_t floatState = 0;                    // the game thread's MXCSR, for what recordDraw makes in its stead
-    const BindToken* binds = nullptr;           // of the model's own pass, one per mesh drawn, in draw order: the opaque ones first
-    const uint32_t* meshIds = nullptr;          // the mesh each bind belongs to
+    BindToken* binds = nullptr;                 // of the model's own pass, one per mesh drawn, in draw order: the opaque ones first
+    uint32_t* meshIds = nullptr;                // the mesh each bind belongs to
     uint32_t passes = kPassModel;
     bool groupable = false;
-    const LightingState* lighting = nullptr;       // the context's; the draw itself takes what the front was given
     const LightingState* decalLighting = nullptr;  // set before the decals; null leaves the light of the model
     const DecalLodView* decals = nullptr;       // the decals of the drawn LOD at the time of the call; pinned by the drawer until the frame has been executed
     const BindToken* decalBinds = nullptr;      // one per shown decal
@@ -95,10 +96,14 @@ struct DrawRequest {
     const ColorStream* colorStreams = nullptr;  // one per group of the LOD (copies in the frame arena); null when the draw has none
     const EyeGlintDraw* eyeGlints = nullptr;    // one per eyeball of the model, made on the game thread (frame arena); null when no eye drawn takes one
     DrawRequest* next = nullptr;                // of the batch
+    DrawBatch batch;                            // used in the first draw of one
 };
 
 // Finishes `request` (matrices, eyelids) and records the draw. Reads only `request`; safe on any thread.
 void recordDraw(DrawRequest& request, SubStream& stream);
+
+// Brings what a draw of the model reads first near.
+inline void expectDraw(const HardwareModel* model) { _mm_prefetch(reinterpret_cast<const char*>(&model->numBones), _MM_HINT_T0); }
 
 // Models that were unloaded while frames that draw them may still be recording or executing.
 class RetireList {
@@ -120,7 +125,7 @@ class StudioDrawer {
 public:
     enum class Mode { Inline, Parallel };
 
-    StudioDrawer(RenderFront& front, JobSystem& jobs, Mode mode, size_t batchSize = 16) : front_(front), jobs_(jobs), mode_(mode), batchSize_(batchSize) {}
+    StudioDrawer(RenderFront& front, JobSystem& jobs, Mode mode, size_t batchSize = 16);
 
     // Game thread. A draw of an empty or unbuilt model returns false and records nothing.
     bool drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results);
@@ -134,7 +139,9 @@ public:
     void setMode(Mode mode);
     // Queues the open batch. Call before the frame is handed to the render thread.
     void flush();
-    // Game thread, once per frame after the render thread reported `completedFrame()`: releases the pins of finished frames.
+    // Game thread, once every draw is recorded: returns when no job of the drawer is left, so that the code they run may go.
+    void awaitJobs() const { recorder_.awaitJobs(); }
+    // Game thread, once per frame after the render thread reported `completedFrame()`: releases the decals of finished frames.
     void releaseFinishedFrames(RetireList* retired);
 
     // Takes the model out of use and gives its material references back: it is freed when no frame still drawing it is in flight.
@@ -147,25 +154,24 @@ private:
     struct MeshPass;
     struct Prepared;
     void enterEye(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const Entered& entered);
-    EyeGlintDraw glintOf(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const BoneMatrix& bone);
+    EyeGlintDraw glintOf(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const EyeFrame& frame);
     Entered enterMesh(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, int texture, void* own);
     Entered readyMaterial(const ContextBlock& block, const DrawArgs& args, const MeshPass& pass, const OverrideState::Choice& choice, int texture, void* own);
-    bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass);
+    bool walkMeshes(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass);
     void runDecalProxies(const DecalLodView& decals);
     // Returns the material stock leaves bound after it, null when it binds none.
-    void* prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out);
+    void* prepare(const ContextBlock& block, HardwareModel& model, int lod, const DrawArgs& args, const LightingState* lighting, Prepared* out);
     void makeRoomForPlacedDecals(DrawRequest* request);
 
     RenderFront& front_;
-    JobSystem& jobs_;
+    DrawRecorder recorder_;
     Mode mode_;
     const size_t batchSize_;
     DrawRequest *openFirst_ = nullptr, *openLast_ = nullptr;   // the batch being filled, a list through DrawRequest::next
     size_t openCount_ = 0;
     struct Pinned {
-        HardwareModel* model;
+        std::shared_ptr<const DecalLodView> decals;   // kept alive until the frame that draws them is done
         uint64_t frame;
-        std::shared_ptr<const DecalLodView> decals;   // keeps the decals the frame draws alive until it is done
     };
     std::vector<Pinned> pins_;                  // game thread only
     size_t draws_ = 0;

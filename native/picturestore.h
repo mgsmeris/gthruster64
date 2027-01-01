@@ -23,9 +23,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include "parallelfor.h"
+#include "sharedwork.h"
 
 namespace picturestore
 {
@@ -152,28 +153,50 @@ public:
     uint32_t LevelCount() const { return header_.levelCount; }
     Size Level(uint32_t i) const { return header_.levels[i]; }
 
-    // Levels first..end-1 into to[level - first]. False when a piece cannot be read or is damaged.
-    bool Read(uint32_t first, uint32_t end, uint8_t* const* to) const
+    // The pieces that hold levels first..end-1, as a range of piece numbers.
+    std::pair<uint32_t, uint32_t> Pieces(uint32_t first, uint32_t end) const
     {
-        const auto before = [](const Chunk& c, uint32_t level) { return c.level < level; };
-        const uint32_t from = static_cast<uint32_t>(std::lower_bound(chunks_.begin(), chunks_.end(), first, before) - chunks_.begin());
-        const uint32_t to1 = static_cast<uint32_t>(std::lower_bound(chunks_.begin(), chunks_.end(), end, before) - chunks_.begin());
-        std::atomic<bool> good{ true };
-        parallelfor::Run(to1 - from, 1, parallelfor::MaxHelpers(), [&](uint32_t a, uint32_t b) {
-            for (uint32_t i = from + a; i < from + b; i++)
-            {
-                const Chunk& c = chunks_[i];
-                uint8_t* const pixels = to[c.level - first] + c.inLevel;
-                if (!ReadAt(file_.Get(), c.inFile, pixels, c.size) || CheckSum(pixels, c.size) != header_.sums[i]) good = false;
-            }
-        });
-        return good;
+        const auto at = [this](uint32_t level) {
+            return static_cast<uint32_t>(std::lower_bound(chunks_.begin(), chunks_.end(), level, [](const Chunk& c, uint32_t l) { return c.level < l; }) - chunks_.begin());
+        };
+        return { at(first), at(end) };
+    }
+    // One piece into the pixels of its level, to[level - first]. False when it cannot be read or is damaged.
+    bool ReadPiece(uint32_t piece, uint32_t first, uint8_t* const* to) const
+    {
+        const Chunk& c = chunks_[piece];
+        uint8_t* const pixels = to[c.level - first] + c.inLevel;
+        return ReadAt(file_.Get(), c.inFile, pixels, c.size) && CheckSum(pixels, c.size) == header_.sums[piece];
     }
 
 private:
     Handle file_;
     Header header_ = {};
     std::vector<Chunk> chunks_;
+};
+
+// Levels first..end-1 of an entry, read on several threads into to[level - first]. Finish is false when a piece is damaged.
+class Reading : public sharedwork::Job
+{
+public:
+    Reading(std::shared_ptr<const Picture> picture, uint32_t first, uint32_t end, std::vector<uint8_t*> to)
+        : picture_(std::move(picture)), first_(first), to_(std::move(to)), pieces_(picture_->Pieces(first, end)), next_(pieces_.first) {}
+    uint32_t UsefulHelpers() const { return pieces_.second - pieces_.first; }
+
+private:
+    sharedwork::Turn Step() override
+    {
+        const uint32_t piece = next_.fetch_add(1);
+        if (piece >= pieces_.second) return sharedwork::Turn::Over;
+        if (!picture_->ReadPiece(piece, first_, to_.data())) Fail();
+        return sharedwork::Turn::Worked;
+    }
+
+    const std::shared_ptr<const Picture> picture_;
+    const uint32_t first_;
+    const std::vector<uint8_t*> to_;
+    const std::pair<uint32_t, uint32_t> pieces_;
+    std::atomic<uint32_t> next_;
 };
 
 // A picture handed over for writing. The store owns the memory and frees it with the function it came with.

@@ -8,18 +8,23 @@
 // in ReferencePush: lua_rawgeti(L, LUA_REGISTRYINDEX, ref). A large server has thousands of
 // entities and addons call GetAll every frame.
 //
-// Fast() does the same walk, and for an entity whose vtable has the shipped push functions and
-// whose CLuaObject is the shipped class, current, typed Entity and referenced, it does what that
-// chain ends in: lua_rawgeti from the registry, then lua_rawseti into the table. The table is
-// fresh (no metatable) and the key is the same integer, so the slot and the value are the ones
-// SetTable writes. Every other entity takes the shipped calls, in the shipped order. When the
-// Lua interface is not GMod's CLuaInterface or not the client's g_Lua, the shipped function
-// runs whole (trampoline).
+// Fast() makes the table first, as shipped: that can start a collector step and with it the __gc
+// functions of scripts, which may call ents.GetAll themselves or remove entities. From then on
+// nothing runs Lua. It goes over the list and the entities, which changes nothing, and notes
+// the registry reference each entity is pushed from. That needs the shipped push functions in the
+// entity's vtable and a CLuaObject of the shipped class, current, typed Entity and referenced: then
+// the chain above ends in lua_rawgeti from the registry. Should one entity differ, or the Lua
+// interface not be the client's CLuaInterface, the shipped function runs whole (trampoline).
+// Then the values are copied from the registry to the same keys.
 //
-// The walk follows the list node it found the entity in when the node's object is the entity
-// itself (GetBaseEntity and GetRefEHandle are the shipped ones): NextBaseEntity finds the same node again
-// from the entity's handle, whose index is the node's slot. After a shipped push (which may run
-// Lua), the walk asks NextBaseEntity like the original.
+// Most of the time is waiting for memory: an entity is read in two or three places, its CLuaObject
+// in one, and each of them lies somewhere else. So the entities are fetched some places ahead.
+//
+// The list node an entity was found in is the one NextBaseEntity finds again from the entity's
+// handle, whose index is the node's slot; so the walk follows the nodes, as long as GetBaseEntity
+// and GetRefEHandle are the shipped ones.
+//
+// ents.FindByClass uses the same parts (entsfind.h).
 #pragma once
 #include <windows.h>
 #include <xmmintrin.h>
@@ -65,11 +70,15 @@ inline const unsigned char Entry[5] = { 0x48, 0x89, 0x5C, 0x24, 0x08 };   // mov
 using LuaFn = int (*)(lua_State*);
 using RawGetI = void (*)(lua_State*, int, int);
 using RawSetI = void (*)(lua_State*, int, int);
+using PushValue = void (*)(lua_State*, int);
+using SetTop = void (*)(lua_State*, int);
 
 inline unsigned char* g_cl;
 inline unsigned char* g_lua;            // lua_shared.dll
 inline RawGetI g_rawgeti;
 inline RawSetI g_rawseti;
+inline PushValue g_pushvalue;           // nullptr until BindStack: values then go through the Lua API one by one
+inline SetTop g_settop;
 inline LuaFn g_orig;                    // trampoline: the shipped function
 inline void* g_ifaceVt;                 // CLuaInterface vtable
 inline void* g_handle; inline void* g_entPush; inline void* g_luaEntity; inline void* g_baseEnt; inline void* g_objVt;
@@ -84,18 +93,26 @@ inline uint64_t Fnv(const unsigned char* p, size_t n)
 template <class T> inline T& At(const void* p, size_t off) { return *reinterpret_cast<T*>(const_cast<char*>(static_cast<const char*>(p)) + off); }
 inline void* Slot(const void* obj, size_t off) { return At<void**>(obj, 0)[off / 8]; }
 
-// nullptr when both modules are the known build, else why not.
-inline const char* CheckSite(const unsigned char* cl, const unsigned char* lua, void* rawgeti)
+// nullptr when everything but ents.GetAll itself is the known build, else why not.
+inline const char* CheckShared(const unsigned char* cl, const unsigned char* lua, void* rawgeti)
 {
     for (const Range& r : Ranges)
-        if (Fnv((r.lua ? lua : cl) + r.rva, r.len) != r.hash)
-            return r.rva == RvaFn && !r.lua ? "ents.GetAll differs from the known build (or is already rewritten)" : "a function ents.GetAll calls differs from the known build";
+        if ((r.lua || r.rva != RvaFn) && Fnv((r.lua ? lua : cl) + r.rva, r.len) != r.hash) return "a function ents.GetAll calls differs from the known build";
     auto vt = reinterpret_cast<unsigned char* const*>(lua + RvaIfaceVt);
     if (vt[0x128 / 8] != lua + RvaRefPush || vt[0x1D0 / 8] != lua + RvaIfaceState || vt[0x190 / 8] != lua + RvaSetState) return "CLuaInterface vtable differs from the known build";
     if (rawgeti != lua + RvaRawGetI) return "lua_rawgeti is not the export ReferencePush calls";
     auto ov = reinterpret_cast<unsigned char* const*>(cl + RvaObjVt);
     if (ov[0x18 / 8] != cl + RvaObjType || ov[0x108 / 8] != cl + RvaObjPush || ov[0x250 / 8] != cl + RvaObjIsEnt) return "CLuaObject vtable differs from the known build";
     return nullptr;
+}
+inline const char* CheckEntry(const unsigned char* cl)
+{
+    return Fnv(cl + RvaFn, RvaFnLen) == Ranges[0].hash ? nullptr : "ents.GetAll differs from the known build (or is already rewritten)";
+}
+inline const char* CheckSite(const unsigned char* cl, const unsigned char* lua, void* rawgeti)
+{
+    const char* why = CheckEntry(cl);
+    return why ? why : CheckShared(cl, lua, rawgeti);
 }
 
 inline void Bind(unsigned char* cl, unsigned char* lua, RawGetI rawgeti, RawSetI rawseti)
@@ -105,12 +122,136 @@ inline void Bind(unsigned char* cl, unsigned char* lua, RawGetI rawgeti, RawSetI
     g_handle = cl + RvaHandle; g_entPush = cl + RvaEntPush; g_luaEntity = cl + RvaLuaEntity; g_baseEnt = cl + RvaBaseEnt; g_objVt = cl + RvaObjVt;
 }
 
+// lua_pushvalue and lua_settop, with which Fill reaches the registry's array.
+inline void BindStack(PushValue pushvalue, SetTop settop) { g_pushvalue = pushvalue; g_settop = settop; }
+
+// The entities of one call and the registry references they are pushed from. Lua runs on one thread at a time.
+constexpr int MaxEntities = 0x4000;     // the slots of the entity list
+inline char* g_entities[MaxEntities];
+inline int g_references[MaxEntities];
+
+constexpr int FetchEntity = 16, FetchObject = 8;   // how many places ahead an entity and its CLuaObject are fetched
+inline void Fetch(const char* p) { _mm_prefetch(p, _MM_HINT_T0); }
+
+// The client's CLuaInterface with Lua running in it.
+inline bool IsClientLua(const void* iface)
+{
+    return iface && At<void*>(iface, 0) == g_ifaceVt && At<void*>(g_cl, RvaGLua) == iface && At<void*>(iface, 0x1A0);
+}
+
+// What the list's nodes hold, in the order of FirstBaseEntity and NextBaseEntity, into g_entities. -1 for a list that is no such list.
+inline int ListEntities()
+{
+    int n = 0;
+    for (const char* node = At<char*>(At<char*>(g_cl, RvaEntList), 0x80008); node; node = At<char*>(node, 0x18))
+        if (char* entity = At<char*>(node, 0))
+        {
+            if (n == MaxEntities) return -1;
+            g_entities[n++] = entity;
+        }
+    return n;
+}
+// The walk takes this entity from its node and goes on from there.
+inline bool IsPlainEntity(const char* entity) { return Slot(entity, 0x38) == g_baseEnt && Slot(entity, 0x10) == g_handle; }
+inline bool IsHidden(const char* entity) { return At<unsigned char>(entity, EntFlags) & 1; }   // none of the searches returns it
+
+// The registry reference the entity push ends in, or -1 if the push does anything else.
+inline int ReferenceOf(const char* entity)
+{
+    if (Slot(entity, 0x570) != g_entPush || Slot(entity, 0x5F0) != g_luaEntity) return -1;
+    const char* object = At<char*>(entity, EntLuaObj);
+    if (!object || At<void*>(object, 0) != g_objVt || At<int>(object, ObjGen) != At<int>(g_cl, RvaGen) || At<int>(object, ObjType) != TypeEntity) return -1;
+    return At<int>(object, ObjRef);
+}
+// The references of the first n of g_entities, all of them plain entities. False if one is pushed in another way.
+inline bool ReferenceAll(int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        if (i + FetchEntity < n) Fetch(g_entities[i + FetchEntity] + EntLuaObj);
+        if (i + FetchObject < n) Fetch(At<char*>(g_entities[i + FetchObject], EntLuaObj));
+        if ((g_references[i] = ReferenceOf(g_entities[i])) == -1) return false;
+    }
+    return true;
+}
+
+// The entities of the list that are not hidden and that `hit` takes, moved to the front of g_entities, and their references.
+// `fetch` brings what `hit` reads of an entity into the cache. Neither may run Lua or change an entity. -1 if an entity is not
+// walked or pushed in the plain way.
+template <class FetchFn, class Hit>
+int Gather(FetchFn&& fetch, Hit&& hit)
+{
+    const int listed = ListEntities();
+    int n = 0;
+    for (int i = 0; i < listed; i++)
+    {
+        if (i + FetchEntity < listed)
+        {
+            const char* ahead = g_entities[i + FetchEntity];
+            Fetch(ahead);
+            Fetch(ahead + EntFlags);
+            fetch(ahead);
+        }
+        char* const entity = g_entities[i];
+        if (!IsPlainEntity(entity)) return -1;
+        if (hit(entity) && !IsHidden(entity)) g_entities[n++] = entity;
+    }
+    return listed < 0 || !ReferenceAll(n) ? -1 : n;
+}
+
+// The array part of a Lua table, the same in GMod's VM and ours (GC64: a type in the upper 17 bits, an address below).
+struct ArrayPart
+{
+    uint64_t* slots;
+    uint32_t size;
+};
+constexpr size_t StateTop = 0x28, TableArray = 0x10, TableArraySize = 0x30;
+constexpr int AddressBits = 47, TagTable = -12;
+inline uint64_t TopValue(const lua_State* L) { return At<const uint64_t*>(L, StateTop)[-1]; }
+inline ArrayPart ArrayOf(uint64_t value)
+{
+    if (static_cast<int64_t>(value) >> AddressBits != TagTable) return {};
+    const void* table = reinterpret_cast<const void*>(value & ((1ull << AddressBits) - 1));
+    return { At<uint64_t*>(table, TableArray), At<uint32_t>(table, TableArraySize) };
+}
+
+// t[i + 1] = registry[g_references[i]] for the new table on top of the stack.
+//
+// A key beyond the table's array goes through the Lua API and makes the table grow as shipped. Such a value also shows that
+// both arrays are where they are taken to be; the keys the array has room for after it are copied. The table is new, so the
+// collector has not seen it, and nothing here starts a collector step: no barrier.
+inline void Fill(lua_State* L, int n)
+{
+    ArrayPart registry = {}, table = {};
+    if (g_pushvalue)
+    {
+        g_pushvalue(L, RegistryIndex);
+        registry = ArrayOf(TopValue(L));
+        g_settop(L, -2);
+    }
+    for (int i = 0; i < n; i++)
+    {
+        const uint32_t key = static_cast<uint32_t>(i) + 1, reference = static_cast<uint32_t>(g_references[i]);
+        if (key < table.size && reference < registry.size)
+        {
+            table.slots[key] = registry.slots[reference];
+            continue;
+        }
+        g_rawgeti(L, RegistryIndex, g_references[i]);
+        const uint64_t value = TopValue(L);
+        g_rawseti(L, -2, static_cast<int>(key));
+        table = ArrayOf(TopValue(L));
+        const bool known = key < table.size && table.slots[key] == value && reference < registry.size && registry.slots[reference] == value;
+        if (!known) table = {};
+    }
+}
+inline void CreateTable(void* iface, int arraySize) { reinterpret_cast<void (*)(void*, int, int)>(Slot(iface, 0x3C8))(iface, arraySize, 0); }
+
 inline int Fast(lua_State* L)
 {
     unsigned char* const cl = g_cl;
     void* const iface = At<void*>(L, 0x78);
-    if (!iface || At<void*>(iface, 0) != g_ifaceVt || At<void*>(cl, RvaGLua) != iface || !At<void*>(iface, 0x1A0))
-        return g_orig(L);
+    if (!IsClientLua(iface)) return g_orig(L);
 
     reinterpret_cast<void (*)(void*, lua_State*)>(Slot(iface, 0x190))(iface, L);   // SetState
     char* prof = At<char*>(cl, RvaVprof);
@@ -119,72 +260,13 @@ inline int Fast(lua_State* L)
         reinterpret_cast<void (*)(void*, const char*, int, const char*, bool, int)>(At<void*>(cl, RvaVprofEnter))(
             prof, reinterpret_cast<const char*>(cl + RvaScopeName), 0, reinterpret_cast<const char*>(cl + RvaBudget), false, 4);
 
-    char* list = At<char*>(cl, RvaEntList);
-    void* counter = list + 0x80028;
-    const int count = reinterpret_cast<int (*)(void*, int)>(Slot(counter, 0x28))(counter, 0);
-    reinterpret_cast<void (*)(void*, int, int)>(Slot(iface, 0x3C8))(iface, count, 0);   // CreateTable(count, 0)
-
-    auto next = reinterpret_cast<char* (*)(void*, void*)>(cl + RvaNext);
-    auto pushEnt = reinterpret_cast<void (*)(void*)>(cl + RvaPushEnt);
-    void* const baseEnt = g_baseEnt;
-
-    // First entity: the list head and on, as FirstBaseEntity.
-    char* node = At<char*>(list, 0x80008);
-    char* ent = nullptr;
-    for (; node; node = At<char*>(node, 0x18))
-    {
-        char* obj = At<char*>(node, 0);
-        if (!obj) continue;
-        ent = Slot(obj, 0x38) == baseEnt ? obj : reinterpret_cast<char* (*)(void*)>(Slot(obj, 0x38))(obj);
-        if (ent) break;
-    }
-    int i = 1;
-    while (ent)
-    {
-        bool byNode = node && At<char*>(node, 0) == ent && Slot(ent, 0x38) == baseEnt && Slot(ent, 0x10) == g_handle;
-        if (byNode)   // the next node's entity: its lines start loading while this one is pushed
-            if (char* ahead = At<char*>(node, 0x18))
-                if (char* e = At<char*>(ahead, 0))
-                {
-                    _mm_prefetch(e, _MM_HINT_T0);
-                    _mm_prefetch(e + EntFlags, _MM_HINT_T0);
-                    _mm_prefetch(e + EntLuaObj, _MM_HINT_T0);
-                }
-        if (!(At<unsigned char>(ent, EntFlags) & 1))
-        {
-            void** vt = At<void**>(ent, 0);
-            char* obj = At<char*>(ent, EntLuaObj);
-            void* glua = At<void*>(cl, RvaGLua);
-            if (vt[0x570 / 8] == g_entPush && vt[0x5F0 / 8] == g_luaEntity && obj && At<void*>(obj, 0) == g_objVt &&
-                At<int>(obj, ObjGen) == At<int>(cl, RvaGen) && At<int>(obj, ObjType) == TypeEntity && At<int>(obj, ObjRef) != -1 &&
-                glua == iface && At<void*>(iface, 0x1A0))
-            {
-                lua_State* S = At<lua_State*>(iface, 8);
-                g_rawgeti(S, RegistryIndex, At<int>(obj, ObjRef));
-                g_rawseti(S, -2, i);
-            }
-            else
-            {
-                reinterpret_cast<void (*)(void*, double)>(Slot(glua, 0xF0))(glua, double(i));   // PushNumber
-                pushEnt(ent);
-                reinterpret_cast<void (*)(void*, int)>(Slot(iface, 0x38))(iface, -3);         // SetTable
-                byNode = false;
-            }
-            i++;
-        }
-        if (!byNode) { ent = next(list, ent); node = nullptr; continue; }
-        ent = nullptr;
-        for (node = At<char*>(node, 0x18); node; node = At<char*>(node, 0x18))
-        {
-            char* obj = At<char*>(node, 0);
-            if (!obj) continue;
-            ent = Slot(obj, 0x38) == baseEnt ? obj : reinterpret_cast<char* (*)(void*)>(Slot(obj, 0x38))(obj);
-            if (ent) break;
-        }
-    }
+    void* counter = At<char*>(cl, RvaEntList) + 0x80028;
+    CreateTable(iface, reinterpret_cast<int (*)(void*, int)>(Slot(counter, 0x28))(counter, 0));
+    const int n = IsClientLua(iface) && At<lua_State*>(iface, 8) == L ? Gather([](const char*) {}, [](const char*) { return true; }) : -1;
+    if (n >= 0) Fill(L, n);
 
     if (vprof) reinterpret_cast<void (*)(void*)>(At<void*>(cl, RvaVprofExit))(At<char*>(cl, RvaVprof));
-    return 1;
+    return n >= 0 ? 1 : g_orig(L);   // the shipped function pushes a table of its own above the empty one
 }
 
 inline bool Write(unsigned char* at, const void* bytes, size_t n)

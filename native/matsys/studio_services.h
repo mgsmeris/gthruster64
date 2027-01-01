@@ -4,7 +4,7 @@
 // A draw is one slot. The game thread reserves it in the frame buffer being recorded (a command that waits for the slot to be filled),
 // prepares the material binds the draw needs (proxies run there), and a worker later records the draw's commands into the slot. The render
 // thread reaches the slot in order, waits for it if it is not filled, and replays the commands on the render context (sr/context_stream.h).
-// Everything the draw refers to stays alive until the slot is released, on the game thread, after its frame was executed.
+// Everything the draw refers to lies in the frame buffer it was prepared in or is kept by it, until the frame has been executed.
 #pragma once
 #include <array>
 #include <atomic>
@@ -57,6 +57,7 @@ public:
     bool holdsDrawState(void* material, const float* color, float alpha) override;
     void setLightmap(void* material, void* texture) override;
     void setShadowedMaterial(void* shadow, void* behind) override;
+    void expectDraw(void* material) override;
     Ready ready(void* material, const float* color, float alpha, void* lightmap) override;
     void* depthMaterial(void* behind, int type) override;
     void leaveBound(void* material) override;
@@ -110,7 +111,7 @@ public:
     // The weight of a slot command for the parallel draw runs (draw_run.h's SlotWeightFn).
     static SlotWeight slotWeight(const void* payload, bool wait);
 private:
-    static void releaseSlot(void* object);
+    static void releaseSlots(void* object);
     static void createGeometryOnRenderThread(void* executor, void* argument);
     static void destroyGeometryOnRenderThread(void* executor, void* argument);
 
@@ -130,10 +131,7 @@ private:
     sr::StudioServiceSet set_{this, this};
     Material* glintMaterial_ = nullptr;
     sr::DepthMaterials depth_;
-    std::vector<BindRecord*> pendingBinds_;     // game thread: prepared since the last slot was reserved
-    // Game thread: records and bind lists of slots the render thread has run, for the next draws (a busy view prepares thousands
-    // of binds a frame; reusing them keeps those allocations off the game thread).
-    std::vector<BindRecord*> spareRecords_;
+    std::vector<const BindRecord*> propBinds_;  // game thread: of the prop whose picture is asked for, since the last slot was reserved
     OccludedProps occluded_;                    // game thread (shaderapi_occluded_props)
     FarImpostors impostors_;                    // game thread (gfx_far_impostors)
     // What setShadowedMaterial wrote last. The shadow's material holds a reference on `shown` until it has another change id or, uncached,
@@ -160,12 +158,21 @@ public:
     static uint64_t slotWaitNanoseconds() { return s_slotWaitNanoseconds.load(std::memory_order_relaxed); }
 private:
     static std::atomic<uint64_t> s_slotWaitNanoseconds;
-    std::vector<std::vector<BindRecord*>> spareBindLists_;
-    std::vector<std::unique_ptr<Slot>> spareSlots_;   // game thread: slots the render thread has run, with the memory of their recordings
-    BindRecord* takeRecord(Material* material, VarBlock* block, bool ownTint);
+    // Game thread. A buffer keeps the slots reserved in it as one list, which comes back whole once the render thread has run them; the
+    // slots keep the memory of their recordings, and are only looked at again when the next draw takes them.
+    struct SlotList {
+        StudioServices* owner;
+        std::vector<std::unique_ptr<Slot>> slots;
+    };
+    std::vector<std::unique_ptr<Slot>> spareSlots_;
+    std::vector<std::unique_ptr<SlotList>> spareLists_;
+    SlotList* openList_ = nullptr;              // of the buffer `openListBuffer_`
+    uint64_t openListBuffer_ = ~0ull;
+    std::unique_ptr<Slot> takeSlot();
+    // The record of a bind, in the frame data of the buffer being recorded, which then keeps the material and the block.
+    BindRecord* recordBind(Material& material, VarBlock& block, bool ownTint);
     uint64_t propPass_ = 0;                     // game thread: counts the passes over static props
     bool inPropPass_ = false;
-    void giveBack(Slot& slot);
 
     // The bind of the slot being replayed and the variables it overrides, as copies for one bind: one set per thread of a parallel
     // draw run (draw_run.h), as their slots replay at the same time.

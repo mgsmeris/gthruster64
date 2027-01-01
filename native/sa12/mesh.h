@@ -22,6 +22,7 @@
 #include "heaps.h"
 #include "meshheap.h"
 #include "parallel.h"
+#include "upload_blocks.h"
 
 namespace sa12
 {
@@ -35,10 +36,11 @@ struct Alloc { uint8_t* cpu = nullptr; D3D12_GPU_VIRTUAL_ADDRESS va = 0; uint64_
 class Stream
 {
 public:
-    static constexpr uint64_t BlockSize = 8ull << 20;
+    static constexpr uint64_t BlockSize = SpareUploadBlocks::BlockSize;
     ID3D12Device* dev = nullptr;
     uint64_t bytesThisFrame = 0;
-    static inline std::atomic<uint64_t> blocksMade{ 0 };       // by every stream (the tests' view)
+    static inline std::atomic<uint64_t> blocksMade{ 0 };       // by every stream, while its thread waited (the tests' view)
+    static inline SpareUploadBlocks spares;                    // of the device there is
 
     // Space in the current block of this frame slot; a new block when it does not fit.
     Alloc Take(uint64_t bytes, uint64_t align)
@@ -50,7 +52,7 @@ public:
             if (s.used == s.blocks.size() || s.blocks[s.used].size < bytes) NewBlock(s, bytes);
             s.cursor = 0;
         }
-        Block& b = s.blocks[s.used];
+        UploadBlock& b = s.blocks[s.used];
         s.cursor = Align(s.cursor, align);
         Alloc a{ b.cpu + s.cursor, b.res->GetGPUVirtualAddress() + s.cursor, s.cursor, b.res.Get() };
         s.cursor += bytes;
@@ -72,34 +74,36 @@ public:
         bytesThisFrame = 0;
     }
     // A block for each frame slot now, so that the first frames that write here make none (8 MB take 6 ms and more).
-    void Reserve() { for (auto& s : slots) if (s.blocks.empty()) NewBlock(s, BlockSize); }
+    void Reserve() { for (auto& s : slots) if (s.blocks.empty()) AddBlock(s, MakeBlock(BlockSize)); }
     void Release() { for (auto& s : slots) { s.blocks.clear(); s.used = 0; s.cursor = 0; } blockBytes = 0; }
     uint64_t BlockBytes() const { return blockBytes; }
 
     static uint64_t Align(uint64_t v, uint64_t a) { return a <= 1 ? v : (v + a - 1) / a * a; }
 
 private:
-    struct Block { ComPtr<ID3D12Resource> res; uint8_t* cpu = nullptr; uint64_t size = 0; };
-    struct Slot { std::vector<Block> blocks; size_t used = 0; uint64_t cursor = 0; };
+    struct Slot { std::vector<UploadBlock> blocks; size_t used = 0; uint64_t cursor = 0; };
     Slot slots[Frame::Frames];
     UINT slot = 0;
     uint64_t blockBytes = 0;    // all blocks of all slots
 
     void NewBlock(Slot& s, uint64_t need)
     {
-        Block b;
-        b.size = need > BlockSize ? Align(need, 1 << 16) : BlockSize;
-        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = b.size; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&b.res));
-        D3D12_RANGE none{ 0, 0 };
-        if (SUCCEEDED(hr)) hr = b.res->Map(0, &none, reinterpret_cast<void**>(&b.cpu));
+        UploadBlock b;
+        if (need > BlockSize || !spares.Take(b)) b = MakeBlock(need > BlockSize ? Align(need, 1 << 16) : BlockSize);
+        AddBlock(s, std::move(b));
+    }
+    UploadBlock MakeBlock(uint64_t bytes)
+    {
+        UploadBlock b;
+        const HRESULT hr = b.Make(dev, bytes);
         if (FAILED(hr)) DeviceLost("upload memory", hr);
+        blocksMade.fetch_add(1, std::memory_order_relaxed);
+        return b;
+    }
+    void AddBlock(Slot& s, UploadBlock b)
+    {
         blockBytes += b.size;
         s.blocks.insert(s.blocks.begin() + ptrdiff_t(s.used), std::move(b));
-        blocksMade.fetch_add(1, std::memory_order_relaxed);
     }
 };
 

@@ -16,6 +16,7 @@
 #include "material_dict.h"
 #include "render/textures/gmod_texture.h"
 #include "var_block.h"
+#include "../sr/a2_api.h"
 
 namespace g64ms {
 
@@ -156,6 +157,7 @@ void Material::publishVars(VarBlock* block, uint32_t changeId) {
     if (publishedVars_) publishedVars_->release();
     publishedVars_ = block;
     publishedChangeId_ = changeId;
+    heldBind_ = {};
     tintMoved_ = false;
     if (!block) return;
     block->changeId = changeId;
@@ -294,6 +296,7 @@ void Material::requestLoad(G64Priority priority) {
     // Never in the frame class: a texture header wait helps with frame jobs, also while its thread holds the shader entry lock,
     // which a material job takes again (the lock is not recursive). A thread that needs the material runs its job itself.
     proxiesMayChange();
+    matrixReadAt_.reset();
     translucentAt_.reset();   // so holdsDraw says no without a look at what the job writes
     loader.schedule(ticket_, (std::max)(priority, G64_LOAD));
 }
@@ -786,12 +789,13 @@ IMaterialVar* Material::FindVar(const char* name, bool* found, bool complain) {
 
 MaterialVar* Material::knownVar(KnownVar which) {
     static constexpr const char* kNames[] = {"$treesway", "$lightmap", "$translucent_material"};
-    static_assert(std::size(kNames) == static_cast<size_t>(KnownVar::Count));
+    static_assert(std::size(kNames) == static_cast<size_t>(KnownVar::FirstEye));
+    static_assert(std::size(kNames) + std::size(sr::kEyeVarNames) == static_cast<size_t>(KnownVar::Count));
     if (Material* page = subRectPage())
         if (MaterialVar* pageVar = page->knownVar(which)) return pageVar;
     const size_t index = static_cast<size_t>(which);
     if (!(knownVarsFound_ & 1u << index)) {
-        knownVars_[index] = findOwnVar(kNames[index]);
+        knownVars_[index] = findOwnVar(index < std::size(kNames) ? kNames[index] : sr::kEyeVarNames[index - std::size(kNames)]);
         knownVarsFound_ |= 1u << index;
     }
     return knownVars_[index];
@@ -799,9 +803,9 @@ MaterialVar* Material::knownVar(KnownVar which) {
 
 bool Material::readsModelMatrix() {
     static constexpr const char* kSkinning[] = {"VertexLitGeneric", "UnlitGeneric", "EyeRefract", "Eyes", "Teeth", "DepthWrite"};
-    if (Material* page = subRectPage()) return page->readsModelMatrix();
     const uint32_t changeId = changeId_.load(std::memory_order_relaxed);
-    if (matrixReadAt_ == changeId) return matrixRead_;
+    if (matrixReadAt_ == changeId) return matrixRead_;   // never that of a part of a page, and dropped before a load
+    if (Material* page = subRectPage()) return page->readsModelMatrix();
     const IMaterialVar* sway = treeSwayVar();
     matrixRead_ = (sway && sway->GetIntValueInternal() != 0) || !flag2(MATERIAL_VAR2_SUPPORTS_HW_SKINNING) ||
                   std::none_of(std::begin(kSkinning), std::end(kSkinning), [&](const char* name) { return _stricmp(shaderName_.c_str(), name) == 0; });
@@ -809,25 +813,25 @@ bool Material::readsModelMatrix() {
     return matrixRead_;
 }
 
-// Stock 0xE4F0. The caller keeps the token, 0 at first, for the one name it asks for: the name's symbol, the place the variable had in the
-// material asked last (most callers ask materials of one shader) and whether the two are set. Callers on two threads may share a token.
+// Stock 0xE4F0. The caller keeps the token, 0 at first, for the one name it asks for: the name's symbol once it has one, and the place the
+// variable had in the last material that has it (most callers ask materials of one shader). Callers on two threads may share a token.
 IMaterialVar* Material::FindVarFast(const char* name, unsigned int* token) {
-    constexpr uint32_t kPlaceShift = 16, kPlaceMask = 0xFF, kSet = 1u << 24;
+    constexpr uint32_t kPlaceShift = 16, kPlaceMask = 0xFF, kNamed = 1u << 24;
     static_assert(kMaxVars <= kPlaceMask + 1);
     completeVars();
     if (Material* page = subRectPage())
         if (IMaterialVar* pageVar = page->FindVarFast(name, token)) return pageVar;
     std::atomic_ref<unsigned int> kept(*token);
     const uint32_t known = kept.load(std::memory_order_relaxed);
-    if (known & kSet) {
-        const size_t place = known >> kPlaceShift & kPlaceMask;
-        if (place < vars_.size() && vars_[place]->m_nameSymbol == static_cast<uint16_t>(known)) return vars_[place].get();
-    }
-    const uint16_t symbol = MaterialDict::varSymbol(name, false);
+    const size_t last = known >> kPlaceShift & kPlaceMask;
+    uint16_t symbol = static_cast<uint16_t>(known);
+    if (!(known & kNamed)) symbol = MaterialDict::varSymbol(name, false);
+    else if (last < vars_.size() && vars_[last]->m_nameSymbol == symbol) return vars_[last].get();
+    if (symbol == kInvalidVarSymbol) return nullptr;
     const size_t place = findSymbol(symbol);
-    if (place == vars_.size()) return nullptr;
-    kept.store(kSet | static_cast<uint32_t>(place) << kPlaceShift | symbol, std::memory_order_relaxed);
-    return vars_[place].get();
+    const bool found = place < vars_.size();
+    if (found || !(known & kNamed)) kept.store(kNamed | static_cast<uint32_t>(found ? place : 0) << kPlaceShift | symbol, std::memory_order_relaxed);
+    return found ? vars_[place].get() : nullptr;
 }
 
 // The modulation goes to the vars, so the shader's initialisation comes first, as in stock (ColorModulate, AlphaModulate 0xD0F0 and

@@ -1,12 +1,12 @@
 // A decoder for the common PNG files: 8 bits per channel, RGB or RGBA, not interlaced. It writes the pixels that
-// resources.dll makes of them with libpng and FreeImage: 32-bit BGRA with the bottom row first, alpha 255 for RGB.
+// resources.dll makes of them with libpng and FreeImage: 32-bit BGRA, alpha 255 for RGB.
 //
 // It takes only files that are correct in every checked respect (chunk order, every CRC, one complete zlib stream of
-// exactly the right length, its Adler sum). For all others Decode returns false and the shipped decoder answers, so
+// exactly the right length, its Adler sum). For all others the decoder fails and the shipped decoder answers, so
 // what a damaged or unusual file does stays the same.
 //
 // The whole stream is unpacked into one buffer with a 64-bit bit reader and wide copies, while a second thread
-// undoes the row filters behind it. The caller must have checked for AVX2.
+// undoes the row filters behind it and others scale the finished rows. The caller must have checked for AVX2.
 #pragma once
 #include <windows.h>
 #include <immintrin.h>
@@ -18,6 +18,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#include "picturescale.h"
+#include "sharedwork.h"
 
 namespace pngfast
 {
@@ -500,64 +503,6 @@ bool UnfilterRow(const uint8_t* row, const uint8_t* above, uint8_t* to, uint32_t
     }
 }
 
-// The filters of all rows and the Adler sum of the unpacked bytes, behind an inflater that is still at work.
-class RowReader
-{
-public:
-    RowReader(const Info& info, const uint8_t* raw, uint8_t* bottomRow, size_t pitch)
-        : info_(info), raw_(raw), bottomRow_(bottomRow), pitch_(pitch), rowSize_(1 + size_t(info.width) * info.channels) {}
-
-    void Ready(size_t bytes) { ready_.store(bytes, std::memory_order_release); }
-    void InflateFailed() { failed_.store(true, std::memory_order_release); }
-
-    // The first of the helper thread and the caller does the work.
-    bool Claim() { return !claimed_.exchange(true); }
-    void Work()
-    {
-        for (uint32_t y = 0; y < info_.height;)
-        {
-            if (failed_.load(std::memory_order_acquire)) break;
-            const uint32_t available = static_cast<uint32_t>(ready_.load(std::memory_order_acquire) / rowSize_);
-            if (available == y) { _mm_pause(); continue; }
-            adler_.Add(raw_ + y * rowSize_, (available - y) * rowSize_);
-            for (; y < available; y++)
-                if (!Row(y)) { good_ = false; y = info_.height; break; }
-        }
-        finished_.store(true, std::memory_order_release);
-    }
-    void Wait() const
-    {
-        for (int spin = 0; !finished_.load(std::memory_order_acquire); spin++)
-            if (spin < 4000) _mm_pause(); else SwitchToThread();
-    }
-    bool Good() const { return good_; }
-    uint32_t Adler() const { return adler_.Value(); }
-
-private:
-    bool Row(uint32_t y)
-    {
-        uint8_t* const to = bottomRow_ + (info_.height - 1 - y) * pitch_;
-        const uint8_t* const above = y ? to + pitch_ : nullptr;
-        const uint8_t* const row = raw_ + y * rowSize_;
-        return info_.channels == 3 ? UnfilterRow<3>(row, above, to, info_.width) : UnfilterRow<4>(row, above, to, info_.width);
-    }
-
-    const Info info_;
-    const uint8_t* const raw_;
-    uint8_t* const bottomRow_;
-    const size_t pitch_, rowSize_;
-    std::atomic<size_t> ready_{ 0 };
-    std::atomic<bool> failed_{ false }, claimed_{ false }, finished_{ false };
-    bool good_ = true;
-    Adler32 adler_;
-};
-
-inline void CALLBACK ReadRowsOnHelper(PTP_CALLBACK_INSTANCE, void* context)
-{
-    const std::unique_ptr<std::shared_ptr<RowReader>> rows(static_cast<std::shared_ptr<RowReader>*>(context));
-    if ((*rows)->Claim()) (*rows)->Work();
-}
-
 // ---- the file ---------------------------------------------------------------------------------
 struct FreeMemory { void operator()(uint8_t* p) const { free(p); } };
 using Buffer = std::unique_ptr<uint8_t[], FreeMemory>;
@@ -626,29 +571,79 @@ inline Buffer JoinImageData(const uint8_t* file, size_t size, size_t& joined)
     return nullptr;
 }
 
-// `bottomRow`: the first of info.height rows of 4 * info.width bytes, `pitch` bytes apart, the picture's bottom row first.
-// False: the shipped decoder has to answer; the rows then hold anything.
-inline bool Decode(const uint8_t* file, size_t size, const Info& info, uint8_t* bottomRow, size_t pitch)
+// ---- the job --------------------------------------------------------------------------------------
+// One step unpacks the stream, one undoes the filters behind it, and the finished rows are scaled behind that.
+class Decoder : public sharedwork::Job
+{
+public:
+    Decoder(const Info& info, Buffer stream, size_t streamSize, Buffer raw, size_t rawSize, std::shared_ptr<picturescale::Enlarger> enlarger)
+        : info_(info), rowSize_(1 + size_t(info.width) * info.channels), stream_(std::move(stream)), raw_(std::move(raw)),
+          enlarger_(std::move(enlarger)), inflater_(std::make_unique<Inflater>(stream_.get(), streamSize, raw_.get(), rawSize)) {}
+
+private:
+    sharedwork::Turn Step() override
+    {
+        const sharedwork::Turn scaled = enlarger_->Step([this](uint32_t, uint32_t to) { return rowsDone_.load(std::memory_order_acquire) >= to; });
+        if (scaled == sharedwork::Turn::Worked) return scaled;
+        if (!unpackTaken_.exchange(true))
+        {
+            if (!inflater_->Run([this](size_t bytes) { unpacked_.store(bytes, std::memory_order_release); })) Fail();
+            return sharedwork::Turn::Worked;
+        }
+        if (!rowsTaken_.exchange(true))
+        {
+            if (!ReadRows()) Fail();
+            return sharedwork::Turn::Worked;
+        }
+        return scaled;
+    }
+
+    bool ReadRows()
+    {
+        Adler32 adler;
+        for (uint32_t y = 0; y < info_.height;)
+        {
+            uint32_t available = 0;
+            if (!WaitUntil([&] { return (available = static_cast<uint32_t>(unpacked_.load(std::memory_order_acquire) / rowSize_)) > y; })) return false;
+            constexpr uint32_t MostAtOnce = 16;                            // so that scaling can follow closely
+            available = (std::min)(available, y + MostAtOnce);
+            adler.Add(raw_.get() + y * rowSize_, (available - y) * rowSize_);
+            for (; y < available; y++) if (!Row(y)) return false;
+            rowsDone_.store(y, std::memory_order_release);
+        }
+        return adler.Value() == inflater_->Adler();
+    }
+    bool Row(uint32_t y) const
+    {
+        uint8_t* const to = enlarger_->Row(y);
+        const uint8_t* const above = y ? enlarger_->Row(y - 1) : nullptr;
+        const uint8_t* const row = raw_.get() + y * rowSize_;
+        return info_.channels == 3 ? UnfilterRow<3>(row, above, to, info_.width) : UnfilterRow<4>(row, above, to, info_.width);
+    }
+
+    const Info info_;
+    const size_t rowSize_;
+    const Buffer stream_, raw_;
+    const std::shared_ptr<picturescale::Enlarger> enlarger_;
+    const std::unique_ptr<Inflater> inflater_;                             // on its own: it is written all the time, and the rest is read by other threads
+    std::atomic<size_t> unpacked_{ 0 };                                    // bytes of raw_
+    std::atomic<uint32_t> rowsDone_{ 0 };
+    std::atomic<bool> unpackTaken_{ false }, rowsTaken_{ false };
+};
+
+// Starts on a picture that ReadInfo has taken; nullptr when the shipped decoder has to answer. The pixels are there when
+// Finish returns true; the caller keeps the enlarger's target until then.
+inline std::shared_ptr<Decoder> Start(const uint8_t* file, size_t size, const Info& info, std::shared_ptr<picturescale::Enlarger> enlarger)
 {
     size_t packed;
-    const Buffer stream = JoinImageData(file, size, packed);
-    if (!stream) return false;
+    Buffer stream = JoinImageData(file, size, packed);
+    if (!stream) return nullptr;
     const size_t rawSize = (1 + size_t(info.width) * info.channels) * info.height;
-    const Buffer raw = Allocate(rawSize + OutputSlack);
-    if (!raw) return false;
-
-    const auto inflater = std::make_unique<Inflater>(stream.get(), packed, raw.get(), rawSize);
-    // The helper gets a share of the reader: when it starts late it only finds that the work is taken.
-    const auto rows = std::make_shared<RowReader>(info, raw.get(), bottomRow, pitch);
-    constexpr size_t WorthAHelper = 256 << 10;
-    if (rawSize >= WorthAHelper)
-    {
-        auto share = std::make_unique<std::shared_ptr<RowReader>>(rows);
-        if (TrySubmitThreadpoolCallback(ReadRowsOnHelper, share.get(), nullptr)) share.release();
-    }
-    const bool unpacked = inflater->Run([&rows](size_t bytes) { rows->Ready(bytes); });
-    if (!unpacked) rows->InflateFailed();
-    if (rows->Claim()) rows->Work(); else rows->Wait();
-    return unpacked && rows->Good() && rows->Adler() == inflater->Adler();
+    Buffer raw = Allocate(rawSize + OutputSlack);
+    if (!raw) return nullptr;
+    auto decoder = std::make_shared<Decoder>(info, std::move(stream), packed, std::move(raw), rawSize, std::move(enlarger));
+    constexpr size_t BytesPerHelper = 256 << 10;
+    sharedwork::Job::Start(decoder, static_cast<uint32_t>(rawSize / BytesPerHelper));
+    return decoder;
 }
 }

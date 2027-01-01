@@ -413,15 +413,27 @@ static void LJ_FASTCALL recff_nyi(jit_State *J, RecordFFData *rd)
 /* Fallback handler for unsupported variants of fast functions. */
 #define recff_nyiu	recff_nyi
 
+/* Emit TMPREF. */
+static TRef recff_tmpref(jit_State *J, TRef tr, int mode)
+{
+  if (!LJ_DUALNUM && tref_isinteger(tr))
+    tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
+  return emitir(IRT(IR_TMPREF, IRT_PGC), tr, mode);
+}
+
 #if LUAJIT_GMOD
 /* gthruster64: whether a call to one of the game's own C functions may be
 ** recorded as its result. iface, base and state as in GmodTypeCheck.
+** A tail call from the trace's base frame ends the trace as before: the return
+** to the frame below cannot be recorded in a root trace (LLEAVE), nor after a
+** call that needs a snapshot. Such a function would end up blacklisted.
 */
 static int rec_gmod_ccall_ok(jit_State *J, void **iface, void *base,
 			     lua_State **state)
 {
   lua_State *L = J->L;
-  return !(J2G(J)->hookmask & (LUA_MASKCALL|LUA_MASKRET)) &&
+  return J->framedepth > 0 &&
+	 !(J2G(J)->hookmask & (LUA_MASKCALL|LUA_MASKRET)) &&
 	 *iface == base && *state == L &&
 	 L->base + J->maxslot + LUA_MINSTACK <= tvref(L->maxstack);
 }
@@ -497,42 +509,194 @@ static int recff_gmod_typecheck(jit_State *J)
   return 1;
 }
 
-/* gthruster64: a call to one of the game's functions that only read something
-** of an object (Entity:IsValid, Entity:GetTable) is recorded as a call to
-** GmodObjectCall.ask, with the guards of a type check. Unlike the type of an
-** argument the answer can change between two runs of the trace, so it is asked
-** for each time (CALLS: neither removed nor combined). An answer other than
-** the recorded truth value, and any object the function itself has to be
-** called for, leaves the trace in front of the call; asking had no effect, so
-** the interpreter makes the call as if nobody had asked.
+/* The value an argument has for GmodObjectCall.ask while the trace is recorded.
+** num: room for a number. 0 if the argument is not what args asks for. */
+static int rec_gmod_argval(jit_State *J, RecordFFData *rd, const GmodObjectCall *oc,
+			   int i, const void **val, double *num)
+{
+  TRef tr = (BCReg)i < J->maxslot ? J->base[i] : 0;
+  *val = NULL;
+  switch (oc->args[i]) {
+  case GMOD_ARG_NONE:
+    return 1;
+  case GMOD_ARG_NUMBER:
+    if (!tref_isnumber(tr)) return 0;
+    *num = numberVnum(&rd->argv[i]);
+    *val = num;
+    return 1;
+  default:
+    if (!tref_isudata(tr)) return 0;
+    *val = uddata(udataV(&rd->argv[i]));
+    if (oc->args[i] == GMOD_ARG_STRUCT) {
+      if (((const uint8_t *)*val)[GMOD_BLOCK_TYPE] != oc->structtype) return 0;
+      *val = *(const void *const *)*val;
+    }
+    return *val != NULL;
+  }
+}
+
+/* The same in the trace, with the guards that it still is that. No compiled
+** code writes a userdata's type or where its value is, so these two may be
+** loaded once. */
+static TRef rec_gmod_arg(jit_State *J, const GmodObjectCall *oc, int i)
+{
+  TRef tr = J->base[i], trt;
+  switch (oc->args[i]) {
+  case GMOD_ARG_NONE:
+    return lj_ir_kint(J, 0);
+  case GMOD_ARG_NUMBER:
+    return recff_tmpref(J, tr, IRTMPREF_IN1);
+  case GMOD_ARG_OBJECT:
+    return emitir(IRT(IR_ADD, IRT_PTR), tr, lj_ir_kintp(J, sizeof(GCudata)));
+  default:
+    trt = emitir(IRT(IR_ADD, IRT_PTR), tr,
+		 lj_ir_kintp(J, sizeof(GCudata) + GMOD_BLOCK_TYPE));
+    trt = emitir(IRT(IR_XLOAD, IRT_U8), trt, 0);
+    emitir(IRTGI(IR_EQ), trt, lj_ir_kint(J, oc->structtype));
+    tr = emitir(IRT(IR_ADD, IRT_PTR), tr, lj_ir_kintp(J, sizeof(GCudata)));
+    tr = emitir(IRT(IR_XLOAD, IRT_PTR), tr, 0);
+    emitir(IRTG(IR_NE, IRT_PTR), tr, lj_ir_kkptr(J, NULL));
+    return tr;
+  }
+}
+
+/* __index of a structure (Vector: client.dll 1510E0). The shipped function
+** looks the key up in the metatable first, with a lookup that runs the
+** metamethods of the metatable's own metatable, and only without a value there
+** looks at the structure's type and at the key's first letter. Only string keys
+** and a metatable without one of its own are recorded.
+*/
+static int recff_gmod_structindex(jit_State *J, RecordFFData *rd,
+				  const GmodObjectCall *oc)
+{
+  TRef tr = J->base[0], key;
+  const void *val;
+  GCtab *mt;
+  GCstr *str;
+  cTValue *mo;
+  RecordIndex ix;
+  uint32_t axis = 0;
+  if (J->maxslot < 2 || !tref_isudata(tr) || !tref_isstr(J->base[1])) return 0;
+  key = J->base[1];
+  str = strV(&rd->argv[1]);
+  mt = tabref(udataV(&rd->argv[0])->metatable);
+  if (!mt || tabref(mt->metatable)) return 0;
+  mo = lj_tab_getstr(mt, str);
+  if (!mo || tvisnil(mo)) {
+    axis = (uint32_t)(uint8_t)(strdata(str)[0] | 0x20) - 'x';
+    if (axis > 2 || !rec_gmod_argval(J, rd, oc, 0, &val, NULL)) return 0;
+  }
+  rec_gmod_ccall_guards(J, oc->iface, oc->base, oc->state);
+  ix.tab = emitir(IRT(IR_FLOAD, IRT_TAB), tr, IRFL_UDATA_META);
+  emitir(IRTG(IR_NE, IRT_TAB), ix.tab, lj_ir_knull(J, IRT_TAB));
+  emitir(IRTG(IR_EQ, IRT_TAB),
+	 emitir(IRT(IR_FLOAD, IRT_TAB), ix.tab, IRFL_TAB_META),
+	 lj_ir_knull(J, IRT_TAB));
+  settabV(J->L, &ix.tabv, mt);
+  setstrV(J->L, &ix.keyv, str);
+  ix.key = key;
+  ix.val = 0;
+  ix.idxchain = 0;
+  tr = lj_record_idx(J, &ix);
+  if (tref_isnil(tr)) {
+    if (!tref_isk(key))
+      emitir(IRTG(IR_EQ, IRT_STR), key, lj_ir_kstr(J, str));
+    tr = rec_gmod_arg(J, oc, 0);
+    tr = emitir(IRT(IR_ADD, IRT_PTR), tr, lj_ir_kintp(J, axis*sizeof(float)));
+    tr = emitir(IRT(IR_XLOAD, IRT_FLOAT), tr, IRXLOAD_VOLATILE);
+    tr = emitir(IRTN(IR_CONV), tr, (IRT_NUM<<IRCONV_DSH)|IRT_FLOAT);
+    /* lua_pushnumber makes another NaN of a NaN: leave that to it. */
+    emitir(IRTG(IR_EQ, IRT_NUM), tr, tr);
+  }
+  J->base[0] = tr;
+  return 1;
+}
+
+/* gthruster64: a call to one of the game's functions that only return something
+** of an object (Entity:GetPos, Vector:DistToSqr, see lj_gmodapi.h) is recorded
+** as a call to GmodObjectCall.ask, with the guards of a type check. Unlike the
+** type of an argument the answer can change between two runs of the trace, so it
+** is asked for each time: none of these calls is combined with another or moved
+** out of a loop. An answer other than the recorded truth value, and any object
+** the function itself has to be called for, leaves the trace in front of the
+** call; the interpreter makes the call as if nobody had asked.
+**
+** Strings and userdata are allocated like the tables of a trace: the GC steps
+** for them are done where the trace checks the GC (IR_CALLA).
 */
 static int recff_gmod_objectcall(jit_State *J, RecordFFData *rd)
 {
-  lua_State *L = J->L;
   GmodObjectCall oc;
-  TRef tr = J->base[0], trask;
-  GCudata *ud;
+  GmodStruct s;
+  const void *a, *b;
+  double num[2];
+  TRef tr, tra, trb, trask;
   int is = 0;
-  if (!gmod_objectcall || !tref_isudata(tr) ||
-      !gmod_objectcall(L, J->fn->c.f, &oc) ||
+  if (!gmod_objectcall || !gmod_objectcall(J->L, J->fn->c.f, &oc) ||
       !rec_gmod_ccall_ok(J, oc.iface, oc.base, oc.state))
     return 0;
-  ud = udataV(&rd->argv[0]);
-  if (oc.result == LUA_TTABLE ? !lj_gmod_objtab(L, ud, (void *)oc.ask) :
-				(is = lj_gmod_objtest(ud, (void *)oc.ask)) < 0)
+  if (oc.kind == GMOD_OC_INDEX) {
+    if (!recff_gmod_structindex(J, rd, &oc)) return 0;
+    GMOD_JIT_EVENT(J, GMOD_JE_OBJECTCALL, oc.kind, 0);
+    return 1;
+  }
+  if (!rec_gmod_argval(J, rd, &oc, 0, &a, &num[0]) ||
+      !rec_gmod_argval(J, rd, &oc, 1, &b, &num[1]))
     return 0;
+  /* Nothing to record if the function has to be called this time. */
+  switch (oc.kind) {
+  case GMOD_OC_BOOLEAN:
+    if ((is = lj_gmod_objint(a, b, (void *)oc.ask)) < 0) return 0;
+    break;
+  case GMOD_OC_TABLE:
+    if (!lj_gmod_objtab(J->L, a, b, (void *)oc.ask)) return 0;
+    break;
+  case GMOD_OC_INTEGER:
+    if (lj_gmod_objint(a, b, (void *)oc.ask) == GMOD_ASK_SHIPPED) return 0;
+    break;
+  case GMOD_OC_STRING:
+    if (!((GmodAskString)oc.ask)(a, b)) return 0;
+    break;
+  case GMOD_OC_STRUCT:
+    if (!((GmodAskStruct)oc.ask)(&s, a, b)) return 0;
+    break;
+  default: break;
+  }
   rec_gmod_ccall_guards(J, oc.iface, oc.base, oc.state);
+  tra = rec_gmod_arg(J, &oc, 0);
+  trb = rec_gmod_arg(J, &oc, 1);
   trask = lj_ir_kptr(J, (void *)oc.ask);
-  if (oc.result == LUA_TTABLE) {
-    tr = lj_ir_call(J, IRCALL_lj_gmod_objtab, tr, trask);
-    /* A compare with KNULL would be folded away. */
-    emitir(IRTG(IR_NE, IRT_PGC), tr, lj_ir_kkptr(J, NULL));
-  } else {
-    tr = lj_ir_call(J, IRCALL_lj_gmod_objtest, tr, trask);
+  switch (oc.kind) {
+  case GMOD_OC_CONST:
+    tr = oc.value ? TREF_TRUE : TREF_FALSE;
+    break;
+  case GMOD_OC_BOOLEAN:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objint, tra, trb, trask);
     emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, is));
     tr = is ? TREF_TRUE : TREF_FALSE;
+    break;
+  case GMOD_OC_INTEGER:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objint, tra, trb, trask);
+    emitir(IRTGI(IR_NE), tr, lj_ir_kint(J, GMOD_ASK_SHIPPED));
+    break;
+  case GMOD_OC_NUMBER:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objnum, tra, trb, trask);
+    break;
+  case GMOD_OC_TABLE:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objtab, tra, trb, trask);
+    break;
+  case GMOD_OC_STRING:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objstr, tra, trb, trask);
+    break;
+  default:
+    tr = lj_ir_call(J, IRCALL_lj_gmod_objnew, tra, trb, trask,
+		    lj_ir_kfunc(J, J->fn));
+    J->needsnap = 1;  /* No exit may make it twice: a __gc could tell. */
+    break;
   }
-  GMOD_JIT_EVENT(J, GMOD_JE_OBJECTCALL, oc.result, is);
+  if (tref_isgcv(tr))  /* A compare with KNULL would be folded away. */
+    emitir(IRTG(IR_NE, IRT_PGC), tr, lj_ir_kkptr(J, NULL));
+  GMOD_JIT_EVENT(J, GMOD_JE_OBJECTCALL, oc.kind, is);
   J->base[0] = tr;
   return 1;
 }
@@ -554,14 +718,6 @@ static TRef recff_bufhdr(jit_State *J)
 {
   return emitir(IRT(IR_BUFHDR, IRT_PGC),
 		lj_ir_kptr(J, &J2G(J)->tmpbuf), IRBUFHDR_RESET);
-}
-
-/* Emit TMPREF. */
-static TRef recff_tmpref(jit_State *J, TRef tr, int mode)
-{
-  if (!LJ_DUALNUM && tref_isinteger(tr))
-    tr = emitir(IRTN(IR_CONV), tr, IRCONV_NUM_INT);
-  return emitir(IRT(IR_TMPREF, IRT_PGC), tr, mode);
 }
 
 /* -- Base library fast functions ----------------------------------------- */

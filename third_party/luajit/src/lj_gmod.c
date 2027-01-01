@@ -11,6 +11,7 @@
 #include "lj_obj.h"
 #include "lj_gmod.h"
 #include "lj_gc.h"
+#include "lj_str.h"
 #include "lj_tab.h"
 #include "lj_jit.h"
 #include "lj_udata.h"
@@ -547,17 +548,60 @@ LUA_API void gmod_set_objectcall(GmodObjectCallFn fn)
   gmod_objectcall = fn;
 }
 
-int32_t lj_gmod_objtest(GCudata *ud, void *ask)
+int32_t lj_gmod_objint(const void *a, const void *b, void *ask)
 {
-  return ((GmodObjectAsk)ask)(uddata(ud));
+  return ((GmodAskInt)ask)(a, b);
 }
 
-/* The table under the registry reference ask answers with, NULL if none. */
-GCtab *lj_gmod_objtab(lua_State *L, GCudata *ud, void *ask)
+/* The table under a registry reference, NULL if there is none. */
+static GCtab *obj_reftab(lua_State *L, int ref)
 {
-  int ref = ((GmodObjectAsk)ask)(uddata(ud));
   cTValue *tv = ref < 0 ? NULL : lj_tab_getint(tabV(registry(L)), ref);
   return tv && tvistab(tv) ? tabV(tv) : NULL;
+}
+
+GCtab *lj_gmod_objtab(lua_State *L, const void *a, const void *b, void *ask)
+{
+  return obj_reftab(L, ((GmodAskInt)ask)(a, b));
+}
+
+/* As lua_pushstring. The trace does its GC steps itself. */
+GCstr *lj_gmod_objstr(lua_State *L, const void *a, const void *b, void *ask)
+{
+  const char *str = ((GmodAskString)ask)(a, b);
+  return str ? lj_str_newz(L, str) : NULL;
+}
+
+/* As lua_pushnumber. */
+double lj_gmod_objnum(const void *a, const void *b, void *ask)
+{
+  TValue tv;
+  setnumV(&tv, ((GmodAskNumber)ask)(a, b));
+  if (LJ_UNLIKELY(tvisnan(&tv)))
+    setnanV(&tv);  /* Canonicalize injected NaNs. */
+  return numV(&tv);
+}
+
+/* As lua_newuserdata, called by the C function fn, and lua_setmetatable. NULL
+** if the function has to be called; nothing has been allocated then. */
+GCudata *lj_gmod_objnew(lua_State *L, const void *a, const void *b, void *ask,
+			GCfunc *fn)
+{
+  GmodStruct s;
+  GCtab *mt;
+  GCudata *ud;
+  char *block;
+  if (!((GmodAskStruct)ask)(&s, a, b) || !(mt = obj_reftab(L, s.metatable)))
+    return NULL;
+  ud = lj_udata_new(L, GMOD_BLOCK_SIZE, tabref(fn->c.env));
+  block = (char *)uddata(ud);
+  *(void **)block = block + GMOD_BLOCK_STRUCT;
+  *(uint8_t *)(block + GMOD_BLOCK_TYPE) = (uint8_t)s.type;
+  memcpy(block + GMOD_BLOCK_STRUCT, s.value, sizeof(s.value));
+  setgcref(ud->metatable, obj2gco(mt));
+  lj_gc_objbarrier(L, ud, mt);
+  gmod_udata_setmt(L, ud);
+  return ud;
 }
 
 LUA_API void gmod_jitstate(lua_State *L, GmodJitState *s)

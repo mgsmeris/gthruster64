@@ -56,18 +56,25 @@ inline void Store(unsigned char* p, __m256d sum)                           // (i
     memcpy(p, &v, 4);
 }
 
-// Rows y0..y1 of the target; four at a time, because each sum has to wait for the one before it.
-inline void Rows(const unsigned char* src, size_t sp, unsigned char* dst, size_t dp, const Table& t, uint32_t y0, uint32_t y1)
+// One target pixel from the pixels `step` bytes apart that its weights name, the first of them at `p`.
+inline void OnePixel(const unsigned char* p, ptrdiff_t step, const Weights& l, unsigned char* to)
 {
-    uint32_t y = y0;
-    for (; y + 4 <= y1; y += 4)
+    __m256d a = _mm256_setzero_pd();
+    for (uint32_t i = 0, n = l.end - l.first; i < n; i++, p += step) a = _mm256_add_pd(a, _mm256_mul_pd(Load(p), _mm256_broadcast_sd(l.w + i)));
+    Store(to, a);
+}
+
+// `count` rows, each scaled to t.count pixels; four at a time, because each sum has to wait for the one before it.
+inline void Rows(const unsigned char* src, ptrdiff_t sp, unsigned char* dst, ptrdiff_t dp, const Table& t, uint32_t count)
+{
+    uint32_t y = 0;
+    for (; y + 4 <= count; y += 4, src += sp * 4, dst += dp * 4)
     {
-        const unsigned char* s = src + y * sp;
-        unsigned char* d = dst + y * dp;
         for (uint32_t x = 0; x < t.count; x++)
         {
             const Weights& l = t.line[x];
-            const unsigned char* p = s + size_t(l.first) * 4;
+            const unsigned char* p = src + size_t(l.first) * 4;
+            unsigned char* const d = dst + size_t(x) * 4;
             __m256d a = _mm256_setzero_pd(), b = a, c = a, e = a;
             for (uint32_t i = 0, n = l.end - l.first; i < n; i++, p += 4)
             {
@@ -77,46 +84,80 @@ inline void Rows(const unsigned char* src, size_t sp, unsigned char* dst, size_t
                 c = _mm256_add_pd(c, _mm256_mul_pd(Load(p + sp * 2), w));
                 e = _mm256_add_pd(e, _mm256_mul_pd(Load(p + sp * 3), w));
             }
-            Store(d + x * 4, a); Store(d + dp + x * 4, b); Store(d + dp * 2 + x * 4, c); Store(d + dp * 3 + x * 4, e);
+            Store(d, a); Store(d + dp, b); Store(d + dp * 2, c); Store(d + dp * 3, e);
         }
     }
-    for (; y < y1; y++)
-        for (uint32_t x = 0; x < t.count; x++)
-        {
-            const Weights& l = t.line[x];
-            const unsigned char* p = src + y * sp + size_t(l.first) * 4;
-            __m256d a = _mm256_setzero_pd();
-            for (uint32_t i = 0, n = l.end - l.first; i < n; i++, p += 4) a = _mm256_add_pd(a, _mm256_mul_pd(Load(p), _mm256_broadcast_sd(l.w + i)));
-            Store(dst + y * dp + x * 4, a);
-        }
+    for (; y < count; y++, src += sp, dst += dp)
+        for (uint32_t x = 0; x < t.count; x++) OnePixel(src + size_t(t.line[x].first) * 4, 4, t.line[x], dst + size_t(x) * 4);
     _mm256_zeroupper();
 }
 
-// Rows y0..y1 of the target: source row after source row into sums for 64 pixels at a time,
-// so memory is read along the rows.
-inline void Columns(const unsigned char* src, size_t sp, unsigned char* dst, size_t dp, const Table& t, uint32_t width, uint32_t y0, uint32_t y1)
+// Rows y0..y1 of the target, the first of them at `dst`: source row after source row into sums for 64 pixels at a time,
+// so memory is read along the rows. `src` is the picture's row `srcRow`.
+inline void Columns(const unsigned char* src, uint32_t srcRow, ptrdiff_t sp, unsigned char* dst, ptrdiff_t dp, const Table& t, uint32_t width, uint32_t y0, uint32_t y1)
 {
     constexpr uint32_t Block = 64;
     alignas(32) double sum[Block * 4];
-    for (uint32_t y = y0; y < y1; y++)
+    for (uint32_t y = y0; y < y1; y++, dst += dp)
     {
         const Weights& l = t.line[y];
         for (uint32_t x = 0; x < width; x += Block)
         {
             const uint32_t n = (std::min)(Block, width - x);
             for (uint32_t k = 0; k < n; k++) _mm256_store_pd(sum + k * 4, _mm256_setzero_pd());
-            const unsigned char* p = src + size_t(l.first) * sp + size_t(x) * 4;
+            const unsigned char* p = src + static_cast<ptrdiff_t>(l.first - srcRow) * sp + size_t(x) * 4;
             for (uint32_t i = 0, rows = l.end - l.first; i < rows; i++, p += sp)
             {
                 const __m256d w = _mm256_broadcast_sd(l.w + i);
                 for (uint32_t k = 0; k < n; k++) _mm256_store_pd(sum + k * 4, _mm256_add_pd(_mm256_load_pd(sum + k * 4), _mm256_mul_pd(Load(p + k * 4), w)));
             }
-            unsigned char* d = dst + y * dp + size_t(x) * 4;
+            unsigned char* d = dst + size_t(x) * 4;
             for (uint32_t k = 0; k < n; k++) Store(d + k * 4, _mm256_load_pd(sum + k * 4));
         }
     }
     _mm256_zeroupper();
 }
+
+// The weights of one scaling along one axis, as the game's own code makes them. Empty when that fails.
+class WeightTable
+{
+public:
+    WeightTable() = default;
+    WeightTable(unsigned char* module, void* filter, uint32_t target, uint32_t source) : module_(module)
+    {
+        reinterpret_cast<TableFn>(module + RvaTable)(&table_, filter, target, source);
+        for (uint32_t i = 0; i < table_.count; i++)
+        {
+            valid_ &= table_.line[i].end >= table_.line[i].first && table_.line[i].end <= source;
+            used_ += table_.line[i].end - table_.line[i].first;
+        }
+    }
+    WeightTable(WeightTable&& o) noexcept { Swap(o); }
+    WeightTable& operator=(WeightTable&& o) noexcept { Swap(o); return *this; }
+    ~WeightTable()
+    {
+        if (!module_) return;
+        const auto release = reinterpret_cast<void (*)(void*)>(module_ + RvaFree);
+        for (uint32_t i = 0; i < table_.count; i++) release(const_cast<double*>(table_.line[i].w));
+        release(table_.line);
+    }
+    explicit operator bool() const { return module_ && valid_; }
+    const Table& Get() const { return table_; }
+    uint64_t Used() const { return used_; }                                // weights of all target pixels together
+
+private:
+    void Swap(WeightTable& o)
+    {
+        std::swap(module_, o.module_);
+        std::swap(table_, o.table_);
+        std::swap(used_, o.used_);
+        std::swap(valid_, o.valid_);
+    }
+    unsigned char* module_ = nullptr;
+    Table table_ = {};
+    uint64_t used_ = 0;
+    bool valid_ = true;
+};
 
 // False: not a picture for this code; nothing was written.
 inline bool Pass(void* engine, void* src, uint32_t size, uint32_t source, uint32_t left, int top, void* dst, uint32_t target, bool columns)
@@ -127,27 +168,20 @@ inline bool Pass(void* engine, void* src, uint32_t size, uint32_t source, uint32
     unsigned char* from = bits(src);
     unsigned char* to = bits(dst);
     if (!from || !to) return false;
-    Table t;
-    reinterpret_cast<TableFn>(g_base + RvaTable)(&t, static_cast<void**>(engine)[1], target, source);
-    uint64_t used = 0;
-    bool ok = true;
-    for (uint32_t i = 0; i < t.count; i++) { ok &= t.line[i].end >= t.line[i].first && t.line[i].end <= source; used += t.line[i].end - t.line[i].first; }
-    if (ok)
-    {
-        const size_t sp = u32(RvaPitch, src), dp = u32(RvaPitch, dst);
-        const unsigned char* const first = from + static_cast<size_t>(top) * sp + size_t(left) * 4;
-        const uint32_t total = columns ? target : size;
-        const uint64_t work = used * size;                                 // pixels times weights: about 1 ns each on one thread
-        const uint32_t helpers = static_cast<uint32_t>((std::min)(uint64_t(parallelfor::MaxHelpers()), work / 50000));
-        const uint32_t step = (std::max)(4u, (total / ((helpers + 1) * 8) + 3) & ~3u);
-        parallelfor::Run(total, step, helpers, [&](uint32_t y0, uint32_t y1) {
-            if (columns) Columns(first, sp, to, dp, t, size, y0, y1); else Rows(first, sp, to, dp, t, y0, y1);
-        });
-    }
-    auto release = reinterpret_cast<void (*)(void*)>(g_base + RvaFree);
-    for (uint32_t i = 0; i < t.count; i++) release(const_cast<double*>(t.line[i].w));
-    release(t.line);
-    return ok;
+    const WeightTable weights(g_base, static_cast<void**>(engine)[1], target, source);
+    if (!weights) return false;
+    const Table& t = weights.Get();
+    const ptrdiff_t sp = u32(RvaPitch, src), dp = u32(RvaPitch, dst);
+    const unsigned char* const first = from + top * sp + size_t(left) * 4;
+    const uint32_t total = columns ? target : size;
+    const uint64_t work = weights.Used() * size;                           // pixels times weights: about 1 ns each on one thread
+    const uint32_t helpers = static_cast<uint32_t>((std::min)(uint64_t(parallelfor::MaxHelpers()), work / 50000));
+    const uint32_t step = (std::max)(4u, (total / ((helpers + 1) * 8) + 3) & ~3u);
+    parallelfor::Run(total, step, helpers, [&](uint32_t y0, uint32_t y1) {
+        if (columns) Columns(first, 0, sp, to + y0 * dp, dp, t, size, y0, y1);
+        else Rows(first + y0 * sp, sp, to + y0 * dp, dp, t, y1 - y0);
+    });
+    return true;
 }
 
 inline uint64_t Ticks() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return static_cast<uint64_t>(q.QuadPart); }

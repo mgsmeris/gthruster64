@@ -6,7 +6,8 @@
 // so each one comes out with the same bits, as do the comparisons with a NaN. On a bumped surface the engine takes the
 // direction to the light from the start of the texel's row, so what follows from it is worked out once per row, not per texel.
 //
-// On the calling thread, not on workers: a block costs a few microseconds, less than waking a worker for it.
+// The sums go to whichever blocks the caller names: the engine's own here, a surface's own in lightmapteam.h, which makes many
+// surfaces at once on several threads.
 #pragma once
 #include "detour.h"
 #include "lightmarks.h"
@@ -50,7 +51,15 @@ inline char* g_engine;
 inline AddLightFn* g_shippedAddLight;
 inline AddBumpedLightFn* g_shippedAddBumpedLight;
 
-inline float* Block(int image) { return reinterpret_cast<float*>(g_engine + RvaBlocks + image * BlockBytes); }
+// Where the numbers of a surface go: its plain image and, behind it, the three bump images. Four floats to a texel.
+struct Blocks
+{
+    float* plain;
+    size_t apart;       // floats from one image to the next
+
+    float* Image(int image) const { return plain + static_cast<size_t>(image) * apart; }
+};
+inline Blocks EngineBlocks() { return { reinterpret_cast<float*>(g_engine + RvaBlocks), BlockBytes / sizeof(float) }; }
 
 // A dot product added up as the engine does: y, x, z.
 inline float Dot(const float* a, const float* b) { return a[1] * b[1] + a[0] * b[0] + a[2] * b[2]; }
@@ -177,15 +186,15 @@ void ForReachedTexels(const Falloff& falloff, int rowStart, int width, Visit&& v
     }
 }
 
-// The engine's function at E3480.
-inline void AddStyleRewritten(const uint8_t* samples, int texels, float scale)
+// The samples of one style for the first `images` images.
+inline void AddStyleTo(const Blocks& blocks, int images, const uint8_t* samples, int texels, float scale)
 {
     const float* const exponents = &At<float>(g_engine, RvaExponents);
     const __m128 brightness = _mm_set1_ps(scale);
     const __m128i zero = _mm_setzero_si128();
-    for (int image = 0; image < Images; image++)
+    for (int image = 0; image < images; image++)
     {
-        float* texel = Block(image);
+        float* texel = blocks.Image(image);
         for (int i = 0; i < texels; i++, samples += 4, texel += 4)
         {
             int packed;
@@ -197,19 +206,21 @@ inline void AddStyleRewritten(const uint8_t* samples, int texels, float scale)
     }
 }
 
-// The engine's function at E3910. false: the light is a spot light that points away from the surface.
-inline bool AddLightRewritten(const char* light, const char* surface, const float* origin, float distanceSquared, float radiusSquared)
+// The engine's function at E3480.
+inline void AddStyleRewritten(const uint8_t* samples, int texels, float scale) { AddStyleTo(EngineBlocks(), Images, samples, texels, scale); }
+
+// false: the light is a spot light that points away from the surface.
+inline bool AddLightTo(const Blocks& blocks, const Lightmap& map, const char* light, const char* surface, const float* origin, float distanceSquared,
+                       float radiusSquared)
 {
     const float outerAngle = At<float>(light, LightOuterAngle);
     const float* const normal = At<const float*>(surface, lightmarks::surface::Plane);
     const bool spot = (outerAngle < 0.0f || outerAngle > 0.0f) && !(outerAngle >= HalfTurn);
     if (spot && Dot(&At<float>(light, LightDirection), normal) >= 0.0f) return false;
-    const Lightmap map(surface);
-    if (!map.texinfo) return g_shippedAddLight(light, surface, origin, distanceSquared, radiusSquared);
 
     Falloff falloff(light, map, origin, distanceSquared, radiusSquared);
     const __m128 colour = ColourOf(light);
-    float* const block = Block(0);
+    float* const block = blocks.Image(0);
     for (int row = 0; row < map.height; row++)
     {
         if (!falloff.StartRow(row)) continue;
@@ -217,6 +228,14 @@ inline bool AddLightRewritten(const char* light, const char* surface, const floa
                          [&](int texel, int reached, __m128 amount) { AddToTexels(block + texel * 4, reached, colour, amount); });
     }
     return true;
+}
+
+// The engine's function at E3910.
+inline bool AddLightRewritten(const char* light, const char* surface, const float* origin, float distanceSquared, float radiusSquared)
+{
+    const Lightmap map(surface);
+    if (!map.texinfo) return g_shippedAddLight(light, surface, origin, distanceSquared, radiusSquared);
+    return AddLightTo(EngineBlocks(), map, light, surface, origin, distanceSquared, radiusSquared);
 }
 
 // What a bumped surface's texels get of the light that falls on their row: the part along the surface's normal, and that of
@@ -240,16 +259,9 @@ struct RowShares
     }
 };
 
-// The engine's function at E4020.
-inline void AddBumpedLightRewritten(const char* light, const char* surface, const float* origin, float distanceSquared, float radiusSquared, const float* bumps,
-                                    const float* blockStart)
+inline void AddBumpedLightTo(const Blocks& blocks, const Lightmap& map, const char* light, const char* surface, const float* origin, float distanceSquared,
+                             float radiusSquared, const float* bumps, const float* blockStart)
 {
-    const Lightmap map(surface);
-    if (!map.texinfo)
-    {
-        g_shippedAddBumpedLight(light, surface, origin, distanceSquared, radiusSquared, bumps, blockStart);
-        return;
-    }
     // A spot light with a direction of length 1 shines along it everywhere.
     const float outerAngle = At<float>(light, LightOuterAngle);
     const float* const direction = &At<float>(light, LightDirection);
@@ -276,12 +288,21 @@ inline void AddBumpedLightRewritten(const char* light, const char* surface, cons
         const RowShares shares = sharesOf(row);
         ForReachedTexels(falloff, row * map.width, map.width, [&](int texel, int reached, __m128 amount)
         {
-            AddToTexels(Block(0) + texel * 4, reached, colour, amount);
+            AddToTexels(blocks.Image(0) + texel * 4, reached, colour, amount);
             const __m128 onSurface = _mm_mul_ps(amount, shares.normal);
             for (int i = 0; i < BumpImages; i++)
-                if (shares.lit[i]) AddToTexels(Block(1 + i) + texel * 4, reached, colour, _mm_mul_ps(shares.bump[i], onSurface));
+                if (shares.lit[i]) AddToTexels(blocks.Image(1 + i) + texel * 4, reached, colour, _mm_mul_ps(shares.bump[i], onSurface));
         });
     }
+}
+
+// The engine's function at E4020.
+inline void AddBumpedLightRewritten(const char* light, const char* surface, const float* origin, float distanceSquared, float radiusSquared, const float* bumps,
+                                    const float* blockStart)
+{
+    const Lightmap map(surface);
+    if (map.texinfo) AddBumpedLightTo(EngineBlocks(), map, light, surface, origin, distanceSquared, radiusSquared, bumps, blockStart);
+    else g_shippedAddBumpedLight(light, surface, origin, distanceSquared, radiusSquared, bumps, blockStart);
 }
 
 inline enginepatch::Detour g_lightPatch, g_bumpedLightPatch;

@@ -969,6 +969,7 @@ void QueuedRenderContext::DestroyStaticMesh(IMesh* mesh) {
         sync([mesh](RenderContext& context) { context.destroyStaticMeshRecorded(mesh); });
         return;
     }
+    if (lastStaticMesh_ == mesh) lastStaticMesh_ = nullptr;
     queue_.recording().append<MeshCommand>(&runDestroyStatic)->mesh = ours;
     queue_.recording().retain(ours, &deleteMesh);
 }
@@ -1068,10 +1069,18 @@ void QueuedRenderContext::tallyDynamic(bool again, int indices, size_t vertexByt
     t.since = now;
 }
 
+bool QueuedRenderContext::isStaticMesh(const IMesh* mesh) const {
+    if (!mesh) return false;
+    if (mesh == lastStaticMesh_) return true;
+    if (staticMeshes_.count(reinterpret_cast<QueuedMesh*>(const_cast<IMesh*>(mesh))) == 0) return false;
+    lastStaticMesh_ = mesh;
+    return true;
+}
+
 bool QueuedRenderContext::drawsWorldSurfaces(const QueuedMesh& mesh) const {
     if (mesh.primitive() != MATERIAL_TRIANGLES || !mesh.vertexOverride()) return false;
     if (flashlightMode_ || depthOverridden_ || scissorEnabled_ || numBones_ != 0 || !recordsSceneView() || !modelMatrixIsIdentity()) return false;
-    return staticMeshes_.count(reinterpret_cast<QueuedMesh*>(mesh.vertexOverride())) != 0;
+    return isStaticMesh(mesh.vertexOverride());
 }
 
 // The engine draws the world's surfaces as triangle lists it writes each view over the vertices of static meshes. An additive
@@ -1082,7 +1091,7 @@ void QueuedRenderContext::offerWorldTriangles(QueuedMesh& mesh, int firstIndex, 
     const QueuedMesh* indexMesh = &mesh;
     if (IMesh* override = mesh.indexOverride()) {
         indexMesh = reinterpret_cast<const QueuedMesh*>(override);
-        if (staticMeshes_.count(reinterpret_cast<QueuedMesh*>(override)) == 0) return;
+        if (!isStaticMesh(override)) return;
     }
     if (firstIndex < 0) {
         firstIndex = 0;
@@ -1139,7 +1148,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
         if (!ownVertices || high < mesh.pendingVertices()) {
             if (vertexOverride) {
                 auto* ours = reinterpret_cast<QueuedMesh*>(vertexOverride);
-                if (staticMeshes_.count(ours)) command->vertexOverride = ours;
+                if (isStaticMesh(ours)) command->vertexOverride = ours;
                 else draw.vertexOverride = vertexOverride;
             } else if (ownVertices) {
                 mesh.writeKept();
@@ -1165,7 +1174,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
 
     if (IMesh* override = mesh.vertexOverride()) {
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
-        if (staticMeshes_.count(ours)) command->vertexOverride = ours;
+        if (isStaticMesh(ours)) command->vertexOverride = ours;
         else draw.vertexOverride = override;
     } else if (mesh.pendingVertices() > 0) {
         mesh.keepVertices(buffer, serial);
@@ -1184,7 +1193,7 @@ void QueuedRenderContext::drawDynamic(QueuedMesh& mesh, int firstIndex, int inde
     }
     if (IMesh* override = mesh.indexOverride()) {
         auto* ours = reinterpret_cast<QueuedMesh*>(override);
-        if (staticMeshes_.count(ours)) command->indexOverride = ours;
+        if (isStaticMesh(ours)) command->indexOverride = ours;
         else draw.indexOverride = override;
     } else if (mesh.pendingIndices() > 0) {
         mesh.keepIndices(buffer, serial);
@@ -1210,8 +1219,8 @@ void QueuedRenderContext::recordPrimitive(QueuedMesh& mesh, MaterialPrimitiveTyp
 
 void QueuedRenderContext::recordColorMesh(QueuedMesh& mesh, IMesh* colorMesh, int vertexOffset) {
     auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);
-    auto* ours = reinterpret_cast<QueuedMesh*>(colorMesh);
-    *command = {&mesh, staticMeshes_.count(ours) ? ours : nullptr, staticMeshes_.count(ours) ? nullptr : colorMesh, vertexOffset, false};
+    const bool ours = isStaticMesh(colorMesh);
+    *command = {&mesh, ours ? reinterpret_cast<QueuedMesh*>(colorMesh) : nullptr, ours ? nullptr : colorMesh, vertexOffset, false};
 }
 
 void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int vertexOffset) {
@@ -1224,8 +1233,8 @@ void QueuedRenderContext::recordFlexMesh(QueuedMesh& mesh, IMesh* flexMesh, int 
         return;
     }
     auto* command = queue_.recording().append<SideMeshCommand>(&runSideMesh);
-    auto* ours = reinterpret_cast<QueuedMesh*>(flexMesh);
-    *command = {&mesh, staticMeshes_.count(ours) ? ours : nullptr, staticMeshes_.count(ours) ? nullptr : flexMesh, vertexOffset, true};
+    const bool ours = isStaticMesh(flexMesh);
+    *command = {&mesh, ours ? reinterpret_cast<QueuedMesh*>(flexMesh) : nullptr, ours ? nullptr : flexMesh, vertexOffset, true};
 }
 
 void QueuedRenderContext::recordUpload(QueuedMesh& mesh, int firstVertex, int vertexCount, int firstIndex, int indexCount, bool modify) {

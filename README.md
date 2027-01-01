@@ -228,11 +228,12 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 |---|---|:---:|---|
 | LuaJIT 2.1 | Runs Lua scripts on a newer LuaJIT | On | `lua_vm` |
 | Faster ents.GetAll and traces | Builds their result tables directly | On | `ents_getall`, `trace_results` |
+| Faster entity searches † | `ents.FindByClass` and `Entity:GetClass` wait less for memory | On | `ents_find` |
 | Lighter script calls † | Polygons, traces and entity fields read in fewer steps | On | `lua_c_calls` |
 | Larger Lua compiler limits | More scripts stay compiled at once | On | `jit_limits`, `gc_udata_move` |
 | Type checks in compiled code † | Compiled Lua answers `isstring`, `istable` and three more itself; file only | Off | `jit_type_checks` |
 | Calls with many targets † | `hook.Call` with many hooks is compiled once for all of them; file only | Off | `jit_many_targets` |
-| Entity checks in compiled code † | Compiled Lua reads `IsValid` and the entity table itself; file only | Off | `jit_entity_calls` |
+| Entity checks in compiled code † | Compiled Lua makes the common entity and vector calls itself; file only | Off | `jit_entity_calls` |
 | Lua garbage collection thread | Second thread, needs LuaJIT 2.1 | Off | `gc_worker` |
 
 **Engine**
@@ -246,6 +247,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | New map loading | Map files read on worker threads | Off | `engine_load`, `load_frames` |
 | New frame loop | Work done during the frame limit | Off | `engine_frame`, `pass_jobs` |
 | Faster prop lighting on load | Static prop lighting on all cores | Off | `prop_lighting_threads` |
+| Faster prop lighting in play † | Props seen for the first time are lit on several cores; needs the row above | Off | `prop_lighting_team` |
 | Shorter freeze after loading | Static props are not lit a second time | On | `prop_lighting_once` |
 
 **Files**
@@ -300,12 +302,12 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Lighter particle threading | Less waiting around the particle simulation | On | `particle_jobs` |
 | Faster animated materials | No draw state changes to see if a model is see-through. Needs our materialsystem.dll; file only | On | `translucency_proxies` |
 | Faster traces and triggers | Searches for nearby entities skip empty space | On | `voxel_bitmap` |
-| Faster lighting | Lights out of view skipped, faster terrain shadows | On | `light_cache`, `light_styles`, `disp_shadows` |
-| Faster dynamic lights † | Less work to find and light the surfaces they reach | On | `light_marks`, `light_blocks` |
-| Faster world drawing † | Walls and water in view are found in fewer steps | On | `tree_walks`, `depth_fill` |
+| Faster lighting | Lights out of view skipped, faster terrain shadows | On | `light_cache`, `light_styles`, `disp_shadows`, `disp_shadow_cut` |
+| Faster dynamic lights † | Less work to find and light the surfaces they reach | On | `light_marks`, `light_blocks`, `light_blocks_team` |
+| Faster world drawing † | Walls, water and entities in view are found in fewer steps | On | `tree_walks`, `depth_fill`, `leaf_system` |
 | Faster physics math | Same results, less time | On | `physics_isqrt` |
 | Player model crash fix | For models a server's addon broke | On | `ik_lock_check` |
-| Lighter server updates † | Less work when many entities come into view | On | `packet_delta_merge`, `packet_weapon_fields`, `packet_interp_time`, `packet_ammo_limits`, `packet_saved_references` |
+| Lighter server updates † | Less work when many entities come into view | On | `packet_delta_merge`, `packet_weapon_fields`, `packet_interp_time`, `packet_ammo_limits`, `packet_saved_references`, `packet_read_ahead`, `packet_baseline_ahead` |
 | Reuse entity baselines | Fewer allocations per server update | Off | `packet_baseline_blocks` |
 | Faster entity updates † | Less waiting for memory with many players and props | On | `client_value_history`, `client_nearest_player`, `client_entity_lookups`, `client_prediction_copy` |
 | Complete world and decals | Nothing left out in views with many surfaces | On | `full_batches` |

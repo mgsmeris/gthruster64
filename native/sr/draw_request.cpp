@@ -289,26 +289,48 @@ void recordLitDecals(const DrawRequest& request, SubStream& stream, MeshCursor* 
     if (request.numFlashlights) stream.setShadow(nullptr);
 }
 
-// Calls visit(mesh, texture, own) for every mesh the body and skin show, in draw order: the .mdl's texture index and its material.
-template <class Visit>
-void forEachShownMesh(const HardwareModel& model, const LodGeometry& geometry, int body, int skin, Visit&& visit) {
+// The meshes one body and skin show, in draw order, behind their head.
+void addShownMeshes(const HardwareModel& model, int lod, ShownMesh::Selection of, std::vector<ShownMesh>* lists) {
+    const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
+    const size_t head = lists->size();
+    lists->push_back({{.of = of}, {.count = 0}, {.lod = static_cast<int16_t>(lod)}});
     for (size_t part = 0; part < model.body.bodyParts.size(); ++part) {
-        const ModelSpan* span = model.body.selectModel(part, body);
+        const ModelSpan* span = model.body.selectModel(part, of.body);
         if (!span) continue;
         for (uint32_t mesh = span->firstMesh; mesh < span->firstMesh + span->numMeshes; ++mesh) {
             if (geometry.meshes[mesh].numGroups == 0) continue;
-            const int texture = model.body.textureOf(skin, geometry.groups[geometry.meshes[mesh].firstGroup].textureSlot);
-            visit(mesh, texture, static_cast<size_t>(texture) < model.materials.size() ? model.materials[static_cast<size_t>(texture)] : nullptr);
+            const HwGroup& group = geometry.groups[geometry.meshes[mesh].firstGroup];
+            const int texture = model.body.textureOf(of.skin, group.textureSlot);
+            void* const own = static_cast<size_t>(texture) < model.materials.size() ? model.materials[static_cast<size_t>(texture)] : nullptr;
+            lists->push_back({{.material = own}, {.mesh = mesh}, {.texture = static_cast<int16_t>(texture)}, static_cast<int16_t>(group.eyeball)});
         }
     }
+    (*lists)[head].count = static_cast<uint32_t>(lists->size() - head - 1);
 }
 
-// How many meshes the body's models have: no fewer than forEachShownMesh visits.
-size_t shownMeshCount(const HardwareModel& model, int body) {
-    size_t count = 0;
-    for (size_t part = 0; part < model.body.bodyParts.size(); ++part)
-        if (const ModelSpan* span = model.body.selectModel(part, body)) count += span->numMeshes;
-    return count;
+// One of the lists. Its entries are asked for one by one, as the lists may have moved after a proxy ran.
+struct ShownMeshes {
+    const std::vector<ShownMesh>* lists;
+    size_t first;
+    uint32_t count;
+    const ShownMesh& operator[](uint32_t i) const { return (*lists)[first + i]; }
+};
+
+// `spare` takes the list of a model drawn with more bodies and skins than are kept.
+ShownMeshes shownMeshes(HardwareModel& model, int lod, int body, int skin, std::vector<ShownMesh>* spare) {
+    constexpr size_t kMaxKept = 1024;   // entries, 16 KB
+    const ShownMesh::Selection of{model.bodyValues ? body % model.bodyValues : body, skin};
+    std::vector<ShownMesh>* lists = &model.shown;
+    size_t head = 0;
+    while (head < lists->size() && !((*lists)[head].of == of && (*lists)[head].lod == lod)) head += (*lists)[head].count + 1;
+    if (head == lists->size()) {
+        if (head >= kMaxKept) {
+            lists = spare;
+            head = 0;
+        }
+        addShownMeshes(model, lod, of, lists);
+    }
+    return {lists, head + 1, (*lists)[head].count};
 }
 
 }   // namespace
@@ -351,17 +373,17 @@ void RetireList::retire(std::unique_ptr<HardwareModel> model, uint64_t lastUseFr
 
 size_t RetireList::collect(uint64_t completedFrame) {
     const size_t before = retired_.size();
-    std::erase_if(retired_, [completedFrame](const Entry& entry) { return entry.model->framePins == 0 && entry.lastUseFrame <= completedFrame; });
+    std::erase_if(retired_, [completedFrame](const Entry& entry) { return entry.lastUseFrame <= completedFrame; });
     return before - retired_.size();
 }
 
-// One way through the meshes: with which overrides and skin, for whom the proxies run, and where the binds go (null: nothing is drawn).
+// One way through the meshes: with which overrides and skin, for whom the proxies run, and the draw that takes the binds (null: nothing is drawn).
 struct StudioDrawer::MeshPass {
     const OverrideState& overrides;
-    int skin;
     void* proxyData;
-    std::pmr::vector<BindToken>* binds;
-    std::pmr::vector<uint32_t>* meshIds;
+    const ShownMeshes& meshes;
+    const LightingState* lighting;                             // for the glint of an eye
+    DrawRequest* into;
     void* lightmap = nullptr;                                  // of the draw's colour meshes: the first one's (stock 0x4C6B)
     std::pmr::vector<EyeGlintDraw>* glints = nullptr;          // of the eyes gone through, by eyeball
     bool again = false;                                        // for a flashlight: the stream carries the first time's binds out once more
@@ -423,7 +445,7 @@ StudioDrawer::Entered StudioDrawer::readyMaterial(const ContextBlock& block, con
 }
 
 void* StudioDrawer::enterRenderMesh(const ContextBlock& block, const OverrideState& overrides, const DrawArgs& args, void* material) {
-    const MeshPass pass{overrides, 0, args.proxyData, nullptr, nullptr};
+    const MeshPass pass{overrides, args.proxyData, {}, args.lighting, nullptr};
     return enterMesh(block, args, pass, 0, material).material;
 }
 
@@ -434,27 +456,27 @@ void StudioDrawer::enterEye(const ContextBlock& block, const HardwareModel& mode
     if (args.numBones == 0 || !args.bones || (block.config.flags & kConfigWireframe) || !(block.config.flags & kConfigEyes)) return;
     const MdlEyeball& eyeball = model.eyes[static_cast<size_t>(eye)].record;
     const BoneMatrix& bone = args.bones[eyeball.bone >= 0 && eyeball.bone < args.numBones ? eyeball.bone : 0];
+    const EyeFrame frame = computeEyeFrame(eyeball, bone, block.view.eyeTarget, block.config);
     if (args.eyeGlint && front_.takesGlint(entered.material)) {
-        const EyeGlintDraw glint = glintOf(block, model, args, pass, eye, bone);
-        const bool bindRunsThem = (pass.binds || pass.again) && front_.bindRunsProxies();
+        const EyeGlintDraw glint = glintOf(block, model, args, pass, eye, frame);
+        const bool bindRunsThem = (pass.into || pass.again) && front_.bindRunsProxies();
         if (glint.vertices && entered.proxies && !bindRunsThem) front_.runProxies(entered.material, pass.proxyData);
         if (glint.texture) front_.writeEyeGlint(entered.material, glint.texture);
     }
-    front_.writeEyeVars(entered.material, computeEyeVars(eyeball, bone, block.view, block.config));
+    front_.writeEyeVars(entered.material, computeEyeVars(eyeball, bone, frame, block.view));
 }
 
 // Stock makes the glint of an eye when it draws the eye (0x24ED0) and the draw reads it at once. The draws are recorded later and on other
 // threads: the glint is made here, once per eyeball of the draw, and the stream carries it to the place of the eye's draw.
-EyeGlintDraw StudioDrawer::glintOf(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const BoneMatrix& bone) {
+EyeGlintDraw StudioDrawer::glintOf(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass, int eye, const EyeFrame& frame) {
     const size_t index = static_cast<size_t>(eye);
     if (pass.glints && index < pass.glints->size() && (*pass.glints)[index].texture) return (*pass.glints)[index];
-    const MdlEyeball& eyeball = model.eyes[index].record;
     GlintJob job;
-    job.eye = computeEyeFrame(eyeball, bone, block.view.eyeTarget, block.config);
-    job.eyeRadius = eyeball.radius;
+    job.eye = frame;
+    job.eyeRadius = model.eyes[index].record.radius;
     job.view = block.view;
-    job.lightCount = block.lighting.lightCount;
-    std::copy_n(block.lighting.lights, job.lightCount, job.lights);
+    job.lightCount = pass.lighting->lightCount;
+    std::copy_n(pass.lighting->lights, job.lightCount, job.lights);
     const EyeGlintDraw glint = args.eyeGlint->prepare(job, front_, args.glintOptions);
     if (pass.glints) {
         pass.glints->resize(model.eyes.size());
@@ -466,27 +488,31 @@ EyeGlintDraw StudioDrawer::glintOf(const ContextBlock& block, const HardwareMode
 // Stock goes through all meshes for the opaque ones, and once more through all of them when it met a translucent one (0x13FD0): every
 // proxy of the model then runs again. Whether a mesh is translucent is asked after its proxies, which may change it. Where nothing ran the
 // second round would change nothing, and the translucent meshes are only drawn after the others. Returns Entered::ran of all meshes.
-bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& model, const LodGeometry& geometry, const DrawArgs& args, const MeshPass& pass) {
+bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& model, const DrawArgs& args, const MeshPass& pass) {
     const int only = args.flags & (kDrawOpaqueOnly | kDrawTranslucentOnly);
     const bool tinted = block.color[0] != 1.0f || block.color[1] != 1.0f || block.color[2] != 1.0f || block.alpha != 1.0f;
     bool ran = false, met = false;
     void* last = nullptr;
     std::array<std::byte, 512> storage;
     std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size());
-    std::pmr::vector<std::pair<uint32_t, void*>> translucent(&memory);
-    const auto enterEyeOf = [&](uint32_t mesh, const Entered& entered) {
-        if (const int eye = geometry.groups[geometry.meshes[mesh].firstGroup].eyeball; eye >= 0) enterEye(block, model, args, pass, eye, entered);
+    std::pmr::vector<std::pair<ShownMesh, void*>> translucent(&memory);
+    const auto enterEyeOf = [&](const ShownMesh& shown, const Entered& entered) {
+        if (shown.eye >= 0) enterEye(block, model, args, pass, shown.eye, entered);
     };
     const auto add = [&](uint32_t mesh, void* material) {
-        BindToken& bind = pass.binds->emplace_back(front_.prepareBind(material, pass.proxyData, tinted));
+        BindToken bind = front_.prepareBind(material, pass.proxyData, tinted);
         if (model.numBones > 1 && bind) bind.readsModelMatrix = front_.readsModelMatrix(material);
-        pass.meshIds->push_back(mesh);
+        pass.into->binds[pass.into->numBinds] = bind;
+        pass.into->meshIds[pass.into->numBinds++] = mesh;
     };
+    if (pass.meshes.count > 1)
+        for (uint32_t i = 0; i < pass.meshes.count; ++i) front_.expectDraw(pass.meshes[i].material);
     const auto round = [&](bool second) {
-        forEachShownMesh(model, geometry, args.body, pass.skin, [&](uint32_t mesh, int texture, void* own) {
-            const Entered entered = enterMesh(block, args, pass, texture, own);
+        for (uint32_t i = 0; i < pass.meshes.count; ++i) {
+            const ShownMesh shown = pass.meshes[i];
+            const Entered entered = enterMesh(block, args, pass, shown.texture, shown.material);
             ran |= entered.ran;
-            if (!entered.material) return;
+            if (!entered.material) continue;
             last = entered.material;   // stock binds it before it asks which pass it belongs to
             const bool bindRuns = front_.bindRunsProxies();
             if (entered.proxies && !bindRuns) front_.runProxies(entered.material, pass.proxyData);
@@ -494,12 +520,17 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
                                  : entered.ready == RenderFront::Ready::Proxies ? front_.isTranslucent(entered.material)
                                                                                 : entered.ready == RenderFront::Ready::Translucent;
             met |= blended;
-            if (blended == second) enterEyeOf(mesh, entered);
-            if (blended == second && pass.binds) return add(mesh, entered.material);
-            if (blended == second && pass.again && bindRuns) return;
+            if (blended == second) {
+                enterEyeOf(shown, entered);
+                if (pass.into) {
+                    add(shown.mesh, entered.material);
+                    continue;
+                }
+                if (pass.again && bindRuns) continue;
+            }
             if (entered.proxies && bindRuns) front_.runProxies(entered.material, pass.proxyData);
-            if (!second && blended && pass.binds && only == 0) translucent.emplace_back(mesh, entered.material);
-        });
+            if (!second && blended && pass.into && only == 0) translucent.emplace_back(shown, entered.material);
+        }
     };
     const auto finish = [&] {
         if (last && pass.bound) *pass.bound = last;
@@ -512,9 +543,9 @@ bool StudioDrawer::walkMeshes(const ContextBlock& block, const HardwareModel& mo
     round(false);
     if (!met || only != 0) return finish();
     if (ran) round(true);
-    else for (const auto& [mesh, material] : translucent) {
-        enterEyeOf(mesh, {material});
-        add(mesh, material);
+    else for (const auto& [shown, material] : translucent) {
+        enterEyeOf(shown, {material});
+        add(shown.mesh, material);
     }
     return finish();
 }
@@ -528,12 +559,12 @@ void StudioDrawer::runDecalProxies(const DecalLodView& decals) {
     }
 }
 
-// What a draw binds, in the order it is drawn. The lists live on the stack, not in the drawer: a proxy may be Lua that draws another
-// model before this one is recorded.
+// What a draw binds, in the order it is drawn. It belongs to the draw, not to the drawer: a proxy may be Lua that draws another model
+// before this one is recorded.
 struct StudioDrawer::Prepared {
-    explicit Prepared(std::pmr::memory_resource* memory) : binds(memory), decalBinds(memory), meshIds(memory), glints(memory) {}
-    std::pmr::vector<BindToken> binds, decalBinds;
-    std::pmr::vector<uint32_t> meshIds;
+    explicit Prepared(std::pmr::memory_resource* memory) : decalBinds(memory), glints(memory) {}
+    DrawRequest* request = nullptr;          // with the binds of the model's own pass
+    std::pmr::vector<BindToken> decalBinds;
     std::pmr::vector<EyeGlintDraw> glints;   // one per eyeball of the model, or none
     std::shared_ptr<const DecalLodView> decals;
 };
@@ -542,26 +573,29 @@ struct StudioDrawer::Prepared {
 // flashlight, the decals again for every flashlight. A shadow with a material draws nothing: stock goes through the meshes for it without
 // their flags, and leaves each out for that (0x122B3). Modulation and proxies happen here, on the
 // game thread, whether the draw is seen or not; `out` takes the binds, and is null for a draw that is left out.
-void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& model, int lod, const DrawArgs& args, Prepared* out) {
-    const LodGeometry& geometry = model.lodGeometry[static_cast<size_t>(lod)];
+void* StudioDrawer::prepare(const ContextBlock& block, HardwareModel& model, int lod, const DrawArgs& args, const LightingState* lighting, Prepared* out) {
+    std::vector<ShownMesh> spare;
+    const ShownMeshes meshes = shownMeshes(model, lod, args.body, args.skin, &spare);
+    if (out) {
+        // One piece for the request and its binds: two for a mesh whose proxy makes it translucent after the opaque ones were drawn.
+        const size_t mostBinds = size_t{2} * meshes.count;
+        static_assert(alignof(DrawRequest) <= 16 && sizeof(DrawRequest) % alignof(BindToken) == 0);
+        auto* room = static_cast<std::byte*>(front_.allocFrameData(sizeof(DrawRequest) + mostBinds * (sizeof(BindToken) + sizeof(uint32_t)), 16));
+        out->request = new (room) DrawRequest();
+        out->request->binds = reinterpret_cast<BindToken*>(room + sizeof(DrawRequest));
+        out->request->meshIds = reinterpret_cast<uint32_t*>(out->request->binds + mostBinds);
+    }
     // Counted first: a proxy that draws a model may change the front's list of shadows.
     const std::span<const ShadowCaster> shadows(args.shadows, args.shadows ? static_cast<size_t>(args.numShadows) : 0);
     const auto flashlights = std::count_if(shadows.begin(), shadows.end(), isFlashlight);
-    MeshPass own{block.overrides, args.skin, args.proxyData, out ? &out->binds : nullptr, out ? &out->meshIds : nullptr,
+    MeshPass own{block.overrides, args.proxyData, meshes, lighting, out ? out->request : nullptr,
                  args.colorMeshes ? args.colorMeshes->lightmap : nullptr, out ? &out->glints : nullptr};
     void *boundMesh = nullptr, *bound = nullptr;
     own.bound = &boundMesh;
-    // Room for a bind per shown mesh at once: grown mesh by mesh, each step would copy the list into a new piece of the caller's buffer
-    // and leave the old one unused.
-    if (out) {
-        const size_t meshes = shownMeshCount(model, args.body);
-        out->binds.reserve(meshes);
-        out->meshIds.reserve(meshes);
-    }
     bool gone = false, ran = false;   // through the model's own materials
     const auto goThrough = [&] {
-        if (!gone || ran) ran = walkMeshes(block, model, geometry, args, own);   // else it would change nothing
-        own.binds = nullptr;          // the flashlights draw with the binds of the first time
+        if (!gone || ran) ran = walkMeshes(block, model, args, own);   // else it would change nothing
+        own.into = nullptr;           // the flashlights draw with the binds of the first time
         own.again = out != nullptr;
         gone = true;
         if (boundMesh) bound = boundMesh;
@@ -592,7 +626,7 @@ void* StudioDrawer::prepare(const ContextBlock& block, const HardwareModel& mode
 }
 
 void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args, DrawResults* results) {
-    const HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
+    HardwareModel* model = args.hardware ? hardwareModelOf(args.hardware) : nullptr;
     if (!model || args.hardware->numLods == 0) return;
     float metric = 0;
     const float sphere = args.lod == kLodComputed ? front_.pixelWidthOfSphere(args.origin, 0.5f) : 0.0f;
@@ -601,8 +635,8 @@ void StudioDrawer::passUndrawn(const ContextBlock& block, const DrawArgs& args, 
         results->lodUsed = lod;
         results->lodMetric = metric;
     }
-    if (!model->lodGeometry[static_cast<size_t>(lod)].groups.empty())
-        if (void* bound = prepare(block, *model, lod, args, nullptr); bound && args.leavesBound) front_.leaveBound(bound);
+    if (model->lodsWithGroups & 1u << lod)
+        if (void* bound = prepare(block, *model, lod, args, args.lighting, nullptr); bound && args.leavesBound) front_.leaveBound(bound);
 }
 
 bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawResults* results) {
@@ -616,8 +650,7 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         results->lodUsed = lod;
         results->lodMetric = metric;
     }
-    const LodGeometry& geometry = model->lodGeometry[static_cast<size_t>(lod)];
-    if (geometry.groups.empty()) return false;
+    if (!(model->lodsWithGroups & 1u << lod)) return false;
 
     struct Draw {
         explicit Draw(RenderFront& of) : front(of) { front.beginDraw(); }
@@ -632,10 +665,13 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     if ((args.passes & (kPassShadows | kPassLitDecals)) && args.shadows)
         for (int s = 0; s < args.numShadows; ++s)
             if (isFlashlight(args.shadows[s])) flashlights.push_back(args.shadows[s].state);
+    // A proxy may be Lua that sets other lights before the glint of an eye is made.
+    std::optional<LightingState> glintLight;
+    if (args.eyeGlint && model->hasEyes) glintLight = *args.lighting;
     Prepared prepared(&lists);
-    void* const bound = prepare(*block, *model, lod, args, &prepared);
+    void* const bound = prepare(*block, *model, lod, args, glintLight ? &*glintLight : nullptr, &prepared);
 
-    auto* request = new (front_.allocFrameData(sizeof(DrawRequest), 16)) DrawRequest();
+    DrawRequest* const request = prepared.request;
     request->model = model;
     request->context = block;
     request->lod = lod;
@@ -643,7 +679,6 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     request->floatState = _mm_getcsr();
     request->passes = args.passes;
     request->groupable = args.groupable;
-    request->lighting = &block->lighting;
     request->decalLighting = args.decalLighting ? copyToArena(front_, &*args.decalLighting, 1) : nullptr;
     // Asked here, as a proxy may have had the buffer closed.
     const uint64_t dataSerial = front_.frameDataSerial();
@@ -666,18 +701,16 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
         request->flexWeights = weights(args.flexWeights);
         request->flexDelayedWeights = weights(args.flexDelayedWeights);
         const auto isSet = [&](const EyeData& eye) { return setsEyelids(*model, eye, args.body); };
-        if (request->numBones != 0 && std::any_of(model->eyes.begin(), model->eyes.end(), isSet)) request->eyelidRoom = arenaArray<float>(front_, numWeights);
+        if (request->numBones != 0 && model->hasEyes && std::any_of(model->eyes.begin(), model->eyes.end(), isSet)) request->eyelidRoom = arenaArray<float>(front_, numWeights);
     }
     const auto keep = [&](const auto& list) { return copyToArena(front_, list.data(), list.size()); };
-    request->numBinds = static_cast<int>(prepared.binds.size());
-    request->binds = keep(prepared.binds);
-    request->meshIds = keep(prepared.meshIds);
     request->decals = prepared.decals.get();
     request->decalBinds = keep(prepared.decalBinds);
     makeRoomForPlacedDecals(request);
     request->numFlashlights = static_cast<int>(flashlights.size());
     request->flashlights = keep(flashlights);
     if (args.colorMeshes && (args.passes & kPassModel)) {
+        const LodGeometry& geometry = model->lodGeometry[static_cast<size_t>(lod)];
         // One per group of the LOD: the engine's array holds a colour mesh per group of every LOD, numbered as buildStockTree does.
         ColorStream* colorStreams = arenaArray<ColorStream>(front_, geometry.groups.size());
         for (size_t g = 0; g < geometry.groups.size(); ++g) {
@@ -689,9 +722,8 @@ bool StudioDrawer::drawModel(StudioContext& context, const DrawArgs& args, DrawR
     if (!prepared.glints.empty()) request->eyeGlints = keep(prepared.glints);
     request->slot = front_.reserveOrdered();
 
-    ++model->framePins;
-    model->lastUseFrame = front_.recordingFrame();
-    pins_.push_back({model, front_.recordingFrame(), std::move(prepared.decals)});
+    if (const uint64_t frame = front_.recordingFrame(); model->lastUseFrame != frame) model->lastUseFrame = frame;
+    if (prepared.decals) pins_.push_back({std::move(prepared.decals), model->lastUseFrame});
     ++draws_;
 
     if (mode_ == Mode::Inline) {
@@ -718,6 +750,20 @@ void StudioDrawer::makeRoomForPlacedDecals(DrawRequest* request) {
     request->placedDecals = arenaArray<DynamicVertex>(front_, vertices);
 }
 
+static void recordBatch(RenderFront& front, DrawRequest* first) {
+    for (DrawRequest* request = first; request;) {
+        // Once its stream is closed the draw may be executed and the request's memory used again.
+        DrawRequest* const next = request->next;
+        SubStream* stream = front.openSubStream(request->slot);
+        recordDraw(*request, *stream);
+        front.closeSubStream(stream);
+        request = next;
+    }
+}
+
+StudioDrawer::StudioDrawer(RenderFront& front, JobSystem& jobs, Mode mode, size_t batchSize)
+    : front_(front), recorder_(front, jobs, &recordBatch), mode_(mode), batchSize_(batchSize) {}
+
 void StudioDrawer::setMode(Mode mode) {
     if (mode == mode_) return;
     flush();
@@ -726,27 +772,15 @@ void StudioDrawer::setMode(Mode mode) {
 
 void StudioDrawer::flush() {
     if (!openFirst_) return;
-    jobs_.submit([&front = front_, first = std::exchange(openFirst_, nullptr)] {
-        for (DrawRequest* request = first; request;) {
-            // Once its stream is closed the draw may be executed and the request's memory used again.
-            DrawRequest* const next = request->next;
-            SubStream* stream = front.openSubStream(request->slot);
-            recordDraw(*request, *stream);
-            front.closeSubStream(stream);
-            request = next;
-        }
-    });
+    openFirst_->batch.first = openFirst_;
+    recorder_.push(&std::exchange(openFirst_, nullptr)->batch);
     openLast_ = nullptr;
     openCount_ = 0;
 }
 
 void StudioDrawer::releaseFinishedFrames(RetireList* retired) {
     const uint64_t completed = front_.completedFrame();
-    std::erase_if(pins_, [completed](const Pinned& pin) {
-        if (pin.frame > completed) return false;
-        --pin.model->framePins;
-        return true;
-    });
+    std::erase_if(pins_, [completed](const Pinned& pin) { return pin.frame <= completed; });
     if (retired) retired->collect(completed);
 }
 

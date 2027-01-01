@@ -798,7 +798,7 @@ void testSlots() {
     LightDesc lights[6] = {};
     for (LightDesc& light : lights) { light.attenuation0 = 1; light.attenuation2 = 0.5f; }
     front.SetLocalLights(6, lights);
-    const LightingState& lighting = rig.front.context().current().lighting;
+    const LightingState& lighting = rig.front.context().lighting();
     check(lighting.lightCount == 4 && lighting.lights[0].flags == 5, "slot 18 keeps four lights and derives the attenuation flags");
     const Vec3 cube[6] = {{0.5f, 0, 0}};
     slot<void (*)(void*, const Vec3*)>(front, 16)(&front, cube);

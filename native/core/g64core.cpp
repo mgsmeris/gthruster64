@@ -9,6 +9,7 @@
 #include <vector>
 #include <algorithm>
 #include "g64core.h"
+#include "frameteam.h"
 
 namespace
 {
@@ -326,6 +327,41 @@ void CountGameRead(uint64_t bytes, uint64_t ticks)
 }
 void GameReads(G64FileReads* totals) { *totals = g_gameReads; }
 
+// ================================================================== frame helpers
+// Never destroyed: the helpers use it until the process is gone.
+frameteam::Team& g_team = *new frameteam::Team;
+INIT_ONCE g_teamOnce = INIT_ONCE_STATIC_INIT;
+
+// Creating threads takes a while, so a worker does it; until they run, loops run on the caller alone.
+BOOL CALLBACK StartTeam(PINIT_ONCE, void*, void**)
+{
+    if (g_team.Plan(ProfAdd, ProfNameThread) > 0) Submit([](void*) { g_team.StartHelpers(); }, nullptr, G64_LOAD, nullptr);
+    return TRUE;
+}
+
+int TeamThreads()
+{
+    InitOnceExecuteOnce(&g_teamOnce, StartTeam, nullptr, nullptr);
+    return g_team.Planned() + 1;
+}
+
+int TeamRun(const G64Loop* loop)
+{
+    InitOnceExecuteOnce(&g_teamOnce, StartTeam, nullptr, nullptr);
+    return g_team.Run(*loop);
+}
+
+void TeamFrameBegin() { g_team.Begin(); }
+void TeamFrameEnd() { g_team.End(); }
+void TeamRest(bool rest) { g_team.Rest(rest); }
+void TeamRead(G64TeamStats* stats) { g_team.Read(*stats); }
+
+void TeamPlace()
+{
+    InitOnceExecuteOnce(&g_teamOnce, StartTeam, nullptr, nullptr);
+    g_team.Place();
+}
+
 const G64Core g_core = {
     sizeof(G64Core),
     LogOpen, Log, LogV, LogFlush,
@@ -334,6 +370,7 @@ const G64Core g_core = {
     LogExitDrain,
     SetPatchState, PatchState,
     SetGameThread, OnGameThread, CountGameRead, GameReads,
+    TeamThreads, TeamRun, TeamFrameBegin, TeamFrameEnd, TeamRest, TeamPlace, TeamRead,
 };
 }  // namespace
 
@@ -348,6 +385,10 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(self), &pinned);
     }
     // Pinned, so a detach only comes at process exit, when the other threads are already gone.
-    if (reason == DLL_PROCESS_DETACH) LogExitDrain();
+    if (reason == DLL_PROCESS_DETACH)
+    {
+        g_team.Close();
+        LogExitDrain();
+    }
     return TRUE;
 }

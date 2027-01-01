@@ -496,7 +496,8 @@ inline int Merge(const Table* table, BitBuffer* oldState, BitBuffer* newState, B
 
 inline enginepatch::Detour g_patch;
 
-inline const char* Install(unsigned char* engine)
+// What the streams need from the engine. nullptr, or why this is not the known build.
+inline const char* Bind(unsigned char* engine)
 {
     for (const FunctionSite& site : Inlined)
         if (!enginepatch::MatchesBuild(engine, site)) return "a function it calls differs from the known build";
@@ -505,6 +506,12 @@ inline const char* Install(unsigned char* engine)
     constexpr size_t Skips[] = { 0x1A9DF0, 0x1AA0C0, 0x1AA4E0, 0x1AA6F0, 0x1AAB30, 0x1AB440 };   // by PropertyType
     for (size_t type = 0; type < std::size(Skips); type++)
         if (reinterpret_cast<const unsigned char*>(g_types[type].skip) != engine + Skips[type]) return "the property types differ from the known build";
+    return nullptr;
+}
+
+inline const char* Install(unsigned char* engine)
+{
+    if (const char* why = Bind(engine)) return why;
     return g_patch.Install(engine, MergeDeltas, MergeDeltasMoved, &Merge, g_shipped);
 }
 }

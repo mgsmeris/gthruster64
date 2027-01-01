@@ -193,11 +193,20 @@ extern GmodJitEventFn volatile gmod_jitevent;
 extern int gmod_jitcov;
 /* Which C functions are type checks of the game (gmod_set_typecheck). */
 extern GmodTypeCheckFn gmod_typecheck;
-/* Which C functions are pure questions about an object (gmod_set_objectcall),
+/* Which C functions only return something of an object (gmod_set_objectcall),
 ** and the calls compiled code asks them with. */
 extern GmodObjectCallFn gmod_objectcall;
-LJ_FUNC int32_t lj_gmod_objtest(GCudata *ud, void *ask);
-LJ_FUNC GCtab *lj_gmod_objtab(lua_State *L, GCudata *ud, void *ask);
+/* The game's userdata block: { void *value; uint8_t type; }, a new structure's
+** value behind it. */
+#define GMOD_BLOCK_TYPE		8
+#define GMOD_BLOCK_STRUCT	16
+#define GMOD_BLOCK_SIZE		32
+LJ_FUNC int32_t lj_gmod_objint(const void *a, const void *b, void *ask);
+LJ_FUNC GCtab *lj_gmod_objtab(lua_State *L, const void *a, const void *b, void *ask);
+LJ_FUNC GCstr *lj_gmod_objstr(lua_State *L, const void *a, const void *b, void *ask);
+LJ_FUNC double lj_gmod_objnum(const void *a, const void *b, void *ask);
+LJ_FUNC GCudata *lj_gmod_objnew(lua_State *L, const void *a, const void *b, void *ask,
+				GCfunc *fn);
 /* Most varargs a trace passes on in its base frame (lj_record.c, rec_varg). */
 #define GMOD_VARG_MAX	8
 /* Targets of a call site inlined in one tree of traces, at most (lj_record.c). */

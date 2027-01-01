@@ -1,4 +1,4 @@
-// Offline test of pictures.h, picturestore.h and pngfast.h: picturestest.exe <work folder> [folder with more pictures]
+// Offline test of pictures.h with its decoders, scaling and store: picturestest.exe <work folder> [folder with more pictures]
 // The installed resources.dll makes the pixels of a material's texture from picture files, first with its own code, then
 // with the rewrite installed and an empty store, then from the store. Every byte has to be the same each time, for whole
 // files, damaged ones, and textures that keep their size. The game's file system and texture are stood in for here.
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "pictures.h"
+#include "picturestestjpeg.h"
 
 static int g_fail;
 static void Check(bool ok, const char* what)
@@ -334,6 +335,49 @@ static std::vector<File> OddFiles()
     return files;
 }
 
+static std::vector<File> OddJpegs()
+{
+    std::vector<File> files;
+    unsigned seed = 1;
+    const auto add = [&](const std::string& name, const testjpeg::Kind& kind) { files.push_back({ name, testjpeg::Encoder::Make(kind, seed++) }); };
+    using Sampling = std::vector<std::pair<int, int>>;
+    const std::pair<const char*, Sampling> samplings[] = { { "444", { { 1, 1 }, { 1, 1 }, { 1, 1 } } }, { "422", { { 2, 1 }, { 1, 1 }, { 1, 1 } } },
+                                                           { "420", { { 2, 2 }, { 1, 1 }, { 1, 1 } } }, { "440", { { 1, 2 }, { 1, 1 }, { 1, 1 } } },
+                                                           { "411", { { 4, 1 }, { 1, 1 }, { 1, 1 } } }, { "mixed", { { 2, 2 }, { 2, 1 }, { 1, 2 } } },
+                                                           { "narrow grey", { { 1, 1 }, { 2, 1 }, { 2, 1 } } }, { "low grey", { { 2, 1 }, { 1, 2 }, { 1, 2 } } },
+                                                           { "grey", { { 1, 1 } } }, { "grey 2x2", { { 2, 2 } } } };
+    for (const auto& [name, sampling] : samplings)
+        for (const auto& [w, h] : { std::pair(1u, 1u), { 7u, 50u }, { 33u, 17u }, { 130u, 97u }, { 256u, 256u }, { 641u, 363u } })
+            for (const bool progressive : { false, true })
+            {
+                testjpeg::Kind kind = { w, h, sampling, progressive };
+                const std::string text = std::string("jpeg ") + name + (progressive ? " progressive " : " ") + std::to_string(w) + "x" + std::to_string(h);
+                add(text, kind);
+                kind.largest = 1000;                                       // sums beyond what the samples can hold
+                add(text + " large values", kind);
+                kind.largest = 200;
+                kind.interleaved = false;
+                kind.restart = 1 + seed % 23;
+                add(text + " restarts", kind);
+                kind.interleaved = true;
+                add(text + " restarts, one scan", kind);
+            }
+    testjpeg::Kind kind = { 200, 120, samplings[2].second, true };
+    kind.lastBits = false;
+    add("jpeg without the last bits", kind);
+    kind.progressive = false;
+    for (const std::vector<uint8_t>& ids : { std::vector<uint8_t>{ 1, 2, 3 }, { 0, 1, 2 }, { 'R', 'G', 'B' }, { 'r', 'g', 'b' }, { 1, 0x22, 0x23 }, { 9, 5, 7 } })
+        for (const bool jfif : { false, true })
+            for (const int adobe : { -1, 0, 1, 2 })
+            {
+                kind.ids = ids;
+                kind.jfif = jfif;
+                kind.adobe = adobe;
+                add("jpeg with other colours", kind);
+            }
+    return files;
+}
+
 static void TestEqual(const std::vector<File>& files, const std::filesystem::path& folder, const char* name)
 {
     const std::vector<Result> shipped = MakeAll(files);
@@ -342,15 +386,15 @@ static void TestEqual(const std::vector<File>& files, const std::filesystem::pat
     if (!why.empty()) { printf("  %s\n", why.c_str()); g_fail++; return; }
     WaitForStore();
     const pictures::Statistics& s = pictures::g_statistics;
-    const uint64_t fastBefore = s.fastPng, storedBefore = s.stored;
+    const uint64_t pngsBefore = s.fastPng, jpegsBefore = s.fastJpeg, storedBefore = s.stored;
     const std::vector<Result> first = MakeAll(files);
-    const uint64_t fast = s.fastPng - fastBefore;
+    const uint64_t pngs = s.fastPng - pngsBefore, jpegs = s.fastJpeg - jpegsBefore;
     Check(Same(files, shipped, first), "the first time, every byte as the game makes it");
     WaitForStore();
     const std::vector<Result> second = MakeAll(files);
     Check(Same(files, shipped, second), "the second time as well");
-    printf("  ms: shipped %.1f, first time %.1f (%llu by the fast PNG decoder), second %.1f (%llu from the store)\n",
-           Total(shipped), Total(first), fast, Total(second), s.stored - storedBefore);
+    printf("  ms: shipped %.1f, first time %.1f (%llu PNG and %llu JPEG decoded here), second %.1f (%llu from the store)\n",
+           Total(shipped), Total(first), pngs, jpegs, Total(second), s.stored - storedBefore);
     Check(!pictures::Remove(), "removed");
     CloseStore();
 }
@@ -498,6 +542,61 @@ static void TestLimit(const std::filesystem::path& folder)
     CloseStore();
 }
 
+// The pixels of a file by the decoders here, without the shipped code around them. Empty when they refuse it.
+static Bytes DecodeAlone(const Bytes& file)
+{
+    Bytes pixels;
+    picturescale::TriangleFilter filter = pictures::Triangle();
+    const auto enlarger = std::make_shared<picturescale::Enlarger>();
+    const auto prepare = [&](uint32_t width, uint32_t height) {
+        const picturestore::Size size = { width, height };
+        pixels.resize(size.Bytes());
+        return enlarger->Prepare(g_resources, filter, size, size, pixels.data());
+    };
+    std::shared_ptr<sharedwork::Job> decoder;
+    pngfast::Info png;
+    if (pngfast::ReadInfo(file.data(), file.size(), png))
+    {
+        if (prepare(png.width, png.height)) decoder = pngfast::Start(file.data(), file.size(), png, enlarger);
+    }
+    else if (auto jpeg = std::make_unique<jpegfast::File>(); jpeg->Read(file.data(), file.size()) && prepare(jpeg->info.width, jpeg->info.height))
+        decoder = jpegfast::Start(std::move(jpeg), enlarger);
+    return decoder && decoder->Finish() ? pixels : Bytes();
+}
+
+// Enlarging in integers against the same weights in double precision, for every pair of sizes it covers up to 4096.
+static void TestBlend()
+{
+    constexpr uint32_t Largest = 4096;
+    std::mt19937 random(7);
+    Bytes source(size_t(Largest) * 4);
+    for (uint8_t& b : source) b = static_cast<uint8_t>(random());
+    Bytes exact(size_t(Largest) * 4), ours(exact.size());
+    picturescale::TriangleFilter filter = pictures::Triangle();
+    bool rowsEqual = true, columnsEqual = true;
+    for (uint32_t target = 4; target <= Largest; target *= 2)
+        for (uint32_t from = 2; from < target; from++)
+        {
+            const picturescale::WeightTable table(g_resources, &filter, target, from);
+            const picturescale::Blend blend(target, from);
+            imgresize::Rows(source.data(), 0, exact.data(), 0, table.Get(), 1);
+            blend.Row(source.data(), ours.data(), table.Get());
+            rowsEqual &= !memcmp(exact.data(), ours.data(), size_t(target) * 4);
+
+            constexpr uint32_t Width = 9;                                  // one vector and a rest
+            constexpr ptrdiff_t Pitch = 16;                                // the rows may overlap: any bytes will do
+            const uint32_t rows = (std::min)(from, static_cast<uint32_t>((source.size() - Width * 4) / Pitch));
+            for (uint32_t y = from % 16; y < target && table.Get().line[y].end <= rows; y += 16)
+            {
+                imgresize::Columns(source.data(), 0, Pitch, exact.data(), 0, table.Get(), Width, y, y + 1);
+                blend.Column(source.data(), Pitch, y, ours.data(), Width, table.Get());
+                columnsEqual &= !memcmp(exact.data(), ours.data(), Width * 4);
+            }
+        }
+    Check(rowsEqual, "along the rows, every byte as with the shipped weights");
+    Check(columnsEqual, "along the columns as well");
+}
+
 static void TestThreads(const std::vector<File>& files, const std::filesystem::path& folder)
 {
     printf("several threads\n");
@@ -512,12 +611,7 @@ static void TestThreads(const std::vector<File>& files, const std::filesystem::p
             for (size_t i = 0; i < files.size() * 4; i++)
             {
                 const Bytes& file = files[(i + t) % files.size()].bytes;
-                pngfast::Info info;
-                if (!pngfast::ReadInfo(file.data(), file.size(), info)) continue;
-                Bytes a(size_t(info.width) * info.height * 4), b = a;
-                const bool one = pngfast::Decode(file.data(), file.size(), info, a.data(), size_t(info.width) * 4);
-                const bool two = pngfast::Decode(file.data(), file.size(), info, b.data(), size_t(info.width) * 4);
-                if (one != two || (one && a != b)) wrong++;
+                if (DecodeAlone(file) != DecodeAlone(file)) wrong++;
             }
         });
     for (int round = 0; round < 3; round++) if (!Same(files, shipped, MakeAll(files))) wrong++;
@@ -553,9 +647,14 @@ int wmain(int argc, wchar_t** argv)
     if (const char* const why = imgresize::Install(g_resources)) printf("image resize: %s\n", why);
 
     const Bytes before(g_resources + 0x2850, g_resources + 0x3170);
-    const std::vector<File> odd = OddFiles();
+    std::vector<File> odd = OddFiles();
+    const std::vector<File> jpegs = OddJpegs();
     std::vector<File> backgrounds = Collect(Game + L"garrysmod\\backgrounds", 16);
-    TestEqual(odd, folder(), "made files");
+    TestEqual(odd, folder(), "made PNG files");
+    TestEqual(jpegs, folder(), "made JPEG files");
+    printf("enlarging\n");
+    TestBlend();
+    odd.insert(odd.end(), jpegs.begin(), jpegs.end());
     std::vector<File> damaged;
     std::mt19937 random(5);
     std::vector<File> icons;
@@ -573,6 +672,12 @@ int wmain(int argc, wchar_t** argv)
         TestEqual(backgrounds, folder(), "the game's backgrounds");
         TestStore(backgrounds.front(), folder());
         backgrounds.resize((std::min)(backgrounds.size(), size_t(6)));
+        for (const bool progressive : { false, true })
+        {
+            testjpeg::Kind kind = { 1920, 1080, { { 2, 2 }, { 1, 1 }, { 1, 1 } }, progressive };
+            kind.largest = 20;
+            backgrounds.push_back({ progressive ? "made, progressive" : "made, no restart markers", testjpeg::Encoder::Make(kind, 1) });
+        }
         TestTimes(backgrounds, folder());
     }
     TestLimit(folder());

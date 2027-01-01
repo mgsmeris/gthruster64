@@ -55,6 +55,30 @@ struct LodGeometry {
     std::vector<int32_t> decalBoneRemap;        // StudioLodData::hwMorphDecalBoneRemap points here
 };
 
+// One mesh a body and a skin show in a LOD, as a draw asks for it, or the head of such a list: `of` and `lod` are then what it is for and
+// `count` entries follow.
+struct ShownMesh {
+    struct Selection {
+        int32_t body, skin;
+        bool operator==(const Selection&) const = default;
+    };
+    union {
+        void* material;      // the model's own, null when it has none
+        Selection of;
+    };
+    union {
+        uint32_t mesh;
+        uint32_t count;
+    };
+    union {
+        int16_t texture;     // of the .mdl, which an override by index goes by
+        int16_t lod;
+    };
+    int16_t eye = -1;        // index into HardwareModel::eyes
+};
+
+#pragma warning(push)
+#pragma warning(disable : 4324)   // padded by alignas: wanted, what every draw asks lies on one cache line
 // The object behind a published studiohwdata_t. `lods` must stay the first member (see the file comment).
 struct HardwareModel {
     std::array<StudioLodData, kMaxLods> lods{};
@@ -65,7 +89,15 @@ struct HardwareModel {
     std::array<std::vector<StudioMeshGroup>, kMaxLods> stockGroups;
     std::vector<EyeData> eyes;
     BodyTable body;
-    int numBones = 0;
+    // What every draw asks, on one cache line. The jobs read it too, so `lastUseFrame` is only written when it changes.
+    alignas(64) int numBones = 0;
+    int bodyValues = 0;                 // a body this much higher shows the same (BodyTable::distinctBodies); 0: none is known to
+    uint32_t lodsWithGroups = 0;        // a bit per LOD
+    bool hasEyes = false;
+    uint64_t lastUseFrame = 0;          // game thread: the last frame that drew it, which the model outlives (draw_request.h)
+    // Game thread: the meshes of every LOD, body and skin drawn so far in one piece (draw_request.cpp, shownMeshes). Only added to, so that a
+    // place in it holds while a proxy draws the same model with another body.
+    std::vector<ShownMesh> shown;
     std::vector<FlexRecord> flexRecords;
     std::vector<BonePalette> palettes;          // shared by every LOD's ranges
     std::vector<BonePose> bonePoses;            // per bone of the file; empty for a static prop (bone_pose.h)
@@ -86,9 +118,6 @@ struct HardwareModel {
     // asynchronous build makes it on a worker (model_build.h); finishModel() on its own leaves it empty.
     std::vector<uint8_t> optimizedData;
     GeometryService* service = nullptr;
-    // Draw lifetime (draw_request.h), game thread only: frames that may still read this model, and the last one that drew it.
-    int framePins = 0;
-    uint64_t lastUseFrame = 0;
     // Whether one of `materials` shows where the model is hidden (StudioRenderFront::staticPropDrawsPastDepth), as asked in that frame.
     uint64_t pastDepthFrame = UINT64_MAX;
     bool pastDepth = false;
@@ -113,6 +142,7 @@ struct HardwareModel {
     // Game thread. Gives them back, once: a model that holds none is left alone.
     void releaseMaterials();
 };
+#pragma warning(pop)
 
 struct FinishResult {
     uint32_t headerFlagsToSet = 0;               // bits the materials add to studiohdr_t::flags (stock writes them at LoadModel)

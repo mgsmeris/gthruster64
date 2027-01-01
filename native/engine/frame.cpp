@@ -131,6 +131,8 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
 {
     EngineCalls& c = g_calls;
     auto* state = reinterpret_cast<int*>(c.engine + OffState);
+    const bool team = G64HasTeam(g_core);
+    if (team) g_core->TeamFrameBegin();
     if (*state >= 1 && *state <= 3) c.hostState(frameTime);
     const int next = *reinterpret_cast<int*>(c.engine + OffNextState);   // the host frame may have asked for a change
     if (next != *state)
@@ -139,6 +141,7 @@ void StagesRunStages(void*, uint64_t frame, float frameTime)
         if (next == 2 || next == 3)
             reinterpret_cast<StateChangeFn>((*reinterpret_cast<void***>(c.engine))[SlotStateChange])(c.engine, next == 2 ? 1 : 2);
     }
+    if (team) g_core->TeamFrameEnd();
     if (c.inProfiledScope) c.profileExit(c.profile);
     g_pacer->RenderDone(frame - 1);
 }

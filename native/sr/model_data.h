@@ -111,6 +111,15 @@ struct BodyTable {
         const int index = selectedIndex(bodyPart, body);
         return index < 0 ? nullptr : &models[bodyParts[bodyPart].firstModel + static_cast<uint32_t>(index)];
     }
+    // How many body values there are until they select the same models again; 0 when the parts do not count through them in the usual way.
+    int distinctBodies() const {
+        int64_t values = 1;
+        for (const BodyPartData& part : bodyParts) values = (std::max)(values, static_cast<int64_t>((std::max)(part.base, 1)) * (std::max)(part.numModels, 1));
+        const bool regular = values <= INT32_MAX && std::all_of(bodyParts.begin(), bodyParts.end(), [&](const BodyPartData& part) {
+            return values % (static_cast<int64_t>((std::max)(part.base, 1)) * (std::max)(part.numModels, 1)) == 0;
+        });
+        return regular ? static_cast<int>(values) : 0;
+    }
     // Texture index of a mesh's skin-ref slot in a skin family (a family out of range uses the first).
     int textureOf(int skin, int slot) const {
         if (numSkinRef == 0 || slot < 0 || slot >= numSkinRef) return 0;

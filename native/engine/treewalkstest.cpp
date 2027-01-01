@@ -1,11 +1,13 @@
 // Offline test of treewalks.h with the installed engine.dll, which is mapped but not started, and the trees of the game's own maps, laid
 // out in memory as Map_LoadModel leaves them, with the map's own visibility.
 //
-// The engine's two walks and the rewritten ones run from the same state: the leaves and surfaces handed on, their order, the marks of
+// The engine's three walks and the rewritten ones, alone and with the frame helpers, run from the same state: the leaves and surfaces handed on, their order, the marks of
 // the surfaces and the water found must be the same. Views from random places, with areas that are closed or have a frustum of their own,
 // nodes the engine calls inside or outside of the test, planes and nodes with NaNs, water in random leaves, and every console variable.
 // Then the patches: the engine's own functions around the calls, a map load, and the way back.
 // "bench" times both.
+#include "testmap.h"
+#include "testhelpers.h"
 #include "treewalks.h"
 
 #include <algorithm>
@@ -19,9 +21,12 @@ namespace
 {
 using treewalks::At;
 namespace tw = treewalks;
+using testmap::MapFolder;
+using testmap::World;
+constexpr int AreaCount = 256;
+namespace bsp = testmap::bsp;
 
 const wchar_t* const EnginePath = L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64\\engine.dll";
-const char* const MapFolder = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\garrysmod\\maps\\";
 
 int g_failures;
 void Check(bool ok, const char* what)
@@ -32,6 +37,7 @@ void Check(bool ok, const char* what)
 }
 
 unsigned char* g_image;
+const G64Core* g_helpers;
 
 template <class T> void Poke(size_t rva, const T& value) { enginepatch::WriteCode(g_image + rva, &value, sizeof value); }
 
@@ -41,186 +47,6 @@ template <class Function> void Replace(size_t rva, Function* target)
     enginepatch::WriteAbsoluteJump(jump, reinterpret_cast<const void*>(target));
     enginepatch::WriteCode(g_image + rva, jump, sizeof jump);
 }
-
-// ---- the map ----------------------------------------------------------------------------------------------------
-
-namespace bsp
-{
-enum Lump { Planes = 1, Visibility = 4, Nodes = 5, Faces = 7, Leaves = 10, LeafFaces = 16, HdrFaces = 58 };
-struct PlaneRecord { float normal[3], distance; int type; };
-struct NodeRecord { int plane, children[2]; int16_t minimum[3], maximum[3]; uint16_t firstFace, faceCount; int16_t area, padding; };
-struct LeafRecord { int contents; int16_t cluster, areaAndFlags, minimum[3], maximum[3]; uint16_t firstFace, faceCount, firstBrush, brushCount; int16_t water, padding; };
-struct FaceRecord { uint16_t plane; uint8_t side, onNode; char rest[52]; };
-static_assert(sizeof(PlaneRecord) == 20 && sizeof(NodeRecord) == 32 && sizeof(LeafRecord) == 32 && sizeof(FaceRecord) == 56);
-}
-
-constexpr int AreaCount = 256;
-
-class World
-{
-public:
-    bool Load(const std::string& path)
-    {
-        FILE* file = nullptr;
-        if (fopen_s(&file, path.c_str(), "rb")) return false;
-        std::fseek(file, 0, SEEK_END);
-        file_.resize(static_cast<size_t>(std::ftell(file)));
-        std::rewind(file);
-        const bool read = std::fread(file_.data(), 1, file_.size(), file) == file_.size();
-        std::fclose(file);
-        if (!read) return false;
-        AddSurfaces();
-        AddTree();
-        Publish();
-        return true;
-    }
-
-    char* Data() { return world_; }
-    char* Root() { return nodes_.data(); }
-    int Surfaces() const { return surfaceCount_; }
-    int Nodes() const { return nodeCount_; }
-    int Leaves() const { return leafCount_; }
-    char* Node(int i) { return nodes_.data() + static_cast<size_t>(i) * tw::node::Size; }
-    char* Leaf(int i) { return leaves_.data() + static_cast<size_t>(i) * tw::leaf::Size; }
-    const bsp::LeafRecord& Record(int i) const { return leafRecords_[i]; }
-    std::vector<bsp::PlaneRecord>& Planes() { return planes_; }
-
-    int LeafAt(const float (&point)[3]) const
-    {
-        int index = 0;
-        while (index >= 0)
-        {
-            const bsp::PlaneRecord& plane = planes_[static_cast<size_t>(nodeRecords_[index].plane)];
-            const float along = point[0] * plane.normal[0] + point[1] * plane.normal[1] + point[2] * plane.normal[2];
-            index = nodeRecords_[index].children[along < plane.distance];
-        }
-        return ~index;
-    }
-
-    // As R_MarkLeaves: the leaves of the clusters seen from `leaf`, and every node above them.
-    void MarkVisible(int leaf, int frame)
-    {
-        const int* const header = reinterpret_cast<const int*>(visibility_);
-        const size_t rowSize = static_cast<size_t>(header[0] + 7) / 8;
-        std::vector<uint8_t> row;
-        const int from = leafRecords_[leaf].cluster;
-        if (from < 0) row.assign(rowSize, 0xFF);
-        else
-            for (const uint8_t* packed = reinterpret_cast<const uint8_t*>(visibility_ + header[1 + 2 * from]); row.size() < rowSize; packed++)
-            {
-                if (*packed) row.push_back(*packed);
-                else row.insert(row.end(), *++packed, 0);
-            }
-        for (int i = 0; i < leafCount_; i++)
-        {
-            const int cluster = leafRecords_[i].cluster;
-            if (cluster < 0 || !(row[static_cast<size_t>(cluster) / 8] >> cluster % 8 & 1)) continue;
-            for (char* node = Leaf(i); node && At<int>(node, tw::node::VisFrame) != frame; node = At<char*>(node, tw::node::Parent))
-                At<int>(node, tw::node::VisFrame) = frame;
-        }
-    }
-
-private:
-    template <class T> const T* Lump(int which, int& count) const
-    {
-        constexpr size_t Directory = 8, Entry = 16;
-        const char* const entry = file_.data() + Directory + static_cast<size_t>(which) * Entry;
-        count = At<int>(entry, 4) / static_cast<int>(sizeof(T));
-        return reinterpret_cast<const T*>(file_.data() + At<int>(entry, 0));
-    }
-
-    char* Surface(int i) { return surfaces_.data() + static_cast<size_t>(i) * tw::surface::Size; }
-
-    void AddSurfaces()
-    {
-        int count;
-        const auto planes = Lump<bsp::PlaneRecord>(bsp::Planes, count);
-        planes_.assign(planes, planes + count);
-        auto faces = Lump<bsp::FaceRecord>(bsp::HdrFaces, surfaceCount_);
-        if (!surfaceCount_) faces = Lump<bsp::FaceRecord>(bsp::Faces, surfaceCount_);
-        surfaces_.resize(static_cast<size_t>(surfaceCount_) * tw::surface::Size);
-        for (int i = 0; i < surfaceCount_; i++)
-        {
-            const uint32_t twoSided = i % 29 ? 0 : tw::SeenFromBothSides | tw::LeafSeenFromBothSides;
-            At<uint32_t>(Surface(i), tw::surface::Flags) = (faces[i].onNode ? tw::surface::OnNode : 0) | (faces[i].side ? tw::FacesBack : 0) | twoSided;
-            At<const void*>(Surface(i), tw::surface::Plane) = &planes_[faces[i].plane];
-        }
-        const auto listed = Lump<uint16_t>(bsp::LeafFaces, count);
-        for (int i = 0; i < count; i++) marks_.push_back(Surface(listed[i]));
-    }
-
-    template <class Record> static void SetBox(char* node, const Record& record)
-    {
-        for (size_t axis = 0; axis < 3; axis++)
-        {
-            At<float>(node, tw::node::Centre + 4 * axis) = 0.5f * static_cast<float>(record.minimum[axis] + record.maximum[axis]);
-            At<float>(node, tw::node::Extents + 4 * axis) = 0.5f * static_cast<float>(record.maximum[axis] - record.minimum[axis]);
-        }
-    }
-
-    void AddTree()
-    {
-        int visibilitySize;
-        visibility_ = Lump<char>(bsp::Visibility, visibilitySize);
-        nodeRecords_ = Lump<bsp::NodeRecord>(bsp::Nodes, nodeCount_);
-        leafRecords_ = Lump<bsp::LeafRecord>(bsp::Leaves, leafCount_);
-        nodes_.resize(static_cast<size_t>(nodeCount_) * tw::node::Size);
-        leaves_.resize(static_cast<size_t>(leafCount_) * tw::leaf::Size);
-        for (int i = 0; i < leafCount_; i++)
-        {
-            constexpr int AreaBits = 0x1FF;
-            const bsp::LeafRecord& record = leafRecords_[i];
-            char* const leaf = Leaf(i);
-            At<int>(leaf, tw::node::Contents) = record.contents & INT_MAX;
-            At<int16_t>(leaf, tw::node::Area) = static_cast<int16_t>(record.areaAndFlags & AreaBits);
-            SetBox(leaf, record);
-            At<int16_t>(leaf, tw::leaf::Water) = record.water;
-            At<uint16_t>(leaf, tw::leaf::FirstMark) = record.firstFace;
-            At<uint16_t>(leaf, tw::leaf::MarkCount) = record.faceCount;
-            const auto first = marks_.begin() + record.firstFace;
-            const auto onNode = [](const char* s) { return (At<uint32_t>(s, tw::surface::Flags) & tw::surface::OnNode) != 0; };
-            At<int16_t>(leaf, tw::leaf::NodeMarkCount) = static_cast<int16_t>(std::stable_partition(first, first + record.faceCount, onNode) - first);
-        }
-        for (int i = 0; i < nodeCount_; i++)
-        {
-            const bsp::NodeRecord& record = nodeRecords_[i];
-            char* const node = Node(i);
-            At<int>(node, tw::node::Contents) = tw::PlainNode;
-            At<int16_t>(node, tw::node::Area) = record.area;
-            SetBox(node, record);
-            At<const void*>(node, tw::node::Plane) = &planes_[static_cast<size_t>(record.plane)];
-            At<uint16_t>(node, tw::node::FirstSurface) = record.firstFace;
-            At<uint16_t>(node, tw::node::SurfaceCount) = record.faceCount;
-            for (size_t side = 0; side < 2; side++)
-            {
-                const int index = record.children[side];
-                char* const child = index >= 0 ? Node(index) : Leaf(~index);
-                At<char*>(node, tw::node::Front + side * sizeof(char*)) = child;
-                At<char*>(child, tw::node::Parent) = node;
-            }
-        }
-    }
-
-    void Publish()
-    {
-        At<int>(world_, tw::world::LeafCount) = leafCount_;
-        At<char*>(world_, tw::world::Leaves) = leaves_.data();
-        At<int>(world_, tw::world::NodeCount) = nodeCount_;
-        At<char*>(world_, tw::world::Nodes) = nodes_.data();
-        At<int>(world_, tw::world::SurfaceCount) = surfaceCount_;
-        At<char*>(world_, tw::world::Surfaces) = surfaces_.data();
-        At<char**>(world_, tw::world::MarkSurfaces) = marks_.data();
-    }
-
-    std::vector<char> file_, surfaces_, nodes_, leaves_;
-    std::vector<bsp::PlaneRecord> planes_;
-    std::vector<char*> marks_;
-    const char* visibility_ = nullptr;
-    const bsp::NodeRecord* nodeRecords_ = nullptr;
-    const bsp::LeafRecord* leafRecords_ = nullptr;
-    int surfaceCount_ = 0, nodeCount_ = 0, leafCount_ = 0;
-    char world_[0x200] = {};
-};
 
 // ---- the view ---------------------------------------------------------------------------------------------------
 
@@ -289,18 +115,31 @@ struct Scene
 
 // ---- what the walks hand on ---------------------------------------------------------------------------------------
 
-enum class Kind { Leaf, Displacements, Surface };
+enum class Added { Leaf, Displacements, Surface, Depth };
 struct Step
 {
-    Kind kind;
+    Added kind;
     intptr_t what;
+    uint32_t group = 0;
+    int sortId = 0;
     bool operator==(const Step&) const = default;
 };
 std::vector<Step> g_steps;
 
-void AddLeaf(char*, char* leaf) { g_steps.push_back({ Kind::Leaf, reinterpret_cast<intptr_t>(leaf) }); }
-void AddDisplacements(char*, char* leaf) { g_steps.push_back({ Kind::Displacements, reinterpret_cast<intptr_t>(leaf) }); }
-void AddSurface(char*, char* surface) { g_steps.push_back({ Kind::Surface, reinterpret_cast<intptr_t>(surface) }); }
+void AddLeaf(char*, char* leaf) { g_steps.push_back({ Added::Leaf, reinterpret_cast<intptr_t>(leaf) }); }
+void AddDisplacements(char*, char* leaf) { g_steps.push_back({ Added::Displacements, reinterpret_cast<intptr_t>(leaf) }); }
+void AddToGroup(char* groups, char* surface, uint32_t group, int sortId)
+{
+    g_steps.push_back({ Added::Depth, reinterpret_cast<intptr_t>(groups) ^ reinterpret_cast<intptr_t>(surface), group, sortId });
+}
+constexpr int SortIds = 40;
+struct Materials
+{
+    const void* methods[tw::SlotSortIdCount / sizeof(void*) + 1] = {};
+    const void* const* table = methods;
+    Materials() { methods[tw::SlotSortIdCount / sizeof(void*)] = reinterpret_cast<const void*>(+[](char*) { return SortIds; }); }
+} g_materials;
+void AddSurface(char*, char* surface) { g_steps.push_back({ Added::Surface, reinterpret_cast<intptr_t>(surface) }); }
 
 struct WorldList
 {
@@ -375,14 +214,28 @@ void TestViews(World& world, int views)
         constexpr int Starts[] = { tw::AllSides, tw::AllSides, tw::AllSides, tw::Inside, 0, 5 };
         const int planes = Starts[random() % std::size(Starts)];
         const WorldResult expected = WalkList(Shipped<tw::WorldFn>(tw::WalkNodes), world, list, planes);
-        different += WalkList(tw::WalkWorld, world, list, planes) != expected;
+        const WorldResult expectedDepth = WalkList(Shipped<tw::WorldFn>(tw::WalkDepthNodes), world, list, planes);
+        for (const G64Core* const core : { static_cast<const G64Core*>(nullptr), g_helpers })
+        {
+            const testhelpers::Frame frame(g_helpers);
+            tw::g_core = core;
+            // The second time the size of the first decides whether the helpers are asked.
+            for (int time = 0; time < 2; time++)
+            {
+                different += WalkList(tw::WalkWorld, world, list, planes) != expected;
+                different += WalkList(tw::WalkWorldDepth, world, list, planes) != expectedDepth;
+            }
+        }
         steps += expected.steps.size();
 
         const WaterResult water = FindWater(Shipped<tw::WaterFn>(tw::FindWater), world, scene);
         waterDifferent += FindWater(tw::SearchWater, world, scene) != water;
         found += !water.none;
     }
-    std::printf("  %d views, %.0f steps each, water found in %d\n", views, static_cast<double>(steps) / views, found);
+    G64TeamStats team{};
+    g_helpers->TeamRead(&team);
+    std::printf("  %d views, %.0f steps each, water found in %d; %llu loops so far, %llu with a helper\n", views, static_cast<double>(steps) / views, found,
+                static_cast<unsigned long long>(team.loops), static_cast<unsigned long long>(team.helped));
     Check(steps > 0 && found > 0 && found < views, "the views see the map, and water in some");
     Check(!different, "the world lists are the same");
     Check(!waterDifferent, "the same water is found");
@@ -455,7 +308,7 @@ void TestPatches(World& world)
     }
     // The functions with bytes changed above get them back for the check of the build.
     Poke(RvaSetupAreas, static_cast<unsigned char>(0x48));
-    const char* const why = tw::Install(g_image);
+    const char* const why = tw::Install(g_image, g_helpers);
     if (why) std::printf("  %s\n", why);
     Check(!why && tw::Installed(), "the patches are installed");
     Check(tw::Install(g_image) != nullptr, "a second installation is refused");
@@ -513,37 +366,40 @@ void NoLeaf(char*, char*) {}
 void Bench(World& world)
 {
     // The time is that of the walks alone.
-    for (const size_t rva : { tw::RvaAddLeaf, tw::RvaAddDisplacements, tw::RvaAddSurface }) Replace(rva, NoLeaf);
+    for (const size_t rva : { tw::RvaAddLeaf, tw::RvaAddDisplacements, tw::RvaAddSurface, tw::RvaAddToGroup }) Replace(rva, NoLeaf);
+    enum Walk { WaterInView, WorldInView, DepthList, Walks };
+    enum Way { Engine, Rewritten, WithHelpers, Ways };
+    const char* const names[Walks] = { "water in view", "world list", "depth list" };
     for (const bool cold : { false, true })
     {
         Random random(5);
         SpreadWater(world, random, 500);
         Scene scene;
         WorldList list(world.Surfaces());
-        std::vector<double> times[2][2];
-        for (int view = 0; view < 300; view++)
+        std::vector<double> times[Walks][Ways];
+        for (int view = 0; view < 200; view++)
         {
             scene.Move(world, random, true);
-            for (int run = 0; run < 4; run++)
+            for (int run = 0; run < 2 * Ways; run++)
             {
-                const int ours = (run + view) % 2;
-                const auto measure = [&](int what, auto call)
+                const Way way = static_cast<Way>((run + view) % Ways);
+                tw::g_core = way == WithHelpers ? g_helpers : nullptr;
+                const auto measure = [&](Walk what, auto call)
                 {
+                    list.Clear();
                     if (cold) EmptyCaches();
+                    const testhelpers::Frame frame(g_helpers);
                     const double time = Microseconds(call);
-                    if (cold || run >= 2) times[what][ours].push_back(time);   // else the first runs only fill the caches
+                    if (cold || run >= Ways) times[what][way].push_back(time);   // else the first runs only fill the caches
                 };
-                measure(0, [&] { FindWater(ours ? tw::SearchWater : Shipped<tw::WaterFn>(tw::FindWater), world, scene); });
-                list.Clear();
-                measure(1, [&] { (ours ? tw::WalkWorld : Shipped<tw::WorldFn>(tw::WalkNodes))(list.bytes, world.Root(), tw::AllSides); });
+                measure(WaterInView, [&] { FindWater(way == Engine ? Shipped<tw::WaterFn>(tw::FindWater) : tw::SearchWater, world, scene); });
+                measure(WorldInView, [&] { (way == Engine ? Shipped<tw::WorldFn>(tw::WalkNodes) : tw::WalkWorld)(list.bytes, world.Root(), tw::AllSides); });
+                measure(DepthList, [&] { (way == Engine ? Shipped<tw::WorldFn>(tw::WalkDepthNodes) : tw::WalkWorldDepth)(list.bytes, world.Root(), tw::AllSides); });
             }
         }
-        const char* const names[] = { "water in view", "world list" };
-        for (int what = 0; what < 2; what++)
-        {
-            const double shipped = Median(times[what][0]), rewritten = Median(times[what][1]);
-            std::printf("  %s, %s: %.1f us, now %.1f\n", cold ? "caches emptied" : "in the caches", names[what], shipped, rewritten);
-        }
+        for (int what = 0; what < Walks; what++)
+            std::printf("  %s, %s: %.1f us, now %.1f, with helpers %.1f\n", cold ? "caches emptied" : "in the caches", names[what], Median(times[what][Engine]),
+                        Median(times[what][Rewritten]), Median(times[what][WithHelpers]));
     }
 }
 }
@@ -553,11 +409,15 @@ int main(int argc, char** argv)
     // Mapped with its relocations, but without its imports and without running anything of it.
     g_image = reinterpret_cast<unsigned char*>(LoadLibraryExW(EnginePath, nullptr, DONT_RESOLVE_DLL_REFERENCES));
     if (!g_image) { std::printf("treewalks: engine.dll not loaded\nFAILED\n"); return 1; }
+    g_helpers = testhelpers::Start();
+    if (!g_helpers) { std::printf("treewalks: gthruster64_core.dll is not beside the test\nFAILED\n"); return 1; }
     const bool bench = argc > 1 && !strcmp(argv[1], "bench");
     tw::g_engine = reinterpret_cast<char*>(g_image);
     Replace(tw::RvaAddLeaf, AddLeaf);
     Replace(tw::RvaAddDisplacements, AddDisplacements);
     Replace(tw::RvaAddSurface, AddSurface);
+    Replace(tw::RvaAddToGroup, AddToGroup);
+    Poke(tw::RvaMaterials, &g_materials.table);
 
     bool patchesTested = false;
     for (const char* const map : { "gm_construct", "gm_flatgrass" })

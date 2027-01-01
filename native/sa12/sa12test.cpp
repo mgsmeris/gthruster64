@@ -107,6 +107,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "warmtest.inc"
 #include "heaptest.inc"
 #include "meshheaptest.inc"
+#include "uploadblockstest.inc"
 #include "qualitytest.inc"
 #include "scenefxtest.inc"
 #include "hdrtest.inc"
@@ -926,6 +927,7 @@ int main(int argc, char** argv)
             }
 
             HeapTests(api, dev);
+            UploadBlockTests();
             ImageQualityTests(api, dev);
             SceneEffectTests(api, dev);
             hdrtest::HdrOutputTests(api, dev);

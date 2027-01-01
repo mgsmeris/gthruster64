@@ -134,6 +134,7 @@ void StudioRenderFront::Disconnect() {
         services_->front->finish();   // the frames in flight draw decals and models the drawer keeps alive
         services_->front->setPendingFlush(nullptr, nullptr);
     }
+    if (drawer_) drawer_->awaitJobs();   // this DLL may be unloaded next
     drawer_.reset();
     extension_.detach();
     releaseArrivedMaterials(true);
@@ -221,7 +222,7 @@ void StudioRenderFront::UnloadModel(StudioHardwareData* hardwareData) {
 
 void StudioRenderFront::RefreshStudioHdr(void*, StudioHardwareData*) {}
 
-void StudioRenderFront::SetEyeViewTarget(const void*, int, const Vec3& worldPosition) { context_.editView().eyeTarget = worldPosition; }
+void StudioRenderFront::SetEyeViewTarget(const void*, int, const Vec3& worldPosition) { context_.setEyeTarget(worldPosition); }
 
 int StudioRenderFront::GetNumAmbientLightSamples() { return kAmbientCubeSides; }
 const Vec3* StudioRenderFront::GetAmbientLightDirections() { return kAmbientDirections; }
@@ -234,7 +235,7 @@ void StudioRenderFront::SetAmbientLightColorsVec3(const Vec3* colors) {
 
 void StudioRenderFront::SetAmbientLightColorsVec4(const Vec4* colors) {
     std::copy_n(colors, kAmbientCubeSides, context_.editLighting().ambientCube);
-    if (attached()) services_->front->setAmbientCube(context_.current().lighting.ambientCube);
+    if (attached()) services_->front->setAmbientCube(context_.lighting().ambientCube);
 }
 
 void StudioRenderFront::SetLocalLights(int numLights, const LightDesc* lights) {
@@ -330,6 +331,7 @@ DrawArgs StudioRenderFront::argsFor(const DrawModelInfo& info, StudioHardwareDat
         if (info.staticLighting) args.decalLighting = decalLightingOf(info);
     }
     args.eyeGlint = glint_.get();
+    args.lighting = &context_.lighting();
     args.glintOptions = {cvars_.glintAlwaysDraw(), cvars_.glintProcedural(), context_.current().config.eyeGlintPixelWidthLodThreshold};
     if (passes & (kPassShadows | kPassLitDecals)) {
         args.shadows = shadows_.data();
@@ -417,6 +419,7 @@ void StudioRenderFront::DrawModel(DrawModelResults* results, const DrawModelInfo
     if (results) *results = DrawModelResults{};
     StudioHardwareData* hardware = static_cast<StudioHardwareData*>(info.hardwareData);
     if (!attached() || !info.studioHdr || !hardware || hardware->numLods == 0 || !hardware->lods || !boneToWorld) return;
+    expectDraw(hardwareModelOf(hardware));
     const MdlHeader& header = *static_cast<const MdlHeader*>(info.studioHdr);
     const BoneMatrix* bones = asBones(boneToWorld);
     // Whoever locks a block draws from it once and writes nothing to it afterwards: the engine (0x107910, 0x103E80 with 0x104450) and the
@@ -548,9 +551,10 @@ bool StudioRenderFront::pictureOf(const DrawModelInfo& info, const Matrix3x4& mo
     const int32_t shown[] = {header.checksum, info.skin, info.body, flags};
     picture->identity = hashBytes(shown, sizeof shown, identity);
 
+    const LightingState& lighting = context_.lighting();
     uint64_t appearance = hashBytes(block.color, sizeof block.color, 0);
-    appearance = hashBytes(block.lighting.ambientCube, sizeof block.lighting.ambientCube, appearance);
-    appearance = hashBytes(block.lighting.lights, static_cast<size_t>(block.lighting.lightCount) * sizeof(LightDesc), appearance);
+    appearance = hashBytes(lighting.ambientCube, sizeof lighting.ambientCube, appearance);
+    appearance = hashBytes(lighting.lights, static_cast<size_t>(lighting.lightCount) * sizeof(LightDesc), appearance);
     if (const auto* colors = static_cast<const ColorMeshInfo*>(info.colorMeshes)) {
         const uint64_t stream[] = {reinterpret_cast<uintptr_t>(colors->mesh), static_cast<uint64_t>(colors->vertexOffsetInBytes)};
         appearance = hashBytes(stream, sizeof stream, appearance);

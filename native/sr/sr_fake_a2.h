@@ -97,6 +97,13 @@ public:
 
     bool staticPropHidden(const float low[3], const float high[3], const float modelToWorld[3][4], BoxOf) override { return boxIsHidden && boxIsHidden(low, high, modelToWorld); }
     bool hidesLate() override { return hidesLateNow; }
+    // Materials with proxies: run for the material, and may change what isTranslucent answers for it.
+    std::function<void(void* material)> proxies;
+    std::function<bool(void* material)> materialIsTranslucent;
+    bool hasProxies(void*) override { return proxies != nullptr; }
+    bool modulate(void*, const float*, float) override { return proxies != nullptr; }
+    void runProxies(void* material, void*) override { if (proxies) proxies(material); }
+    bool isTranslucent(void* material) override { return materialIsTranslucent && materialIsTranslucent(material); }
     bool drawsPastDepth(void* material) override { return materialDrawsPastDepth && materialDrawsPastDepth(material); }
 
     // The light on the material system's context: what the front was last given.
