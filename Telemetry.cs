@@ -57,6 +57,7 @@ struct TmFrame
     public float GcMs;   // Lua collector time in the frame (the native field was padding before 0.2.24: 0 from older modules)
     public float GpuMs;  // GPU busy time of the latest finished frame, D3D12 (padding before 0.2.80: 0 from older modules)
     public float RenderBusyMs;   // our material system: the render thread's busy time since the last frame
+    public uint Generated;       // pictures generated since the last frame (the native field was padding before: 0 from older modules)
 }
 
 /// <summary>telemetry::Event.</summary>

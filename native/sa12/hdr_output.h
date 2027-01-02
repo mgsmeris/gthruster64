@@ -180,18 +180,21 @@ public:
         scenesCaptured++;
     }
 
-    // The output pass from the canvas (in CanvasIdleState) into `target`, a buffer of SwapFormat in the present state,
-    // where it is left. Binds its own heap, root signature and target.
-    void Compose(ID3D12GraphicsCommandList* l, ID3D12Resource* target, D3D12_CPU_DESCRIPTOR_HANDLE rtv)
+    // The output pass from the canvas (in CanvasIdleState) into `target`, a picture of SwapFormat in the state `idle`,
+    // where it is left: a buffer of the swap chain, or the picture without the interface (Frame::TakeInterfaceFreePicture).
+    // Binds its own heap, root signature and target.
+    void Compose(ID3D12GraphicsCommandList* l, ID3D12Resource* target, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const hdr::ComposeConstants& c,
+                 D3D12_RESOURCE_STATES idle = D3D12_RESOURCE_STATE_PRESENT)
     {
-        Transition(l, { { target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET } });
+        Transition(l, { { target, idle, D3D12_RESOURCE_STATE_RENDER_TARGET } });
         fx.Begin(l, srvHeap.Get(), width, height);
-        const hdr::ComposeConstants c{ PaperWhite(), display.peakNits, captured ? 1.0f : 0.0f };
         fx.Draw(l, 0, rtv, SrvGpu(CanvasView), SrvGpu(SceneView), &c);
-        Transition(l, { { target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT } });
+        Transition(l, { { target, D3D12_RESOURCE_STATE_RENDER_TARGET, idle } });
     }
     // The next frame has no scene until one is captured.
     void NewFrame() { captured = false; }
+    // What the pass takes now; the settings screen can move the paper white at any time.
+    hdr::ComposeConstants Constants() const { return { PaperWhite(), display.peakNits, captured ? 1.0f : 0.0f }; }
 
     // HDR cannot be used: it stays off until the display or the switch changes.
     bool Refuse(const char* why)

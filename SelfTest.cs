@@ -179,6 +179,17 @@ static class SelfTest
             var s = Bench.Compute(shortRun);
             Check(Near(s.Low1Fps, 20) && Near(s.Low01Fps, 20) && s.MedianMs == 10, "under 100 frames: 1% low from the slowest frame");
 
+            // generated pictures: beside the game's frames, never among them
+            var withGenerated = Bench.Compute(series.Select(f => { f.Generated = 1; return f; }).ToList());
+            Check(withGenerated.AvgFps == b.AvgFps && withGenerated.Low1Fps == b.Low1Fps && Bench.GeneratedShare(withGenerated) == 1 &&
+                  Bench.Summary(withGenerated).Contains("Game: 96 fps. Shown: 192 pictures per second, 96 of them generated.") && !Bench.Summary(b).Contains("enerated"),
+                "generated pictures change no figure of the game and are named apart");
+            Check(Bench.ShownLine(71.6, 71.5) == "Game: 72 fps. Shown: 144 pictures per second, 72 of them generated.", "the three figures add up after rounding");
+            var refused = Bench.CompareText(b, withGenerated, "a", "b");
+            Check(refused.Contains("Not compared: B ran with generated frames, A without") && !refused.Contains("average fps") &&
+                  Bench.CompareText(withGenerated, withGenerated, "a", "b").Contains("average fps"), "with and without them is not compared, and why is said");
+            Check(Bench.WhyNotComparable(Bench.GeneratedShare(new BenchResult()), Bench.GeneratedShare(b)) == null, "a result from before there were any counts as without");
+
             // save + load
             var dir = Path.Combine(Path.GetTempPath(), "gthruster64-selftest-" + Environment.ProcessId);
             b.Name = "unit";

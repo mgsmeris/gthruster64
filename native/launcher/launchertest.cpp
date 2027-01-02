@@ -1,9 +1,12 @@
 // Offline tests of the launcher's logic (launcher_core.h): integrity repair, the game build
-// check, Steam launch option edits, the start command and the update consent rule. Everything
-// happens in a temporary folder; Steam's own files and the game are not touched.
-#include "launcher_core.h"
+// check, Steam launch option edits, the start command and the update consent rule, and of the files of
+// AMD and NVIDIA (launcher_dependencies.h). Everything happens in a temporary folder; Steam's own files and
+// the game are not touched, and nothing uses the network.
+#include "launcher_dependencies.h"
 #include <shellapi.h>
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "shell32.lib")
 
 using namespace gtl;
@@ -34,6 +37,241 @@ static bool HasOption(const std::vector<Option>& options, const char* key, bool 
 {
     for (auto& o : options) if (o.key == key) return o.on == on;
     return false;
+}
+
+// An entry of dependencies.txt for a file with this content.
+static std::string DependencyEntry(const std::wstring& tmp, const std::string& name, const std::string& content, const std::string& neededBy, const std::string& more = "")
+{
+    const std::wstring file = Join(tmp, L"entry.bin");
+    WriteAll(file, content);
+    return "file " + name + "\nsize " + std::to_string(content.size()) + "\nsha256 " + Sha256File(file) + "\nversion 1.2\nsigner Maker Corporation\nmaker Maker\n" +
+           "url https://files.example/" + name + "\nlicense https://files.example/license\nneeded-by " + neededBy + "\nfeature FSR\n" + more;
+}
+static size_t CountDependencies(const std::wstring& tmp, const std::string& text)
+{
+    WriteAll(Join(tmp, L"list.txt"), text);
+    return ReadDependencies(Join(tmp, L"list.txt")).size();
+}
+static std::string With(std::string text, const std::string& from, const std::string& to)
+{
+    return text.replace(text.find(from), from.size(), to);
+}
+
+// The list, and which files the launcher asks about.
+static void TestDependencyList(const std::wstring& tmp)
+{
+    const std::string good = DependencyEntry(tmp, "maker_a.dll", "content a", "g64fsr.dll"), other = DependencyEntry(tmp, "maker_b.dll", "content b", "g64dlaa.dll", "gpu nvidia\n");
+    Check(CountDependencies(tmp, "# comment\n" + good + "\r\n" + other) == 2, "files list: every complete entry is read");
+    bool refused = true;
+    for (const char* name : { "..\\outside.dll", "sub\\maker_a.dll", "sub/maker_a.dll", "C:maker_a.dll", "maker_a.exe", ".dll" })
+        refused &= CountDependencies(tmp, With(good, "file maker_a.dll", std::string("file ") + name) + other) == 1;
+    Check(refused, "files list: a name that leaves bin\\win64 or is not a DLL's is left out");
+    Check(CountDependencies(tmp, With(good, "url https://", "url http://") + other) == 1 && CountDependencies(tmp, With(good, "license https://", "license file://") + other) == 1,
+          "files list: an address that is not https is left out");
+    bool malformed = true;
+    for (const auto& [from, to] : std::vector<std::pair<std::string, std::string>>{ { "size 9", "size 9x" }, { "size 9", "size 0" }, { "size 9", "size 99999999999" }, { "size 9\n", "" },
+                                                                                      { "sha256 ", "sha256 zz" }, { "version 1.2", "version" }, { "maker Maker", "unknown Maker" } })
+        malformed &= CountDependencies(tmp, With(good, from, to) + other) == 1;
+    Check(malformed && CountDependencies(tmp, good + good) == 1 && CountDependencies(tmp, "size 5\n" + good) == 1, "files list: a malformed, incomplete or repeated entry is left out, the others stay");
+
+    const auto shipped = ReadDependencies(L"launcher\\dependencies.txt");
+    bool vendors = shipped.size() == 4;
+    for (auto& d : shipped)
+        vendors &= d.maker == L"AMD" ? d.signer == L"Advanced Micro Devices" && d.url.starts_with(L"https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/")
+                                     : d.signer == L"NVIDIA Corporation" && d.url.starts_with(L"https://raw.githubusercontent.com/NVIDIA/DLSS/") && d.nvidiaOnly;
+    Check(vendors, "files list: the shipped list is complete and names the makers' own repositories", std::to_string(shipped.size()));
+    Check(DependencyQuestion(shipped) == L"FSR, frame generation and DLAA need files from AMD and NVIDIA. Download them now?" && !shipped.empty() &&
+          DependencyQuestion({ shipped.back() }) == L"DLAA needs a file from NVIDIA. Download it now?", "files: the question names features and makers", Narrow(DependencyQuestion(shipped)));
+
+    // which files are missing or wrong, and which of them are of use here
+    const std::wstring root = Join(tmp, L"files-state");
+    WriteAll(Join(tmp, L"list.txt"), good + other + DependencyEntry(tmp, "maker_c.dll", "content c", "g64fsr.dll"));
+    const auto list = ReadDependencies(Join(tmp, L"list.txt"));
+    WriteAll(Join(root, L"bin\\win64\\maker_a.dll"), "content a");
+    WriteAll(Join(root, L"bin\\win64\\maker_c.dll"), "another version");
+    BuildHashes hashes(Join(tmp, L"files-cache.txt"));
+    const auto files = CheckDependencies(root, list, hashes);
+    Check(files.size() == 3 && files[0].state == DependencyState::Ready && files[1].state == DependencyState::Missing && files[2].state == DependencyState::Different,
+          "files: the right one, a missing one and another version are told apart");
+    WriteAll(Join(root, L"bin\\win64\\g64fsr.dll"), "ours");
+    const auto withoutDlaa = DependenciesToOffer(UsableDependencies(root, files, true));
+    WriteAll(Join(root, L"bin\\win64\\g64dlaa.dll"), "ours");
+    const auto onOtherCard = DependenciesToOffer(UsableDependencies(root, files, false)), onNvidia = DependenciesToOffer(UsableDependencies(root, files, true));
+    Check(withoutDlaa.size() == 1 && withoutDlaa[0].file == L"maker_c.dll" && onOtherCard.size() == 1 && onNvidia.size() == 2,
+          "files: offered only when a DLL of ours needs them, NVIDIA's only with an NVIDIA card, and never one that is right");
+
+    Check(ShouldAskForDependencies(onNvidia, "list2", "list1", true, true) && ShouldAskForDependencies(onNvidia, "list1", "", true, true), "files: the window asks, and again when the list has changed");
+    Check(!ShouldAskForDependencies(onNvidia, "list1", "list1", true, true) && !ShouldAskForDependencies(onNvidia, "list1", "", false, true) && !ShouldAskForDependencies(onNvidia, "list1", "", true, false) && !ShouldAskForDependencies({}, "list1", "", true, true),
+          "files: no question after Not now, without a network or with everything in place");
+    Check(DependenciesToDownload(onNvidia, UserAnswer::None).empty() && DependenciesToDownload(onNvidia, UserAnswer::No).empty() &&
+          DependenciesToDownload(onNvidia, UserAnswer::Yes).size() == 2, "files: nothing is downloaded without a yes");
+
+    Check(SetAsideUnlistedFiles(root, files) && !Exists(Join(root, L"bin\\win64\\maker_c.dll")) && Exists(Join(root, L"bin\\win64\\maker_c.dll.unlisted")) &&
+          Exists(Join(root, L"bin\\win64\\maker_a.dll")), "files: another version is renamed, so that the game cannot load it");
+}
+
+// The download, with a local file in the network's place.
+static void TestDependencyDownload(const std::wstring& tmp)
+{
+    const std::wstring root = Join(tmp, L"files-download"), target = Join(root, L"bin\\win64\\maker_a.dll"), served = Join(tmp, L"served.bin");
+    const std::string content(300000, 'a');
+    WriteAll(Join(tmp, L"list.txt"), DependencyEntry(tmp, "maker_a.dll", content, "g64fsr.dll"));
+    const auto list = ReadDependencies(Join(tmp, L"list.txt"));
+    int fetched = 0;
+    const FetchAddress fetch = [&](const std::wstring& url, const ByteSink& sink, std::wstring& why)
+    {
+        fetched++;
+        std::string bytes;
+        if (url != L"https://files.example/maker_a.dll" || !ReadAll(served, bytes)) { why = L"no connection"; return false; }
+        constexpr size_t chunk = 65536;
+        for (size_t at = 0; at < bytes.size(); at += chunk) if (!sink(bytes.data() + at, min(chunk, bytes.size() - at))) return false;
+        return true;
+    };
+    const CheckSignature rightSigner = [](const std::wstring&, HANDLE, const std::wstring& organisation, std::wstring&) { return organisation == L"Maker Corporation"; };
+    const CheckSignature wrongSigner = [](const std::wstring&, HANDLE, const std::wstring&, std::wstring& why) { why = L"it is signed by Someone Else"; return false; };
+    const auto download = [&](const std::vector<Dependency>& files, const CheckSignature& signature, DownloadRun& run) { run.files = files; RunDownload(root, run, fetch, signature); };
+    const auto nothingLeft = [&] { return !Exists(target) && !Exists(target + L".download"); };
+
+    WriteAll(served, content);
+    {
+        DownloadRun run;
+        download(DependenciesToDownload(list, UserAnswer::No), rightSigner, run);
+        Check(run.finished && fetched == 0 && nothingLeft(), "download: without a yes no address is read");
+    }
+    {
+        DownloadRun run;
+        download(list, wrongSigner, run);
+        Check(run.placed.empty() && run.why.find(L"signed by Someone Else") != std::wstring::npos && nothingLeft(), "download: a file with another signer is refused and deleted", Narrow(run.why));
+    }
+    {
+        DownloadRun run;
+        WriteAll(served, content.substr(0, content.size() - 1) + "b");
+        download(list, rightSigner, run);
+        Check(run.placed.empty() && !run.why.empty() && nothingLeft(), "download: a damaged file is refused and deleted", Narrow(run.why));
+    }
+    {
+        DownloadRun shorter, longer;
+        WriteAll(served, content.substr(1));
+        download(list, rightSigner, shorter);
+        WriteAll(served, content + "more");
+        download(list, rightSigner, longer);
+        Check(shorter.placed.empty() && longer.placed.empty() && longer.why.find(L"larger") != std::wstring::npos && longer.received <= content.size() && nothingLeft(),
+              "download: a file that is too short or too long is refused and deleted", Narrow(longer.why));
+    }
+    {
+        DownloadRun run;
+        DeleteFileW(served.c_str());
+        download(list, rightSigner, run);
+        Check(run.placed.empty() && run.why.find(L"no connection") != std::wstring::npos && nothingLeft(), "download: a failed connection is reported");
+    }
+    WriteAll(served, content);
+    {
+        DownloadRun run;
+        run.files = list;
+        const FetchAddress cancelledHalfWay = [&](const std::wstring& url, const ByteSink& sink, std::wstring& why)
+        {
+            return fetch(url, [&](const void* bytes, size_t count) { const bool more = sink(bytes, count); run.cancel = true; return more; }, why);
+        };
+        RunDownload(root, run, cancelledHalfWay, rightSigner);
+        Check(run.finished && run.placed.empty() && run.received > 0 && run.received < content.size() && nothingLeft(), "download: cancelled half way, nothing stays");
+    }
+    {
+        DownloadRun run;
+        download(list, rightSigner, run);
+        Check(run.why.empty() && run.placed.size() == 1 && run.received == content.size() && Sha256File(target) == list[0].sha && !Exists(target + L".download"),
+              "download: the right file is put in place", Narrow(run.why));
+    }
+
+    {
+        // the file is replaced while its signature is checked, the last step before the rename
+        DownloadRun run;
+        bool replaced = false;
+        const std::wstring other = Join(tmp, L"other.bin");
+        WriteAll(other, "another file");
+        DeleteFileW(target.c_str());
+        const CheckSignature replacing = [&](const std::wstring& file, HANDLE, const std::wstring&, std::wstring&)
+        {
+            replaced = MoveFileExW(other.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) || MoveFileExW(file.c_str(), (file + L".moved").c_str(), 0) ||
+                       DeleteFileW(file.c_str()) || CopyOver(other, file);
+            return true;
+        };
+        download(list, replacing, run);
+        Check(!replaced && run.placed.size() == 1 && Sha256File(target) == list[0].sha, "download: nobody can replace the file between its checks and the rename", Narrow(run.why));
+    }
+
+    // Windows' own signature check: no signature, a file of Windows, and the makers' files where their SDKs are
+    std::wstring why;
+    const bool unsignedRefused = !HasSignatureOf(target, nullptr, L"Maker Corporation", why);
+    Check(unsignedRefused && !why.empty(), "signature: a file without one is refused", Narrow(why));
+    wchar_t windows[MAX_PATH];
+    GetWindowsDirectoryW(windows, MAX_PATH);
+    const std::wstring explorer = Join(windows, L"explorer.exe");
+    Check(HasSignatureOf(explorer, nullptr, L"Microsoft Corporation", why), "signature: the signer's organisation is read");
+    const bool otherRefused = !HasSignatureOf(explorer, nullptr, L"NVIDIA Corporation", why);
+    Check(otherRefused && why.find(L"Microsoft Corporation") != std::wstring::npos, "signature: another organisation's file is refused", Narrow(why));
+    {
+        // with the handle the download holds, which shares the file for reading only
+        const std::wstring copy = Join(tmp, L"signed.exe");
+        CopyOver(explorer, copy);
+        HANDLE held = CreateFileW(copy.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        Check(held != INVALID_HANDLE_VALUE && HasSignatureOf(copy, held, L"Microsoft Corporation", why), "signature: read through the handle of a download", Narrow(why));
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    }
+    for (auto& d : ReadDependencies(L"launcher\\dependencies.txt"))
+        for (const wchar_t* sdk : { L"..\\third_party\\amd-fsr\\signedbin", L"..\\third_party\\nvidia-dlss\\lib\\Windows_x86_64\\rel" })
+            if (const std::wstring file = Join(sdk, d.file); Exists(file))
+                Check(Sha256File(file) == d.sha && HasSignatureOf(file, nullptr, d.signer, why), "signature: the maker's file is the listed one and signed by the maker", Narrow(d.file));
+}
+
+// The makers' files through an install, an update and the integrity check.
+static void TestDependencyInstall(const std::wstring& tmp)
+{
+    const std::wstring release = Join(tmp, L"files-release"), target = Join(tmp, L"files-game\\gthruster64"), bin = L"bin\\win64", sdk = Join(tmp, L"sdk");
+    const std::vector<std::wstring> shipped = { L"gthruster64-ingame.dll", L"bin\\win64\\g64fsr.dll", kDependencyList };
+    const auto package = [&](const std::string& list)
+    {
+        for (auto& f : shipped) WriteAll(Join(release, f), "content of " + Narrow(f));
+        WriteAll(Join(release, kDependencyList), list);
+        WriteAll(Join(release, L"manifest.txt"), ManifestText(MakeManifest(release, shipped)));
+    };
+    const std::string first = DependencyEntry(tmp, "maker_a.dll", "content a", "g64fsr.dll") + DependencyEntry(tmp, "maker_b.dll", "content b", "g64fsr.dll");
+    package(first);
+    std::wstring why;
+    const bool installed = InstallRelease(release, target, {}, why);
+    const auto without = CheckAndRepair(target);
+    Check(installed && without.ok == int(shipped.size()) && without.broken.empty() && !Exists(Join(Join(target, bin), L"maker_a.dll")),
+          "install: a release without the makers' files is complete, and missing ones are no damage", Narrow(why));
+    WriteAll(Join(sdk, L"maker_a.dll"), "content a");
+    WriteAll(Join(sdk, L"maker_b.dll"), "not the listed file");
+    const bool fromFolder = InstallRelease(release, target, { sdk }, why);
+    Check(fromFolder && Exists(Join(Join(target, bin), L"maker_a.dll")) && !Exists(Join(Join(target, bin), L"maker_b.dll")), "install: the right file in a named folder is used, another is not");
+    WriteAll(Join(Join(release, bin), L"maker_b.dll"), "content b");
+    const bool beside = InstallRelease(release, target, {}, why);
+    const auto with = CheckAndRepair(target);
+    Check(beside && Exists(Join(Join(target, bin), L"maker_b.dll")) && with.ok == int(shipped.size()) && with.broken.empty() && with.repaired.empty(),
+          "install: files beside the package are used, and the integrity check passes with them");
+
+    // an update keeps them; the one its list names in another version is found
+    DeleteFileW(Join(Join(release, bin), L"maker_b.dll").c_str());
+    package(DependencyEntry(tmp, "maker_a.dll", "content a", "g64fsr.dll") + DependencyEntry(tmp, "maker_b.dll", "newer content b", "g64fsr.dll"));
+    const std::string idBefore = DependencyListId(target);
+    const bool updated = InstallRelease(release, target, {}, why);
+    BuildHashes hashes(Join(tmp, L"install-cache.txt"));
+    const auto list = ReadDependencies(Join(target, kDependencyList));
+    auto files = CheckDependencies(target, list, hashes);
+    Check(updated && files.size() == 2 && files[0].state == DependencyState::Ready && files[1].state == DependencyState::Different && DependencyListId(target) != idBefore,
+          "update: a good file stays in place, and a new version in the list is offered");
+
+    // what an older release left: its pristine copies of the files, and a download that was cut off
+    const std::wstring pristineA = Join(Join(Join(target, L"pristine"), bin), L"maker_a.dll"), installedA = Join(Join(target, bin), L"maker_a.dll");
+    WriteAll(pristineA, "content a");
+    DeleteFileW(installedA.c_str());
+    WriteAll(installedA + L".download", "part");
+    const auto placed = PlaceLocalDependencies(target, list, { DirOf(pristineA) });
+    files = CheckDependencies(target, list, hashes);
+    DeleteDependencyLeftovers(target, files);
+    Check(placed.size() == 1 && files[0].state == DependencyState::Ready && !Exists(pristineA) && !Exists(installedA + L".download"),
+          "files: taken from an older release's pristine copy, and the leftovers are deleted");
 }
 
 int main()
@@ -421,6 +659,10 @@ int main()
         WriteAll(Join(release, L"bin\\win64\\g64render.dll"), "tampered");
         Check(!InstallFiles(release, Join(game, L"second"), why), "install: a file that does not match the manifest refuses the whole release");
     }
+
+    TestDependencyList(tmp);
+    TestDependencyDownload(tmp);
+    TestDependencyInstall(tmp);
 
     RemoveTree(tmp);
     printf(g_fail ? "launchertest: FAIL (%d)\n" : "launchertest: PASS\n", g_fail);

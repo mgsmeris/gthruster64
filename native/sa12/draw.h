@@ -167,6 +167,39 @@ struct PipelineSource
     virtual bool PrepareSamples(UINT from, UINT to, DXGI_FORMAT depthFormat) = 0;
 };
 
+// The view a frame is seen through, for generated frames (frame_generation.h): not the one of its 3D skybox, nor of a camera a script
+// draws after it. Where the main view's world is announced (Sa12WorldBegins) it is the next full-depth scene draw's; in a frame
+// without the announcement, the first one's.
+struct MainView
+{
+    M4 view = M4::Identity(), viewProjection = M4::Identity();      // without the jitter (row vectors)
+    SceneProjection projection;
+    bool valid = false;
+    bool announced = false;         // the next draw is the main view's
+
+    // p: of a scene draw over the full depth range.
+    bool Takes(const M4& p) const { return (announced || !valid) && !IsSkyboxProjection(p.m[2][2], p.m[3][2], p.m[2][3]); }
+    void Set(const M4& v, const M4& p, const M4& vp)
+    {
+        view = v; viewProjection = vp; projection = SceneProjection::Of(p.m);
+        valid = projection.Valid();
+        announced = false;
+    }
+    // The planes, the eye and its axes in the world. View space looks along z or against it, as the sign of w in the projection says.
+    void Describe(G64FgView& out) const
+    {
+        out.nearPlane = projection.NearPlane(); out.farPlane = projection.FarPlane(); out.verticalFov = projection.VerticalFov();
+        const ImpostorCamera camera{ view };
+        camera.Eye(out.eye);
+        for (int i = 0; i < 3; i++)
+        {
+            out.right[i] = view.m[i][0];
+            out.up[i] = view.m[i][1];
+            out.forward[i] = projection.wFromZ * view.m[i][2];
+        }
+    }
+};
+
 class Renderer
 {
 public:
@@ -255,6 +288,12 @@ public:
     SceneProjection sceneProjection;      // of the latest scene draw to the back buffer (ShaderApi::TrackSceneBoundary)
     float viewModelDepth = 0.0f;          // the end of the depth range the view model was drawn in this frame; 0: none
     TemporalView sceneView;               // the temporal methods' view of this frame's scene (ShaderApi::TrackSceneBoundary)
+    SceneMotion motion;                   // for the anti-aliasing modules and generated frames
+    // generated frames (frame_generation.h): the frame's main view and the one of the frame before, and what ShaderApi's tracking saw
+    MainView mainView, lastMainView;
+    bool interfaceBeforeScene = false;    // in this frame
+    bool sceneCoveredBefore = false;      // in the frame before, something opaque was drawn over the whole finished scene
+    bool motionErrorTold = false;
     // shaderapi_occluded_props (occluders.h, docs/hiz-occlusion.md): the main view's world depth captured for the game thread
     bool occlusion = false;
     OccluderDepth occluders;
@@ -434,7 +473,7 @@ public:
         root.Reset(); readback.Reset(); zero.Reset(); vertexIdBuffer.Reset(); srvHeap.Reset(); smpHeap.Reset();
         blitRoot.Reset(); blitPsos.clear(); smoother.Release(); ssao.Release(); tonemapper.Release();
         DropRenderScale(); scaler.Release(); passWidth = passHeight = 0;
-        msaa.Release(); taa.Release(); sharpener.Release(); occluders.Release();
+        msaa.Release(); taa.Release(); motion.Release(); mainView = lastMainView = {}; motionErrorTold = false; sharpener.Release(); occluders.Release();
         dev = nullptr; lastPso = nullptr; generation = ~0ull;
     }
 
@@ -1534,8 +1573,45 @@ public:
         case AaMethod::Smaa: smoother.Apply(*frame, retire); break;
         case AaMethod::Taa: taa.Apply(*frame, retire, sceneView); break;
         case AaMethod::Sharpen: if (!upscaled) sharpener.Apply(*frame, retire); break;
-        case AaMethod::Dlaa: case AaMethod::Fsr: taa.ApplyModule(*AaModuleOf(quality.aa), *frame, retire, sceneView); break;
+        case AaMethod::Dlaa: case AaMethod::Fsr: taa.ApplyModule(*AaModuleOf(quality.aa), motion, *frame, retire, sceneView); break;
         default: break;
+        }
+        if (quality.frameGeneration) DecideGeneration();
+    }
+    // Generated frames: whether one is made from this frame, now that its scene is complete, and if so the scene's depth and motion
+    // handed over. The picture without the interface follows once the scene is in the back buffer (Frame::CaptureScene).
+    void DecideGeneration()
+    {
+        FrameGeneration& generation = frame->frameGen;
+        FrameGeneration::Scene scene;
+        scene.finished = true;
+        scene.viewValid = mainView.valid;
+        scene.motionReady = mainView.valid && motion.Ready(*frame, retire);
+        scene.interfaceBefore = interfaceBeforeScene; scene.coveredBefore = sceneCoveredBefore;
+        G64FgView v{};
+        if (mainView.valid) mainView.Describe(v);
+        memcpy(scene.eye, v.eye, sizeof scene.eye); memcpy(scene.forward, v.forward, sizeof scene.forward);
+        scene.verticalFov = v.verticalFov;
+        if (generation.Decide(scene, true, frame->PresentsWithVsync()))
+        {
+            Reprojection toLast;
+            const bool continues = toLast.Set(mainView.viewProjection, lastMainView.valid ? &lastMainView.viewProjection : nullptr, viewModelDepth, frame->reversedDepth);
+            frame->Mark(GpuPass::FrameGeneration);
+            ID3D12GraphicsCommandList* l = frame->List();
+            sa12::Transition(l, { { frame->depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, SceneMotion::ReadState } });
+            motion.Make(*frame, toLast);
+            v.list = l;
+            v.depth = frame->depth.Get(); v.motion = motion.Picture();
+            v.renderWidth = frame->width; v.renderHeight = frame->height;
+            v.jitterX = sceneView.jitter.pixelX; v.jitterY = sceneView.jitter.pixelY;
+            v.reset = continues ? 0u : 1u;
+            generation.Generate(v, frame->interfaceFree.Get());
+            sa12::Transition(l, { { frame->depth.Get(), SceneMotion::ReadState, D3D12_RESOURCE_STATE_DEPTH_WRITE } });
+        }
+        else if (!motion.Error().empty() && !motionErrorTold)
+        {
+            motionErrorTold = true;
+            log("shaderapi12: %s; no frames are generated", motion.Error().c_str());
         }
     }
     // The back buffer's draws go to the back buffer again, the multisampled scene resolved into it (msaa.h).

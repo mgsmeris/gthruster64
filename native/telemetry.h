@@ -54,6 +54,7 @@ struct Frame
                                 // to last list end, idle gaps between its submits left out; 0 when unknown. Was padding before 0.2.80: 0 from older modules
     float renderBusyMs;         // our material system: the render thread's busy time since the last frame (executing commands);
                                 // 0 on the stock material system
+    uint32_t generated;         // pictures generated since the last frame, which are no frames of the game; was padding before: 0 from older modules
 };
 
 enum EventKind : uint32_t

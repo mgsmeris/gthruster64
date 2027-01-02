@@ -13,6 +13,7 @@
 #include "clear_buffer_quad.h"
 #include "color_correction_host.h"
 #include "game_files.h"
+#include "generated_frame_limit.h"
 #include "immediate_context.h"
 #include "lightmap_system.h"
 #include "material_dict.h"
@@ -87,6 +88,7 @@ public:
     RenderQueue* queue() { return queue_.get(); }
     MorphManager& morphs() { return *morphs_; }   // device
     MorphRenderer& morphRenderer() { return *morphRenderer_; }   // device
+    GeneratedFrameLimit& generatedFrameLimit() { return generatedFrameLimit_; }   // game thread
 
 private:
     explicit RenderBackend(const RenderBackendParts& parts);
@@ -94,6 +96,7 @@ private:
 
     RenderBackendParts parts_;
     RenderMode mode_;
+    GeneratedFrameLimit generatedFrameLimit_;
     std::unique_ptr<TextureStack> stack_;
     std::unique_ptr<ShaderSystem> shaders_;
     std::unique_ptr<MaterialDict> dict_;

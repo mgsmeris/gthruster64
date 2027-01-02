@@ -52,6 +52,7 @@ static class Bench
         ("draws", f => f.Draws), ("skipped", f => f.Skipped), ("waiting_shaders", f => f.WaitingShaders),
         ("shaders_compiled", f => f.ShadersCompiled), ("shaders_from_cache", f => f.ShadersFromCache),
         ("pipelines_made", f => f.PipelinesMade), ("constant_kb", f => f.ConstantKB), ("gc_ms", f => f.GcMs), ("gpu_ms", f => f.GpuMs), ("render_busy_ms", f => f.RenderBusyMs),
+        ("generated", f => f.Generated),
     };
 
     static readonly JsonSerializerOptions Json = new()
@@ -155,11 +156,37 @@ static class Bench
 
     public static BenchResult Load(string path) => JsonSerializer.Deserialize<BenchResult>(File.ReadAllText(path), Json);
 
-    public static string Summary(BenchResult r) =>
+    /// <summary>
+    /// The game's own frames and the generated ones, always apart: generated pictures are no frames of the game, and no speed-up.
+    /// </summary>
+    public static string ShownLine(double gameFps, double generatedPerSecond)
+    {
+        long game = (long)Math.Round(gameFps), generated = (long)Math.Round(generatedPerSecond);
+        return $"Game: {game} fps. Shown: {game + generated} pictures per second, {generated} of them generated.";
+    }
+
+    /// <summary>Generated pictures per frame of the game; 0 for results from before there were any.</summary>
+    public static double GeneratedShare(BenchResult r) => r.Averages.GetValueOrDefault("generated");
+
+    public static string Summary(BenchResult r) => FramesSummary(r) + (GeneratedShare(r) > 0 ? "\n" + ShownLine(r.AvgFps, r.AvgFps * GeneratedShare(r)) : "");
+
+    static string FramesSummary(BenchResult r) =>
         $"{r.Frames} frames in {r.DurationS:0.0} s: {r.AvgFps:0.0} fps avg, 1% low {r.Low1Fps:0.0}, 0.1% low {r.Low01Fps:0.0}, " +
         $"median {r.MedianMs:0.00} ms, p99 {r.P99Ms:0.00} ms, stutters {r.Stutters2xMedian} (>2x median) / {r.StuttersOver50Ms} (>50 ms)";
 
     // ---- compare
+
+    /// <summary>
+    /// Why two runs say nothing about each other; null: they can be compared. While pictures are generated the game's own frames are held
+    /// to half the monitor's rate and the graphics card has more to do: the difference would be that, whatever else changed.
+    /// </summary>
+    public static string WhyNotComparable(double generatedShareA, double generatedShareB)
+    {
+        if (generatedShareA > 0 == generatedShareB > 0) return null;
+        string with = generatedShareA > 0 ? "A" : "B", without = generatedShareA > 0 ? "B" : "A";
+        return $"Not compared: {with} ran with generated frames, {without} without. Generation holds the game's own frames to half the monitor's rate and " +
+            "takes time of the graphics card, so the figures would show that and not what else changed. Record both with the same setting.";
+    }
 
     public sealed record Row(string Metric, double A, double B, int Better, string Winner);
 
@@ -210,6 +237,7 @@ static class Bench
         sb.AppendLine($"A: {nameA}  ({a.Renderer} {a.ModuleVersion}, {a.GameBuild}, {a.Map})");
         sb.AppendLine($"B: {nameB}  ({b.Renderer} {b.ModuleVersion}, {b.GameBuild}, {b.Map})");
         sb.AppendLine();
+        if (WhyNotComparable(GeneratedShare(a), GeneratedShare(b)) is string why) return sb.AppendLine(why).ToString();
         sb.AppendLine($"{"metric",-24}{"A",12}{"B",12}{"delta",12}{"change",10}  better");
         sb.AppendLine(new string('-', 78));
         foreach (var r in CompareRows(a, b))
@@ -297,8 +325,9 @@ static class Bench
 
     public static int Compare(string a, string b)
     {
-        Console.Write(CompareText(Load(a), Load(b), Path.GetFileName(a), Path.GetFileName(b)));
-        return 0;
+        BenchResult first = Load(a), second = Load(b);
+        Console.Write(CompareText(first, second, Path.GetFileName(a), Path.GetFileName(b)));
+        return WhyNotComparable(GeneratedShare(first), GeneratedShare(second)) == null ? 0 : 2;
     }
 
     static bool KeyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;

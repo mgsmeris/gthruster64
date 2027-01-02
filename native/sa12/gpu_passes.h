@@ -26,6 +26,7 @@ enum class GpuPass : uint8_t
     Shadows, RenderTargets,                                                     // drawn elsewhere
     PostEffects, Interface,
     SkyCoverage, Occluders, AmbientOcclusion, ToneCurve, AntiAliasing, HdrOutput,   // this renderer's own passes
+    FrameGeneration,                                                            // what a generated frame needs of the game's own: motion, picture copies
     Copies,                                                                     // clears, copies and resolves the engine asks for
     Other,                                                                      // not recognised; what a list does before its first draw
     Count
@@ -36,7 +37,7 @@ inline const char* NameOf(GpuPass p)
 {
     static const char* const names[GpuPassCount] = { "world", "static props", "models", "decals", "water", "translucents", "view model", "sky", "shadow maps",
         "render targets", "engine post effects", "interface", "sky coverage", "occluder capture", "ambient occlusion", "tone curve", "anti-aliasing", "HDR output",
-        "clears and copies", "other" };
+        "frame generation", "clears and copies", "other" };
     return names[size_t(p)];
 }
 

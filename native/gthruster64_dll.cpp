@@ -30,6 +30,7 @@
 #include "loadscreen.h"
 #include "matsys/g64_material_ext.h"
 #include "gameui_video.h"
+#include "session/generated_frames.h"
 #include "engine/load.h"
 #include "engine/errorlog.h"
 #include "engine/loadcommands.h"
@@ -1781,6 +1782,31 @@ static bool OurQueueFrame(telemetry::Frame& r)
     }
     return true;
 }
+// The pictures generated since the last frame, for the overlay and the benchmark, and what the log says about them. After
+// OurQueueFrame: frames are generated under our material system only.
+static session::GeneratedFramesLog g_generatedFramesLog{ Log };
+static uint32_t GeneratedInFrame()
+{
+    using StateFn = void (*)(G64FrameGenerationState*);
+    static const StateFn ask = []
+    {
+        const HMODULE render = GetModuleHandleW(L"g64render.dll");
+        return render ? reinterpret_cast<StateFn>(GetProcAddress(render, "Sa12FrameGenerationState")) : nullptr;
+    }();
+    if (!ask) return 0;
+    // Without AMD's swap chain nothing is generated, and the renderer asks Windows for the monitor's mode at every call: too much for
+    // every frame of a game that has the option off.
+    constexpr uint64_t AskWithoutChainMs = 5000;
+    static G64FrameGenerationState state{};
+    static uint64_t askedAt = 0;
+    const uint64_t now = GetTickCount64();
+    if (state.chain || !askedAt || now - askedAt >= AskWithoutChainMs)
+    {
+        ask(&state);
+        askedAt = now;
+    }
+    return g_generatedFramesLog.Frame(state, g_tm->header.map, now);
+}
 static void* FindVpNode(void* node, const char* name, int depth)
 {
     if (!node || depth > 14) return nullptr;
@@ -1821,6 +1847,7 @@ static void TelemetryFrame(double gameMs)
     r.gcMs = float(g_frameGcMs);
     static int searches = 0;
     const bool ourQueue = OurQueueFrame(r);
+    if (ourQueue) r.generated = GeneratedInFrame();
     if (!ourQueue && !g_vpEndframe && searches < 600 && (++searches % 60) == 1)
     {
         g_vpEndframe = FindVpNode(g_vp.root(g_vp.prof), "Mat_ThreadedEndframe", 0);
@@ -5568,6 +5595,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
         // process exit: every other thread is gone; write what the core still holds, then log directly
         if (const G64Core* c = g_core.exchange(nullptr)) c->LogExitDrain();
         sessionmodule::FinishAtExit();
+        g_generatedFramesLog.EndStay();
         LogExitCaller();
         return TRUE;
     }
@@ -5604,6 +5632,7 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved)
             if (!OptionOn("jit_entity_calls")) Log("lua_vm: compiled Lua calls the game's entity and vector functions (jit_entity_calls=0)");
         }
         if (OptionOn("mod_materialsystem")) StartVideoLabelsForOurMaterialSystem();
+        else if (OptionOn("gfx_frame_generation")) Log("frame generation: not used (gfx_frame_generation needs mod_materialsystem=1)");
         if (OptionOn("shaderapi_d3d12"))
         {
             // the material system gets the native D3D12 shader API (sa12/, in g64render.dll); shaderapidx9 if no D3D12 device can be made

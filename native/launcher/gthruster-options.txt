@@ -250,6 +250,12 @@ gfx_render_scale=100
 # HDR10 output on a monitor Windows has HDR on for: the scene's highlights expanded to the monitor's peak, the interface at 200 nits;
 # SDR output elsewhere
 gfx_hdr_output=0
+# shows a picture made by AMD's FSR frame generation between two frames of the game, set in the game's Advanced video options. Motion
+# looks smoother; the game does not run faster, its own frames are held to just under half the monitor's refresh rate, input comes a
+# little later, and edges around moving players, vehicles and hands can smear. Needs a monitor of 100 Hz or more, 60 fps without it,
+# mod_materialsystem and about 300 MB of graphics memory. Turned on in the game it starts with the game's next start, unless the game was
+# started with it on. Not tested in game
+gfx_frame_generation=0
 # model shaders on their shader model 3.0 paths, with face and body flex on the graphics card (stock reports no fast vertex
 # textures and flexes on the CPU); always on with mod_studiorender, which has no CPU flex
 gfx_gpu_flex=0

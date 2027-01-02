@@ -772,6 +772,7 @@ inline const std::vector<Dependent>& DependentSwitches()
         { "disp_shadows_kept", "mod_materialsystem" }, { "translucency_proxies", "mod_materialsystem" },
         { "prop_pass", "mod_studiorender" }, { "fs_lookup_cache", "mod_filesystem" },
         { "gfx_hdr_output", "shaderapi_d3d12" },   // set by the game's Advanced video options, which offer it when the screen can
+        { "gfx_frame_generation", "mod_materialsystem" },   // set there too
         { "gfx_render_scale", "shaderapi_d3d12" },   // a percentage, set there too
         { "gfx_view_distance", "shaderapi_d3d12" },   // a step of the render distance, set there too
         { "render_wait_idle", "engine_frame" }, { "render_queue_idle", "engine_frame" }, { "async_server_idle", "engine_frame" },

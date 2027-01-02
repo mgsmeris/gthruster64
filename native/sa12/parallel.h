@@ -40,6 +40,11 @@ struct SceneEffects
     float viewModelDepth = 0.0f;
     bool hdr = false;
     bool foreignDepth = false;          // depth that is not the world's (ShaderApi::NoteForeignDepth)
+    // generated frames (MainView in draw.h): the first view that can be the frame's main one, and whether interface was drawn over
+    // the finished scene
+    bool hasMainView = false;
+    float mainView[16] = {}, mainProjection[16] = {}, mainViewProjection[16] = {};
+    bool interfaceOverScene = false;
 };
 
 struct RunThread

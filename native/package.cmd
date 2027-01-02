@@ -25,6 +25,8 @@ exit /b 1
 :arguments_read
 cd /d "%~dp0"
 powershell -NoProfile -ExecutionPolicy Bypass -File check-build.ps1 %G64_CHECK% || exit /b 1
+rem the files of AMD and NVIDIA that the launcher downloads are those of the SDKs in third_party that this build was made and tested with
+powershell -NoProfile -ExecutionPolicy Bypass -File gen-dependencies.ps1 -Check || exit /b 1
 set G64_CURRENT=
 if %G64_PDB%==0 set G64_CURRENT=-Current
 powershell -NoProfile -ExecutionPolicy Bypass -File next-version.ps1 %G64_CURRENT% >obj\next-version.txt || exit /b 1
@@ -68,22 +70,26 @@ for %%f in (sa12\shaderapidx9 g64render g64stream fs\filesystem_stdio dc\datacac
   if %G64_PDB%==1 copy /y obj\%%f.pdb %OUT%\bin\win64\ >nul || exit /b 1
 )
 copy /y obj\matsystem\materialsystem.dll %OUT%\bin\win64\ >nul || exit /b 1
-rem DLAA: g64dlaa.dll with NVIDIA's nvngx_dlss.dll and NVIDIA's DLSS license beside them, when the build had NVIDIA's DLSS SDK
-rem (build-dlaa.cmd; the GitHub build has not, and its release offers no DLAA)
+rem DLAA: g64dlaa.dll, which contains a part of NVIDIA's SDK, with NVIDIA's license, when the build had NVIDIA's DLSS SDK
+rem (build-dlaa.cmd; the GitHub build has not, and its release offers no DLAA). NVIDIA's nvngx_dlss.dll is not in the package: the
+rem launcher downloads it (launcher\dependencies.txt)
 if exist ..\third_party\nvidia-dlss\include\nvsdk_ngx.h (
   copy /y obj\g64dlaa.dll %OUT%\bin\win64\ >nul || exit /b 1
   if %G64_PDB%==1 copy /y obj\g64dlaa.pdb %OUT%\bin\win64\ >nul || exit /b 1
-  copy /y obj\nvngx_dlss.dll %OUT%\bin\win64\ >nul || exit /b 1
   copy /y ..\third_party\nvidia-dlss\LICENSE.txt %OUT%\bin\win64\nvngx_dlss-license.txt >nul || exit /b 1
 )
-rem FSR: g64fsr.dll with AMD's loader, upscaler and license beside it, when the build had AMD's FSR SDK (build-fsr.cmd)
+rem FSR: g64fsr.dll with AMD's license, when the build had AMD's FSR SDK (build-fsr.cmd). The launcher downloads AMD's DLLs as well
 if exist ..\third_party\amd-fsr\upscalers\include\ffx_upscale.h (
   copy /y obj\g64fsr.dll %OUT%\bin\win64\ >nul || exit /b 1
   if %G64_PDB%==1 copy /y obj\g64fsr.pdb %OUT%\bin\win64\ >nul || exit /b 1
-  for %%f in (loader upscaler) do copy /y obj\amd_fidelityfx_%%f_dx12.dll %OUT%\bin\win64\ >nul || exit /b 1
   copy /y ..\third_party\amd-fsr\docs\license.md %OUT%\bin\win64\amd_fidelityfx-license.txt >nul || exit /b 1
 )
-for %%f in (uninstall.cmd gthruster-options.txt launcher.cfg) do copy /y launcher\%%f %OUT%\ >nul || exit /b 1
+rem generated frames: g64framegen.dll, when that SDK's frame generation headers were there as well (build-framegen.cmd)
+if exist ..\third_party\amd-fsr\framegeneration\include\ffx_framegeneration.h (
+  copy /y obj\g64framegen.dll %OUT%\bin\win64\ >nul || exit /b 1
+  if %G64_PDB%==1 copy /y obj\g64framegen.pdb %OUT%\bin\win64\ >nul || exit /b 1
+)
+for %%f in (uninstall.cmd gthruster-options.txt launcher.cfg dependencies.txt) do copy /y launcher\%%f %OUT%\ >nul || exit /b 1
 rem version.txt: the version, which is all the launcher and the module read, and below it where the build comes from. GitHub builds the
 rem version of a local package again with another compiler, so the number alone does not name one build
 set G64_ORIGIN=local build

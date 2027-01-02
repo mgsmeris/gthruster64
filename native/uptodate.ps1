@@ -39,7 +39,7 @@ foreach ($extra in 'obj\tested_builds.inc', 'obj\luajit\src\lua51.lib') {
 $obj = Join-Path $root 'obj'
 $extensions = '.cpp', '.c', '.h', '.hpp', '.inl', '.inc', '.asm', '.def', '.cmd', '.ps1', '.hlsl', '.hlsli'
 # These scripts run after a build and do not change what it makes.
-$notBuilding = 'package.cmd', 'run-tests.cmd', 'run-tests.ps1', 'check-build.ps1', 'check-game.ps1', 'next-version.ps1'
+$notBuilding = 'package.cmd', 'run-tests.cmd', 'run-tests.ps1', 'check-build.ps1', 'check-game.ps1', 'next-version.ps1', 'gen-dependencies.ps1'
 # The files of the tests (drawtest.cpp, bare_shaders_test.h, fstest_addon.inc, test_files.h): no shipped file includes one.
 $testFile = 'test(s|_\w+)?\.(cpp|h|inc)$'
 if (-not $Tests) { $notBuilding += 'build-tests.cmd' }
@@ -47,7 +47,7 @@ $folders = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
 $folders.Push([IO.DirectoryInfo]$root)
 foreach ($sdk in 'sdk2013\mp\src\public', 'sdk2013\mp\src\tier1', 'sdk2013\mp\src\common', 'sdk2013\mp\src\materialsystem',
                  'sdk2013\mp\src\utils\lzma\C', 'third_party\nvidia-dlss\include', 'third_party\amd-fsr\api\include',
-                 'third_party\amd-fsr\upscalers\include') {
+                 'third_party\amd-fsr\upscalers\include', 'third_party\amd-fsr\framegeneration\include') {
     $folder = Join-Path (Split-Path $root) $sdk
     if ([IO.Directory]::Exists($folder)) { $folders.Push([IO.DirectoryInfo]$folder) }
 }

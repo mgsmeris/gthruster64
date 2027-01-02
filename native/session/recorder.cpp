@@ -901,12 +901,14 @@ private:
                 const auto times = { std::pair(present::Gpu, r.gpuNs), { present::Wall, r.wallNs }, { present::Starved, r.starvedNs }, { present::SlotWait, r.slotWaitNs },
                                      { present::GpuWait, r.gpuWaitNs }, { present::SwapWait, r.swapWaitNs }, { present::SwapCall, r.swapCallNs }, { present::Draw, r.drawNs },
                                      { present::Commit, r.commitNs }, { present::Pass, r.passNs }, { present::Textures, r.texturesNs }, { present::Record, r.recordNs },
-                                     { present::Pipelines, r.pipelinesNs }, { present::PresentTime, r.presentNs }, { present::Own, r.ownNs } };
+                                     { present::Pipelines, r.pipelinesNs }, { present::PresentTime, r.presentNs }, { present::Own, r.ownNs },
+                                     { present::GenerationGpu, r.generationGpuNs } };
                 for (const auto& [cell, ns] : times) row[cell] = NsUnits(ns);
                 const auto counts = { std::pair(present::Draws, r.draws), { present::DrawCalls, r.drawCalls }, { present::Passes, r.passes }, { present::Skipped, r.skipped },
                                       { present::Waiting, r.waiting }, { present::PipelinesMade, r.pipelinesMade }, { present::ShadersCompiled, r.shadersCompiled },
                                       { present::ShadersLoaded, r.shadersLoaded }, { present::Uploads, r.uploads }, { present::UploadBytes, r.uploadBytes },
-                                      { present::ConstantBytes, r.constantBytes }, { present::Submits, r.submits }, { present::Threaded, r.threaded } };
+                                      { present::ConstantBytes, r.constantBytes }, { present::Submits, r.submits }, { present::Threaded, r.threaded },
+                                      { present::Generated, r.generated } };
                 for (const auto& [cell, value] : counts) row[cell] = value;
             }
         } while (count == std::size(taken));

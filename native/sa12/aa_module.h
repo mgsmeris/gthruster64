@@ -14,6 +14,7 @@
 #include <d3d12.h>
 #include <cstdint>
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -69,7 +70,9 @@ public:
     uint64_t passes = 0;                    // frames the module resolved
     std::string error;                      // why the method stopped; cleared when it is chosen again
 
-    AaModuleRuntime(const wchar_t* moduleFile, const char* methodName) : file(moduleFile), name(methodName) {}
+    // vendorObjects: held while the module starts, makes or releases an instance, for a vendor whose runtime another module of ours
+    // uses too (AmdObjects in frame_generation.h); null: nobody else does.
+    AaModuleRuntime(const wchar_t* moduleFile, const char* methodName, std::mutex* vendorObjects = nullptr) : file(moduleFile), name(methodName), vendor(vendorObjects) {}
     const char* Name() const { return name; }
     // Offline tests: another module in place of this one, from the next Start on. The string must stay.
     void UseFile(const wchar_t* moduleFile) { file = moduleFile; }
@@ -84,6 +87,7 @@ public:
         if (triedFile == file ? !module : GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
         BeginWork(Work::Starting, [this, path, dataFolder, log]
         {
+            const std::unique_lock<std::mutex> objects = HoldVendor();
             if (triedFile != file) Load(path);
             started = module && module->start(device, dataFolder.c_str(), log);
         });
@@ -146,6 +150,9 @@ public:
         size_t done = 0;
         while (done < retired.size() && retired[done].fence <= completed) done++;
         if (!done) return;
+        // on this thread below while the method is in use: another module's work, which takes long, is not waited for
+        std::unique_lock<std::mutex> objects;
+        if (feature && vendor && !(objects = std::unique_lock<std::mutex>(*vendor, std::try_to_lock))) return;
         std::vector<RetiredFeature> finished(retired.begin(), retired.begin() + done);
         retired.erase(retired.begin(), retired.begin() + done);
         // FSR takes 5 ms to let go of one at 2560x1440: on the builder, unless the method is in use (after a change of size)
@@ -154,7 +161,11 @@ public:
             ReleaseAll(finished);
             return;
         }
-        BeginWork(Work::Releasing, [this, finished = std::move(finished)] { ReleaseAll(finished); });
+        BeginWork(Work::Releasing, [this, finished = std::move(finished)]
+        {
+            const std::unique_lock<std::mutex> held = HoldVendor();
+            ReleaseAll(finished);
+        });
     }
 
     // The GPU is idle and the device about to be released: every instance goes and the module stops on it. A start still running
@@ -163,6 +174,7 @@ public:
     {
         if (work != Work::None) JoinWork();
         if (!started) return;
+        const std::unique_lock<std::mutex> objects = HoldVendor();
         ReleaseAll(retired);
         retired.clear();
         if (feature) module->release(feature);
@@ -179,6 +191,7 @@ private:
 
     const wchar_t* file;
     const char* const name;
+    std::mutex* const vendor;
     const wchar_t* triedFile = nullptr;                 // the file `module` was loaded from, or could not be
     const G64AaModuleApi* module = nullptr;
     bool started = false, refused = false;              // `started` is the builder's while it starts the module
@@ -212,6 +225,7 @@ private:
         builder.join();
         if (std::exchange(work, Work::None) == Work::Building) TakeBuilt();
     }
+    std::unique_lock<std::mutex> HoldVendor() const { return vendor ? std::unique_lock<std::mutex>(*vendor) : std::unique_lock<std::mutex>(); }
     void ReleaseAll(const std::vector<RetiredFeature>& features) const { for (const RetiredFeature& r : features) module->release(r.feature); }
     // The finished builder's instance becomes the current one; none: the module refused it, and the method is not
     // offered again on this device.
@@ -239,7 +253,10 @@ private:
             G64AaFrame frame{};
             frame.list = list.Get();
             frame.width = width; frame.height = height; frame.reversedDepth = reversedDepth;
-            made = module->create(&frame);
+            {
+                const std::unique_lock<std::mutex> objects = HoldVendor();
+                made = module->create(&frame);
+            }
             if (SUCCEEDED(list->Close()))
             {
                 ID3D12CommandList* lists[] = { list.Get() };

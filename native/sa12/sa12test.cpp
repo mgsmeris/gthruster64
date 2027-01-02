@@ -116,6 +116,7 @@ static void Check(bool ok, const char* what, const char* detail = "")
 #include "readtest.inc"
 #include "renderscaletest.inc"
 #include "reversedztest.inc"
+#include "framegentest.inc"
 #include "passstatetest.inc"
 #include "gpupasstest.inc"
 
@@ -123,6 +124,7 @@ int main(int argc, char** argv)
 {
     if (argc > 1 && !strcmp(argv[1], "warm")) return WarmSession(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "exit")) return aastarttest::ExitSession(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "lostframegen")) return framegentest::LostSession();
     std::string bin = argc > 1 ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\GarrysMod\\bin\\win64";
     setvbuf(stdout, nullptr, _IONBF, 0);      // a crash must not lose the lines before it
     printf("sa12test: native D3D12 shader API\n");
@@ -1887,8 +1889,9 @@ int main(int argc, char** argv)
                     Check(errs3 == 0, "D3D12 validation layer: no errors with the texture formats", errs3 ? first : "");
                 }
 
-                // the last of the draws: the device is made again in the other depth convention and as it was
+                // the last of the draws: the device is made again in the other depth convention and as it was, and with generated frames
                 reversedz::ReversedZTests(api, dev, shadow, mat, w);
+                FrameGenerationTests(api, dev, shadow, mat, w, mode);
             }
         }
         DestroyWindow(w);

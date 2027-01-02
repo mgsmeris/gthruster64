@@ -21,6 +21,8 @@ struct G64PresentTotals {
     uint64_t draws, drawCalls, passes, skipped, waiting;
     uint64_t pipelinesMade, shadersCompiled, shadersLoaded;
     uint64_t uploads, uploadBytes, constantBytes, submits;
+    uint64_t generated;      // pictures generated and handed to the screen between the game's own (sa12/frame_generation_api.h)
+    uint64_t generationGpu;  // GPU timestamp ticks of making them; the swap chain's own copies are not in it
 };
 
 struct G64PresentRecord {
@@ -41,6 +43,8 @@ struct G64PresentRecord {
     uint32_t uploads, uploadBytes, constantBytes, submits;
     uint32_t ownNs;          // making this record
     uint32_t threaded;       // 0: the game thread presents itself
+    uint32_t generated;      // pictures generated in this frame: 0 or 1
+    uint32_t generationGpuNs; // that became known in this one
 };
 
 // GPU time per kind of work (sa12/gpu_passes.h), added up over the frames that were timed in detail.

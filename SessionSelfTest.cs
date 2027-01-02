@@ -56,7 +56,7 @@ static class SessionSelfTest
     static uint T(double ms) => (uint)Math.Round(ms * SessionFile.TimeUnitsPerMs);
 
     /// <summary>Equal frames: what the game thread waits, and the render frame beside each.</summary>
-    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, double starved = 0, (string Name, byte State, string Reason)[] sources = null)
+    static SessionAnalysis Uniform(int frames, double ms, double waitRender, double limiter, double renderWait, double gpu, SessionFile.FrameFlags flags, double hooks = 0, double unnamed = 0, double starved = 0, double generationGpu = 0, (string Name, byte State, string Reason)[] sources = null)
     {
         var w = new Writer();
         w.Block(1, s => s.Write(Encoding.UTF8.GetBytes("map=gm_made_up\nversion=test\n")));
@@ -68,10 +68,15 @@ static class SessionSelfTest
             end += ms;
             uint at = (uint)Math.Round(end * 100);
             rows.Add(new[] { i + 1, at, (uint)flags, T(ms), T(unnamed), T(waitRender), T(limiter), T(hooks) });
-            presents.Add(new[] { at, i, i + 1, i + 1, T(gpu), T(ms), T(renderWait), T(starved), T(Math.Max(0, ms - renderWait - starved)) });
+            var present = new List<uint> { at, i, i + 1, i + 1, T(gpu), T(ms), T(renderWait), T(starved), T(Math.Max(0, ms - renderWait - starved)) };
+            if (generationGpu > 0) present.AddRange(new[] { 1u, T(generationGpu) });
+            presents.Add(present.ToArray());
         }
         w.Table(1, new[] { "number", "end", "flags", "frame", "unnamed", "wait_render", "wait_limiter", "lua_hooks" }, rows);
-        w.Table(2, new[] { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "starved", "draw" }, presents);
+        // without generated frames the table is the one of a recording from before there were any
+        var columns = new List<string> { "end", "queue_frame", "number", "gpu_present", "gpu", "wall", "gpu_wait", "starved", "draw" };
+        if (generationGpu > 0) columns.AddRange(new[] { "generated", "generation_gpu" });
+        w.Table(2, columns.ToArray(), presents);
         if (sources != null) w.Block(13, s =>
         {
             Writer.U32(s, 0);
@@ -120,9 +125,31 @@ static class SessionSelfTest
         Check(compared.Split('\n').Any(l => l.Contains("average, ms") && l.Contains("better")), "a comparison says which is better");
         Check(SessionHtml.Compare(game, free).Contains("</html>"), "the comparison's page is written");
 
+        CheckGenerated(game);
         if (known != null) CheckKnown(known);
         Console.WriteLine(fails == 0 ? "PASS" : $"FAIL ({fails})");
         return fails == 0 ? 0 : 1;
+    }
+
+    static void CheckGenerated(SessionAnalysis without)
+    {
+        const SessionFile.FrameFlags Usual = SessionFile.FrameFlags.LimiterSeen | SessionFile.FrameFlags.QueueKnown;
+        const string Shown = "Game: 72 fps. Shown: 144 pictures per second, 72 of them generated.";
+        // 72 frames a second of the game, held back for 4 of their 13.9 ms, with a picture generated after each
+        var held = Uniform(1000, 1000.0 / 72, waitRender: 4, limiter: 0, renderWait: 0.2, gpu: 5, Usual, starved: 6, generationGpu: 1.5);
+        var text = SessionReport.Text(held);
+        Check(text.Contains(Shown) && text.Contains("do not make the game faster") && text.Contains("72 fps on average"), "generated pictures are named apart from the game's fps");
+        Check(Near(held.Low1, 72) && Near(held.Average, 1000.0 / 72) && Near(held.GeneratedShare, 1, 0.002) && Near(held.GenerationMs, 1.5), "the lows and frame times stay those of the game");
+        Check(Near(held.Play.Average(x => x.GpuMs), 6.5), "the graphics card's time has the generation in it", $"{held.Play.Average(x => x.GpuMs):F2} ms");
+        Check(AllLimitedBy(held, SessionAnalysis.Limit.Limiter), "held back for the generated pictures: the limiter limits");
+        Check(SessionHtml.Page(held).Contains(Shown), "the page says it too");
+        Check(without.GeneratedLine() == null && !SessionReport.Text(without).Contains("enerated") && !SessionHtml.Page(without).Contains("Generated frames"), "a recording without the columns says nothing of it");
+        foreach (var (a, b) in new[] { (held, without), (without, held) })
+        {
+            var compared = SessionReport.CompareText(a, b);
+            Check(compared.Contains("Not compared") && !compared.Contains("average fps") && !SessionHtml.Compare(a, b).Contains("average fps"), "with and without generated frames is not compared, and why is said");
+        }
+        Check(SessionReport.CompareText(held, held).Contains("average fps"), "two recordings with them are compared");
     }
 
     /// <summary>The file of sessiontest.exe: 3000 frames of 4 ms, one of 40, with their stages.</summary>
@@ -137,6 +164,7 @@ static class SessionSelfTest
         Check(Near(stages, a.Average), "the stages add up to the frame", $"{stages:F3} of {a.Average:F3} ms");
         Check(a.SlowFrames.Count == 1 && a.SlowFrames[0].Data.Scopes.Count == 3, "its slow frame and scopes", a.Causes.Count > 0 ? a.Causes[0].Name : "none");
         Check(a.File.Sources.Count > 10 && a.File.Sources["gpu_passes"].State == SessionFile.SourceState.Refused && a.Missing("gpu_passes") && !a.Missing("stages"), "its sources");
+        Check(a.File.Presents.Has("generated") && Near(a.GeneratedShare, 0.5) && Near(a.GenerationMs, 1.2), "its generated pictures, one after every other frame", a.GeneratedLine() ?? "none");
         Check(a.Markers.Count == 6 && a.Markers.All(m => m.Before.Count > 0), "its markers", $"{a.Markers.Count}");
         Check(a.Lua.Any(l => l.Row.Name == "HUDPaint" && l.Row.Counted), "its Lua rows");
         var text = SessionReport.Text(a);

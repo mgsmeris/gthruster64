@@ -3,18 +3,22 @@
 //   1. checks gThruster64's files against manifest.txt and repairs them from pristine\;
 //   2. compares the game binaries with the builds this release was tested on (an unknown build,
 //      e.g. after a GMod update, starts the module in safe mode: every feature off);
-//   3. shows its window for 3 seconds (Settings pauses the countdown) and, when a newer release
-//      is published, asks before installing it;
+//   3. shows its window for 3 seconds (Settings pauses the countdown) and asks: before installing a
+//      newer release, and before downloading the files of AMD and NVIDIA that are not in the release;
 //   4. starts the game with the module loaded before game code runs, starts the overlay
 //      (gthruster64.exe companion, unless launcher.cfg has overlay=0), and waits for the game to
 //      exit so that Steam sees the game running.
-// Also: --install (from an unpacked release), --uninstall, --record-build <name> (development).
-#include "launcher_core.h"
+// Also: --install (from an unpacked release), --install-to <game folder> [folder with the makers' files ...],
+// --uninstall, --record-build <name> (development).
+#include "launcher_dependencies.h"
+#include "launcher_http.h"
 #include <commctrl.h>
+#include <dxgi.h>
+#include <netlistmgr.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
-#include <winhttp.h>
-#include <atomic>
+#include <wrl/client.h>
+#include <algorithm>
 #include <thread>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -23,6 +27,11 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "wintrust.lib")
 
 using namespace gtl;
 
@@ -273,43 +282,19 @@ static void StartCompanion(DWORD pid)
 
 // ---------------------------------------------------------------- updates
 
-static bool HttpGet(const std::wstring& url, std::string& body, const std::wstring& saveTo = L"")
+// A short text, such as GitHub's answer about the newest release.
+static bool HttpsGetText(const std::wstring& url, std::string& body, std::wstring& why)
 {
-    URL_COMPONENTS u{ sizeof u };
-    wchar_t host[256] = {}, path[2048] = {};
-    u.lpszHostName = host; u.dwHostNameLength = 256; u.lpszUrlPath = path; u.dwUrlPathLength = 2048;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &u)) return false;
-    HINTERNET s = WinHttpOpen(L"gThruster64-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (!s) return false;
-    WinHttpSetTimeouts(s, 3000, 3000, 5000, saveTo.empty() ? 5000 : 60000);
-    bool ok = false;
-    HINTERNET c = WinHttpConnect(s, host, u.nPort, 0);
-    HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", path, nullptr, nullptr, nullptr, u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
-    if (r && WinHttpSendRequest(r, L"Accept: application/vnd.github+json\r\n", DWORD(-1), nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr))
+    constexpr size_t largest = 4 << 20;
+    body.clear();
+    return HttpsGet(url, L"Accept: application/vnd.github+json\r\n", [&](const void* bytes, size_t count)
     {
-        DWORD status = 0, sz = sizeof status;
-        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
-        if (status == 200)
-        {
-            body.clear();
-            DWORD avail = 0;
-            while (WinHttpQueryDataAvailable(r, &avail) && avail)
-            {
-                size_t at = body.size();
-                body.resize(at + avail);
-                DWORD got = 0;
-                if (!WinHttpReadData(r, body.data() + at, avail, &got)) break;
-                body.resize(at + got);
-            }
-            ok = true;
-            if (!saveTo.empty()) ok = WriteAll(saveTo, body);
-        }
-    }
-    if (r) WinHttpCloseHandle(r);
-    if (c) WinHttpCloseHandle(c);
-    WinHttpCloseHandle(s);
-    return ok;
+        if (count > largest - body.size()) { why = L"the answer is too long"; return false; }
+        body.append(static_cast<const char*>(bytes), count);
+        return true;
+    }, why);
 }
+static bool FetchFile(const std::wstring& url, const ByteSink& sink, std::wstring& why) { return HttpsGet(url, nullptr, sink, why); }
 
 static std::string JsonString(const std::string& json, const std::string& key, size_t from = 0, size_t* at = nullptr)
 {
@@ -333,7 +318,8 @@ static Release LatestRelease()
     std::string repo = Config("update_repo");
     if (repo.empty() || Config("update_check") == "0") return rel;
     std::string body;
-    if (!HttpGet(L"https://api.github.com/repos/" + Widen(repo) + L"/releases/latest", body)) return rel;
+    std::wstring why;
+    if (!HttpsGetText(L"https://api.github.com/repos/" + Widen(repo) + L"/releases/latest", body, why)) return rel;
     rel.version = JsonString(body, "tag_name");
     for (size_t at = 0;;)
     {
@@ -351,8 +337,8 @@ static bool ApplyUpdate(const Release& rel, std::wstring& why)
 {
     std::wstring dir = Join(g_root, L"update"), zip = Join(dir, L"release.zip"), out = Join(dir, L"release");
     MakeDirs(out);
-    std::string body;
-    if (!HttpGet(Widen(rel.zipUrl), body, zip)) { why = L"download failed"; return false; }
+    constexpr uint64_t largestRelease = 512ull << 20;
+    if (!DownloadToFile(Widen(rel.zipUrl), zip, largestRelease, FetchFile, why)) { why = L"the download failed: " + why; return false; }
     wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
     std::wstring tar = Join(sys, L"tar.exe");
     std::wstring cmd = QuoteArg(tar) + L" -xf " + QuoteArg(zip) + L" -C " + QuoteArg(out);
@@ -361,16 +347,84 @@ static bool ApplyUpdate(const Release& rel, std::wstring& why)
     WaitForSingleObject(pi.hProcess, 120000);
     DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    DeleteFileW(zip.c_str());
     if (code != 0) { why = L"the release zip could not be unpacked"; return false; }
     std::wstring package = Exists(Join(out, L"manifest.txt")) ? out : Join(out, L"gthruster64");
-    return InstallFiles(package, g_root, why);
+    return InstallRelease(package, g_root, {}, why);
+}
+
+// ---------------------------------------------------------------- the files of AMD and NVIDIA
+
+// What the start found out about them. `listId` names the list (DependencyListId).
+struct DependencyCheck
+{
+    std::vector<DependencyStatus> usable;
+    std::string listId;
+    bool unlistedFileStays = false;     // a file other than the listed one is in bin\win64 and could not be renamed
+};
+
+static bool HasNvidiaCard()
+{
+    constexpr UINT nvidia = 0x10DE;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK; i++)
+    {
+        DXGI_ADAPTER_DESC1 card{};
+        if (SUCCEEDED(adapter->GetDesc1(&card)) && card.VendorId == nvidia) return true;
+    }
+    return false;
+}
+
+// Whether Windows has an internet connection. It asks the network service, so not on the window's thread; sends nothing.
+static bool IsOnline()
+{
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
+    VARIANT_BOOL online = VARIANT_FALSE;
+    {
+        Microsoft::WRL::ComPtr<INetworkListManager> networks;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&networks)))) networks->get_IsConnectedToInternet(&online);
+    }
+    CoUninitialize();
+    return online != VARIANT_FALSE;
+}
+
+// Compares the files in bin\win64 with the list. A missing one is taken from the pristine copies of an older release, which
+// shipped it; one that is not the listed file is set aside, so that the game cannot load it.
+static DependencyCheck CheckDependencyFiles()
+{
+    DependencyCheck check;
+    const auto list = ReadDependencies(Join(g_root, kDependencyList));
+    if (list.empty()) { Log("%s is missing or names no file: the files of AMD and NVIDIA are not checked", Narrow(kDependencyList).c_str()); return check; }
+    BuildHashes hashes(Join(g_root, L"dependencyhash-cache.txt"));
+    auto files = CheckDependencies(g_root, list, hashes);
+    for (auto& name : PlaceLocalDependencies(g_root, DependenciesToOffer(files), { Join(Join(g_root, L"pristine"), kDependencyFolder) }))
+    {
+        Log("%s: taken from the pristine copies", Narrow(name).c_str());
+        for (auto& f : files) if (f.file.file == name) f.state = DependencyState::Ready;
+    }
+    for (auto& f : files) if (f.state == DependencyState::Different) Log("%s is not the listed version %s: not used", Narrow(f.file.file).c_str(), f.file.version.c_str());
+    check.unlistedFileStays = !SetAsideUnlistedFiles(g_root, files);
+    if (check.unlistedFileStays) Log("a file that is not the listed one could not be renamed");
+    DeleteDependencyLeftovers(g_root, files);
+    bool nvidiaFileMissing = false;
+    for (auto& f : files) nvidiaFileMissing |= f.file.nvidiaOnly && f.state != DependencyState::Ready;
+    check.usable = UsableDependencies(g_root, files, !nvidiaFileMissing || HasNvidiaCard());
+    check.listId = DependencyListId(g_root);
+    return check;
 }
 
 // ---------------------------------------------------------------- window
 
-enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdDefaults, IdOverlay, IdOption = 200 };
-static const UINT WmRelease = WM_APP + 1;
+enum { IdStart = 101, IdSettings, IdWithout, IdInstall, IdLater, IdSave, IdCancel, IdDefaults, IdOverlay, IdFiles, IdDownload, IdNoDownload, IdStopDownload,
+       IdLicense = 150, IdOption = 200 };
+static const UINT WmRelease = WM_APP + 1, WmOnline = WM_APP + 2;
 static const int Width = 640;
+static const int ProgressSteps = 1000;
+
+// What the window shows. Files: the question about the files of AMD and NVIDIA.
+enum class Screen { Countdown, Update, Files, Downloading, Settings };
 
 struct Ui
 {
@@ -382,12 +436,32 @@ struct Ui
     HWND overlay = nullptr, overlayNote = nullptr, overlayHeader = nullptr;
     bool overlayOn = true;           // launcher.cfg overlay
     HFONT font = nullptr, bold = nullptr;
-    DWORD deadline = 0;              // tick count when the game starts; 0 while paused
+    DWORD deadline = 0;              // tick count when the game starts; counts on the countdown's screen only
     bool settingsOpen = false, asking = false;
     int result = 0;                  // 1 start with gThruster64, 2 start without, 3 install the update
     Release release;
+    std::wstring statusLine;
+    DependencyCheck files;
+    std::vector<Dependency> offers;  // of files.usable, those not in place
+    bool askFiles = false;           // the question about them is open, after the start found them missing
+    bool filesOpen = false;          // the same question, opened from Settings
+    std::shared_ptr<DownloadRun> download, stopping;     // the one on the screen; one that was cancelled and has not ended yet
+    HWND filesHeader = nullptr, filesButton = nullptr, filesNote = nullptr;      // on the Settings screen
+    HWND offerText = nullptr, accept = nullptr, decline = nullptr, stop = nullptr, progress = nullptr;
+    std::vector<HWND> offerRows;     // three for each offer: name, size, maker and version
+    std::vector<HWND> licenses;      // a button for each of licenseUrls
+    std::vector<std::wstring> licenseUrls;
 };
 static Ui g_ui;
+
+static Screen CurrentScreen()
+{
+    const Ui& u = g_ui;
+    if (u.download) return Screen::Downloading;
+    if (u.settingsOpen) return u.filesOpen ? Screen::Files : Screen::Settings;
+    if (u.asking) return Screen::Update;
+    return u.askFiles ? Screen::Files : Screen::Countdown;
+}
 
 static HWND Control(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, HFONT font = nullptr)
 {
@@ -412,11 +486,48 @@ static const wchar_t* GroupTitle(Group g)
     return L"";
 }
 
-// Places the controls for the current state: the countdown screen, the update question, or Settings.
+static void Place(HWND control, int x, int y, int w, int h) { SetWindowPos(control, nullptr, x, y, w, h, SWP_NOZORDER); }
+
+// The rows of Settings that are not switches of the module: the overlay and the files of AMD and NVIDIA. Returns the end.
+static int PlaceLauncherRows(int y)
+{
+    const Ui& u = g_ui;
+    Place(u.overlayHeader, 16, y + 8, Width - 32, 20);
+    Place(u.overlay, 24, y + 30, 230, 22);
+    Place(u.overlayNote, 260, y + 33, Width - 276, 20);
+    y += 54;
+    if (u.files.usable.empty()) return y;
+    Place(u.filesHeader, 16, y + 8, Width - 32, 20);
+    Place(u.filesButton, 24, y + 30, 150, 26);
+    Place(u.filesNote, 260, y + 35, Width - 276, 20);
+    return y + 60;
+}
+
+// The list of the question about the files, and the makers' licenses below it. Returns the end.
+static int PlaceOffer()
+{
+    const Ui& u = g_ui;
+    Place(u.offerText, 16, 64, Width - 32, 60);
+    int y = 132;
+    for (size_t i = 0; i + 2 < u.offerRows.size(); i += 3)
+    {
+        Place(u.offerRows[i], 24, y, 290, 20);
+        Place(u.offerRows[i + 1], 320, y, 80, 20);
+        Place(u.offerRows[i + 2], 410, y, Width - 426, 20);
+        y += 20;
+    }
+    y += 8;
+    for (size_t i = 0; i < u.licenses.size(); i++) Place(u.licenses[i], 16 + 160 * int(i), y, 150, 26);
+    return y + 42;
+}
+
+// Places the controls of the current screen and hides the others.
 static void Layout()
 {
     Ui& u = g_ui;
-    bool s = u.settingsOpen, a = u.asking;
+    const Screen screenNow = CurrentScreen();
+    const bool s = screenNow == Screen::Settings, countdown = screenNow == Screen::Countdown, update = screenNow == Screen::Update;
+    const bool offer = screenNow == Screen::Files, loading = screenNow == Screen::Downloading, launcherFiles = s && !u.files.usable.empty();
     int y = 108, columns = 1;
     if (s)
     {
@@ -424,7 +535,8 @@ static void Layout()
         // list on go to a second column on the right.
         RECT area{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
         const int screen = area.bottom - area.top;
-        const int rows = int(Features().size()) + 1, rest = 108 + 30 * (int(u.headers.size()) + 1) + 10 + 44 + 40;
+        const int filesRow = u.files.usable.empty() ? 0 : 60;
+        const int rows = int(Features().size()) + 1, rest = 108 + 30 * (int(u.headers.size()) + 1) + filesRow + 10 + 44 + 40;
         const int pitch = rows * 24 + rest <= screen ? 24 : 20;
         columns = rows * pitch + rest <= screen ? 1 : 2;
         size_t row = 0, header = 0;
@@ -435,13 +547,8 @@ static void Layout()
             {
                 if (columns == 2 && x == 0 && i >= Features().size() / 2)
                 {
-                    // the overlay switch closes the left column
-                    y += 8;
-                    SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
-                    y += 22;
-                    SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
-                    SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
-                    bottom = y + 24;
+                    // the launcher's own rows close the left column
+                    bottom = PlaceLauncherRows(y);
                     x = Width;
                     y = 108;
                 }
@@ -454,28 +561,28 @@ static void Layout()
             row++;
             y += pitch;
         }
-        if (columns == 1)
-        {
-            y += 8;
-            SetWindowPos(u.overlayHeader, nullptr, 16, y, Width - 32, 20, SWP_NOZORDER);
-            y += 22;
-            SetWindowPos(u.overlay, nullptr, 24, y, 230, 22, SWP_NOZORDER);
-            SetWindowPos(u.overlayNote, nullptr, 260, y + 3, Width - 276, 20, SWP_NOZORDER);
-            y += 24;
-        }
+        if (columns == 1) y = PlaceLauncherRows(y);
         y = (y > bottom ? y : bottom) + 10;
     }
-    for (HWND h : { u.overlay, u.overlayNote, u.overlayHeader }) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
-    for (HWND h : u.checks) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
-    for (HWND h : u.notes) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
-    for (HWND h : u.headers) ShowWindow(h, s ? SW_SHOW : SW_HIDE);
-    ShowWindow(u.save, s ? SW_SHOW : SW_HIDE); ShowWindow(u.cancel, s ? SW_SHOW : SW_HIDE); ShowWindow(u.defaults, s ? SW_SHOW : SW_HIDE);
-    ShowWindow(u.start, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.settings, s || a ? SW_HIDE : SW_SHOW); ShowWindow(u.without, s || a ? SW_HIDE : SW_SHOW);
-    ShowWindow(u.install, a && !s ? SW_SHOW : SW_HIDE); ShowWindow(u.later, a && !s ? SW_SHOW : SW_HIDE);
-    for (HWND h : { u.start, u.install, u.save }) SetWindowPos(h, nullptr, 16, y, 150, 28, SWP_NOZORDER);
-    for (HWND h : { u.settings, u.later, u.cancel }) SetWindowPos(h, nullptr, 176, y, 150, 28, SWP_NOZORDER);
-    SetWindowPos(u.without, nullptr, 336, y, 200, 28, SWP_NOZORDER);
-    SetWindowPos(u.defaults, nullptr, 336, y, 150, 28, SWP_NOZORDER);
+    if (offer) y = PlaceOffer();
+    const auto show = [](bool shown, std::initializer_list<HWND> controls) { for (HWND h : controls) ShowWindow(h, shown ? SW_SHOW : SW_HIDE); };
+    for (HWND h : u.checks) show(s, { h });
+    for (HWND h : u.notes) show(s, { h });
+    for (HWND h : u.headers) show(s, { h });
+    for (HWND h : u.offerRows) show(offer, { h });
+    for (HWND h : u.licenses) show(offer, { h });
+    show(s, { u.overlay, u.overlayNote, u.overlayHeader, u.save, u.cancel, u.defaults });
+    show(launcherFiles, { u.filesHeader, u.filesButton, u.filesNote });
+    show(countdown, { u.start, u.settings, u.without });
+    show(update, { u.install, u.later });
+    show(offer, { u.offerText, u.accept, u.decline });
+    show(loading, { u.progress, u.stop });
+    show(!offer && !loading, { u.status });
+    for (HWND h : { u.start, u.install, u.save, u.accept, u.stop }) Place(h, 16, y, 150, 28);
+    for (HWND h : { u.settings, u.later, u.cancel, u.decline }) Place(h, 176, y, 150, 28);
+    Place(u.without, 336, y, 200, 28);
+    Place(u.defaults, 336, y, 150, 28);
+    Place(u.progress, 16, 70, Width - 32, 18);
     RECT r{ 0, 0, Width * columns, y + 44 };
     AdjustWindowRectEx(&r, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOPMOST);
     SetWindowPos(u.wnd, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
@@ -498,21 +605,116 @@ static void ShowStates(const std::vector<Option>& st)
     for (size_t i = 0; i < g_ui.checks.size(); i++) SendMessageW(g_ui.checks[i], BM_SETCHECK, st[i].on ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
-static void Restart() { g_ui.deadline = GetTickCount() + 3000; }
+static bool DirectX12On()
+{
+    for (auto& o : ReadOptions(Join(g_root, L"gthruster-options.txt"))) if (o.key == "shaderapi_d3d12" && o.on) return true;
+    return false;
+}
+
+// The rows, license buttons and texts about the files, made again when the set of files to offer changed.
+static void UpdateOffer()
+{
+    Ui& u = g_ui;
+    u.offers = DependenciesToOffer(u.files.usable);
+    for (HWND h : u.offerRows) DestroyWindow(h);
+    for (HWND h : u.licenses) DestroyWindow(h);
+    u.offerRows.clear(); u.licenses.clear(); u.licenseUrls.clear();
+    for (auto& d : u.offers)
+    {
+        u.offerRows.push_back(Control(L"STATIC", d.file.c_str(), 0, 0, 0, 10, 10, 0));
+        u.offerRows.push_back(Control(L"STATIC", Megabytes(d.size).c_str(), SS_RIGHT, 0, 0, 10, 10, 0));
+        u.offerRows.push_back(Control(L"STATIC", (d.maker + L", version " + Widen(d.version)).c_str(), 0, 0, 0, 10, 10, 0));
+        if (std::find(u.licenseUrls.begin(), u.licenseUrls.end(), d.license) != u.licenseUrls.end()) continue;
+        u.licenses.push_back(Control(L"BUTTON", (d.maker + L" license").c_str(), WS_TABSTOP, 0, 0, 10, 10, IdLicense + int(u.licenses.size())));
+        u.licenseUrls.push_back(d.license);
+    }
+    SetWindowTextW(u.accept, (L"Download (" + Megabytes(TotalSize(u.offers)) + L")").c_str());
+    SetWindowTextW(u.filesNote, DependencySummary(u.files.usable).c_str());
+    EnableWindow(u.filesButton, !u.offers.empty());
+}
+static const wchar_t* const kOfferText = L"They come from the makers' own GitHub pages, and each file is checked before it is used. Downloading them means that you "
+                                         L"accept the makers' licenses. They are for the DirectX 12 mode: without them the game starts as usual, but does not offer these options.";
+
+// The user said yes: the files arrive on a thread of their own. It touches only the run, which it keeps alive, since the
+// window can be closed before a stalled connection ends.
+static void StartDownload()
+{
+    Ui& u = g_ui;
+    auto run = std::make_shared<DownloadRun>();
+    run->files = DependenciesToDownload(u.offers, UserAnswer::Yes);
+    u.download = run;
+    Log("downloading %zu file(s) of AMD and NVIDIA, %llu bytes", run->files.size(), static_cast<unsigned long long>(TotalSize(run->files)));
+    std::thread([run, root = g_root] { RunDownload(root, *run, FetchFile, HasSignatureOf); }).detach();
+}
+// A run that has ended: what it put in place is no longer offered.
+static void TakeDownloaded(const DownloadRun& run)
+{
+    Ui& u = g_ui;
+    for (auto& name : run.placed)
+    {
+        Log("downloaded %s", Narrow(name).c_str());
+        for (auto& f : u.files.usable) if (f.file.file == name) f.state = DependencyState::Ready;
+    }
+    if (!run.why.empty()) Log("download stopped: %s", Narrow(run.why).c_str());
+    UpdateOffer();
+    if (u.offers.empty()) u.askFiles = u.filesOpen = false;
+}
+
+// After a change of what the window shows. The countdown starts over when its screen comes back, and waits on the others.
+static void ShowScreen()
+{
+    if (CurrentScreen() == Screen::Countdown) g_ui.deadline = GetTickCount() + 3000;
+    Layout();
+    KeepOnScreen();
+}
+
+static void CheckDownloads()
+{
+    Ui& u = g_ui;
+    if (u.stopping && u.stopping->finished.load(std::memory_order_acquire))
+    {
+        TakeDownloaded(*std::exchange(u.stopping, nullptr));
+        EnableWindow(u.accept, TRUE);
+        ShowScreen();
+    }
+    if (u.download && u.download->finished.load(std::memory_order_acquire))
+    {
+        const auto run = std::exchange(u.download, nullptr);
+        TakeDownloaded(*run);
+        SetWindowTextW(u.offerText, (L"The download stopped. " + run->why + L".\nFiles that were complete are kept. Without the others the game starts as usual.").c_str());
+        if (u.offers.empty()) SetWindowTextW(u.status, (L"Download complete. " + u.statusLine).c_str());
+        ShowScreen();
+    }
+}
+static std::wstring DownloadProgress(const DownloadRun& run)
+{
+    const size_t current = run.current;
+    const uint64_t received = run.received;
+    uint64_t end = 0;       // of the current file, counted from the first
+    for (size_t i = 0; i <= current; i++) end += run.files[i].size;
+    SendMessageW(g_ui.progress, PBM_SETPOS, WPARAM(received * ProgressSteps / TotalSize(run.files)), 0);
+    if (received >= end) return L"Checking " + run.files[current].file;
+    return L"Downloading " + run.files[current].file + L" (" + Megabytes(received) + L" of " + Megabytes(TotalSize(run.files)) + L")";
+}
 
 static void Tick()
 {
     Ui& u = g_ui;
-    wchar_t t[200];
-    if (u.settingsOpen) swprintf_s(t, L"Settings (the countdown waits). Changes apply when the game starts.");
-    else if (u.asking) swprintf_s(t, L"gThruster64 %hs is available (you have %hs). Install it now?", u.release.version.c_str(), Version().c_str());
-    else
+    CheckDownloads();
+    std::wstring line;
+    switch (CurrentScreen())
     {
-        int left = int(u.deadline - GetTickCount());
+    case Screen::Settings: line = L"Settings (the countdown waits). Changes apply when the game starts."; break;
+    case Screen::Update: line = L"gThruster64 " + Widen(u.release.version) + L" is available (you have " + Widen(Version()) + L"). Install it now?"; break;
+    case Screen::Files: line = DependencyQuestion(u.offers); break;
+    case Screen::Downloading: line = DownloadProgress(*u.download); break;
+    case Screen::Countdown:
+        const int left = int(u.deadline - GetTickCount());
         if (left <= 0) { u.result = 1; DestroyWindow(u.wnd); return; }
-        swprintf_s(t, L"Starting Garry's Mod in %d s", (left + 999) / 1000);
+        line = L"Starting Garry's Mod in " + std::to_wstring((left + 999) / 1000) + L" s";
+        break;
     }
-    SetWindowTextW(u.text, t);
+    SetWindowTextW(u.text, line.c_str());
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -522,14 +724,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
     case WM_TIMER: Tick(); return 0;
     case WmRelease:
-        if (!u.release.version.empty()) { u.asking = true; u.deadline = 0; Layout(); Tick(); }   // always ask; nothing installs on its own
+        if (!u.release.version.empty()) { u.asking = true; ShowScreen(); Tick(); }   // always ask; nothing installs on its own
+        return 0;
+    case WmOnline:
+        if (ShouldAskForDependencies(u.offers, u.files.listId, Config("files_declined"), w != FALSE, DirectX12On()) && !u.download)
+        {
+            u.askFiles = true;
+            if (!u.settingsOpen) { ShowScreen(); Tick(); }
+        }
         return 0;
     case WM_COMMAND:
+        // a press that arrives after its button was hidden (an accessibility tool, a slow machine) belongs to a screen that is gone
+        if (l && !IsWindowVisible(HWND(l))) return 0;
+        if (const size_t license = size_t(LOWORD(w)) - IdLicense; license < u.licenseUrls.size())
+        {
+            ShellExecuteW(h, L"open", u.licenseUrls[license].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
         switch (LOWORD(w))
         {
         case IdStart: u.result = 1; DestroyWindow(h); return 0;
         case IdWithout: u.result = 2; DestroyWindow(h); return 0;
-        case IdSettings: u.settingsOpen = true; u.deadline = 0; Layout(); KeepOnScreen(); Tick(); return 0;
+        case IdSettings: u.settingsOpen = true; ShowScreen(); Tick(); return 0;
         case IdDefaults: u.recommended = true; ShowStates(RecommendedStates()); SendMessageW(u.overlay, BM_SETCHECK, BST_CHECKED, 0); return 0;
         case IdSave:
         {
@@ -546,26 +762,48 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             u.recommended = false;
             ShowStates(u.states);
             SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
-            u.settingsOpen = false; Restart(); Layout(); Tick(); return 0;
+            u.settingsOpen = false; ShowScreen(); Tick(); return 0;
         case IdInstall: u.result = 3; DestroyWindow(h); return 0;
-        case IdLater: u.asking = false; Log("update %s declined", u.release.version.c_str()); Restart(); Layout(); Tick(); return 0;
+        case IdLater: u.asking = false; Log("update %s declined", u.release.version.c_str()); ShowScreen(); Tick(); return 0;
+        case IdFiles:
+            SetWindowTextW(u.offerText, kOfferText);
+            u.filesOpen = true; ShowScreen(); Tick(); return 0;
+        case IdDownload: StartDownload(); ShowScreen(); Tick(); return 0;
+        case IdNoDownload:
+            WriteOptionValue(Join(g_root, L"launcher.cfg"), "files_declined", u.files.listId);
+            Log("the files of AMD and NVIDIA were declined");
+            u.askFiles = u.filesOpen = false; ShowScreen(); Tick(); return 0;
+        case IdStopDownload:
+            // the thread ends with its next bytes, or when its wait for them does; until then there is no second run
+            u.download->cancel = true;
+            u.stopping = std::move(u.download);
+            EnableWindow(u.accept, FALSE);
+            SetWindowTextW(u.offerText, L"The download was cancelled. Files that were complete are kept. Without the others the game starts as usual.");
+            ShowScreen(); Tick(); return 0;
         }
         break;
     case WM_CTLCOLORSTATIC:
         // the description column in grey
-        if (HWND(l) == u.overlayNote) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
+        if (HWND(l) == u.overlayNote || HWND(l) == u.filesNote) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
         for (HWND n : u.notes) if (HWND(l) == n) { SetTextColor(HDC(w), GetSysColor(COLOR_GRAYTEXT)); SetBkMode(HDC(w), TRANSPARENT); return LRESULT(GetSysColorBrush(COLOR_BTNFACE)); }
         break;
     case WM_CLOSE: u.result = 2; DestroyWindow(h); return 0;     // closing the window still starts the game, without us
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        if (u.download) u.download->cancel = true;
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
 // The 3-second window. Returns 1 start with gThruster64, 2 start without, 3 install the update.
-static int ShowLauncher(const std::wstring& statusLine)
+static int ShowLauncher(const std::wstring& statusLine, const DependencyCheck& files)
 {
     Ui& u = g_ui;
+    u.statusLine = statusLine;
+    u.files = files;
+    const INITCOMMONCONTROLSEX bar{ sizeof bar, ICC_PROGRESS_CLASS };
+    InitCommonControlsEx(&bar);
     NONCLIENTMETRICSW nm{ sizeof nm };
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
     u.font = CreateFontIndirectW(&nm.lfMessageFont);
@@ -601,11 +839,22 @@ static int ShowLauncher(const std::wstring& statusLine)
     u.overlayNote = Control(L"STATIC", L"F10 records a benchmark with a profile", 0, 0, 0, 10, 10, 0);
     u.overlayOn = OverlayEnabled(ReadOptions(Join(g_root, L"launcher.cfg")));
     SendMessageW(u.overlay, BM_SETCHECK, u.overlayOn ? BST_CHECKED : BST_UNCHECKED, 0);
+    std::vector<Dependency> usable;
+    for (auto& f : u.files.usable) usable.push_back(f.file);
+    u.filesHeader = Control(L"STATIC", (L"Files from " + NamesOf(usable, &Dependency::maker)).c_str(), 0, 0, 0, 10, 10, 0, u.bold);
+    u.filesButton = Control(L"BUTTON", L"Download...", WS_TABSTOP, 0, 0, 10, 10, IdFiles);
+    u.filesNote = Control(L"STATIC", L"", 0, 0, 0, 10, 10, 0);
+    u.offerText = Control(L"STATIC", kOfferText, 0, 0, 0, 10, 10, 0);
+    u.accept = Control(L"BUTTON", L"", WS_TABSTOP, 0, 0, 10, 10, IdDownload);
+    u.decline = Control(L"BUTTON", L"Not now", WS_TABSTOP, 0, 0, 10, 10, IdNoDownload);
+    u.stop = Control(L"BUTTON", L"Cancel", WS_TABSTOP, 0, 0, 10, 10, IdStopDownload);
+    u.progress = Control(PROGRESS_CLASSW, L"", 0, 0, 0, 10, 10, 0);
+    SendMessageW(u.progress, PBM_SETRANGE32, 0, ProgressSteps);
+    UpdateOffer();
     ShowStates(u.states);
-    Layout();
+    ShowScreen();
     RECT r; GetWindowRect(u.wnd, &r);
     SetWindowPos(u.wnd, nullptr, (GetSystemMetrics(SM_CXSCREEN) - (r.right - r.left)) / 2, (GetSystemMetrics(SM_CYSCREEN) - (r.bottom - r.top)) / 3, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-    Restart();
     Tick();
     ShowWindow(u.wnd, SW_SHOW);
     SetForegroundWindow(u.wnd);
@@ -613,6 +862,7 @@ static int ShowLauncher(const std::wstring& statusLine)
     // the update check runs while the window counts down
     HWND wnd = u.wnd;
     std::thread([wnd] { Release rel = LatestRelease(); if (!rel.version.empty() && CompareVersions(rel.version, Version()) > 0) { g_ui.release = rel; PostMessageW(wnd, WmRelease, 0, 0); } }).detach();
+    if (!u.offers.empty()) std::thread([wnd] { PostMessageW(wnd, WmOnline, IsOnline(), 0); }).detach();
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
         if (!IsDialogMessageW(u.wnd, &msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -634,7 +884,7 @@ static int Install()
     }
     std::wstring target = Join(game, L"gthruster64");
     std::wstring why;
-    if (!InstallFiles(g_root, target, why)) { MessageBoxW(nullptr, (L"Install failed: " + why).c_str(), kTitle, MB_ICONERROR); return 2; }
+    if (!InstallRelease(g_root, target, {}, why)) { MessageBoxW(nullptr, (L"Install failed: " + why).c_str(), kTitle, MB_ICONERROR); return 2; }
     std::wstring launcher = Join(target, kLauncher);
     std::wstring line = L"\"" + launcher + L"\" %command%";
     std::wstring msg = L"gThruster64 is installed in\n" + target + L"\n\nSteam starts it through Garry's Mod's launch option:\n" + line +
@@ -693,7 +943,7 @@ static int Uninstall()
     return 0;
 }
 
-struct StartCheck { IntegrityResult files; BuildCheck build; bool moduleUsable = false; };
+struct StartCheck { IntegrityResult files; DependencyCheck dependencies; BuildCheck build; bool moduleUsable = false; };
 
 // Checks and repairs our files, and compares the game's with the tested builds.
 static StartCheck CheckBeforeStart(const GameCommand& game)
@@ -703,7 +953,8 @@ static StartCheck CheckBeforeStart(const GameCommand& game)
     if (check.files.manifestMissing) Log("manifest.txt is missing or unreadable: the files are not checked");
     for (auto& f : check.files.repaired) Log("repaired %s", Narrow(f).c_str());
     for (auto& f : check.files.broken) Log("damaged and not repairable: %s", Narrow(f).c_str());
-    check.moduleUsable = ModuleUsable(g_root, check.files);
+    check.dependencies = CheckDependencyFiles();
+    check.moduleUsable = ModuleUsable(g_root, check.files) && !check.dependencies.unlistedFileStays;
 
     BuildHashes hashes(Join(g_root, L"gamehash-cache.txt"));
     check.build = CheckGameBuild(DirOf(GameExecutable(game, true)), ReadTestedBuilds(Join(g_root, L"tested-builds.txt")), hashes);
@@ -728,7 +979,7 @@ static int Launch(const std::vector<std::wstring>& argv)
     wchar_t forced[8] = L"";
     GetEnvironmentVariableW(L"GT64_LAUNCH", forced, 8);
     bool unattended = !_wcsicmp(forced, L"on") || !_wcsicmp(forced, L"off");
-    int choice = unattended ? (!_wcsicmp(forced, L"on") ? 1 : 2) : Config("show_window") == "0" ? 1 : ShowLauncher(StartStatus(check.files, check.build, check.moduleUsable));
+    int choice = unattended ? (!_wcsicmp(forced, L"on") ? 1 : 2) : Config("show_window") == "0" ? 1 : ShowLauncher(StartStatus(check.files, check.build, check.moduleUsable), check.dependencies);
     if (choice == 3)
     {
         std::wstring why;
@@ -759,8 +1010,7 @@ static int Launch(const std::vector<std::wstring>& argv)
     // (-condebug), so an engine error message on a failed start is kept
     if (enabled)
     {
-        bool d3d12 = false;
-        for (auto& o : ReadOptions(Join(g_root, L"gthruster-options.txt"))) d3d12 |= o.key == "shaderapi_d3d12" && o.on;
+        const bool d3d12 = DirectX12On();
         bool has = false;
         for (auto& a : game.args) has |= _wcsicmp(a.c_str(), L"-condebug") == 0;
         if (d3d12 && !has) game.args.push_back(L"-condebug");
@@ -807,9 +1057,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     if ((argv.size() > 1 && argv[1] == L"--install") || (argv.size() == 1 && !inGame)) r = Install();
     else if (argv.size() > 2 && argv[1] == L"--install-to")
     {
-        // files only, into <game folder>\gthruster64 (tests and manual installs; no launch option)
+        // files only, into <game folder>\gthruster64 (tests and manual installs; no launch option). The folders named after it
+        // are searched for the files of AMD and NVIDIA
         std::wstring why;
-        r = InstallFiles(g_root, Join(argv[2], L"gthruster64"), why) ? 0 : 2;
+        r = InstallRelease(g_root, Join(argv[2], L"gthruster64"), { argv.begin() + 3, argv.end() }, why) ? 0 : 2;
         if (r) Log("install-to failed: %s", Narrow(why).c_str());
     }
     else if (argv.size() > 1 && argv[1] == L"--uninstall") r = Uninstall();

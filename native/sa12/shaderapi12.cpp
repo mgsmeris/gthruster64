@@ -864,6 +864,7 @@ static std::atomic<bool> g_skyCoverage{ false }; // gfx_sky_coverage (docs/skybo
 static std::atomic<bool> g_occlusion{ false };   // shaderapi_occluded_props (docs/hiz-occlusion.md); read by the game thread
 static std::atomic<bool> g_farImpostors{ false };   // gfx_far_impostors (docs/impostors.md); read by the game thread
 static ImageQuality g_quality;         // gfx_* switches (Sa12SetImageQuality), for the device made next
+static std::atomic<bool> g_frameGeneration{ false };     // gfx_frame_generation as set (Sa12SetFrameGeneration)
 // shaderapi_warmup: pipelines made ahead of their first draw (warmup.h)
 static bool g_warmup = false;
 static std::wstring g_warmupDir;  // tests: the folder of its files; empty: the shader cache folder
@@ -929,6 +930,8 @@ public:
         UINT width, height;
         WindowSize(width, height);
         if (m.m_DisplayMode.m_nWidth && m.m_DisplayMode.m_nHeight) { width = UINT(m.m_DisplayMode.m_nWidth); height = UINT(m.m_DisplayMode.m_nHeight); }
+        // before any other module of ours uses AMD's loader, which the anti-aliasing modules' start below does
+        g_quality.frameGeneration = g_frameGeneration && frame.frameGen.Start(ShaderManager::ModuleFolder(), d.Get(), [](const char* line) { Say("shaderapi12: %s", line); });
         frame.wantReadableDepth = g_quality.ReadsDepth() || g_occlusion;
         frame.reversedDepth = g_quality.reversedZ;
         if (const char* why = frame.Create(d.Get(), g_mgr->factory.Get(), w, width, height, m.m_bWaitForVSync, m.m_bWindowed))
@@ -937,6 +940,7 @@ public:
             frame.Destroy();
             return false;
         }
+        g_quality.frameGeneration = frame.frameGen.Chain();
         // The base interface of the file system the material system connected. It is asked for under its own name first: a
         // stand-in for the file system (the material system's offline tests) has no more than this interface, whatever name it
         // is asked under. The stock material system itself serves the full interface only (stock shaderapidx9 asks for that
@@ -992,7 +996,8 @@ public:
         PrepareSkyCoverage();
         if (g_warmup) StartWarmup(a);
         PrepareRecorders();
-        Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s", width, height, frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
+        Say("shaderapi12: D3D12 device, %ux%u flip-model swap chain%s%s%s", width, height, frame.frameGen.Chain() ? " of AMD's frame generation" : "",
+            frame.tearing ? ", tearing allowed" : "", m.m_bWaitForVSync ? ", vsync" : "");
         return true;
     }
     // What a sampler without a texture reads: opaque black in Direct3D 9, where a null view of
@@ -1082,15 +1087,17 @@ public:
                 if (render.sky.enabled) ReportSkyCoverage();
             }
         }
+        if (frame.frameGen.Chain()) SettleGeneration();
         HRESULT hr = frame.Present();
         StartRecordersFrame();
         if (!frame.hdr.report.empty()) { Say("shaderapi12: %s", frame.hdr.report.c_str()); frame.hdr.report.clear(); }
         render.BeginFrame();
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG) DeviceLost("present", hr);
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG || (FAILED(hr) && frame.frameGen.Chain())) DeviceLost("present", hr);
         if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) Say("shaderapi12: Present failed (0x%08x)", unsigned(hr));
         if (pendingMode) ApplyModeChange();
         TakeStartedModules();
         if (int asked = aaRequest.exchange(NoAaRequest); asked != NoAaRequest) UseAaMethod(AaMethod(asked));
+        if (frame.frameGen.Chain()) TendGeneration();
         StartAaFrame();
     }
     // The passes over the scene (gfx_ssao, gfx_hdr_tonemap, the anti-aliasing method) run once a frame, before the
@@ -1112,6 +1119,7 @@ public:
         mainWorldAhead = false;
         viewModelPassAhead = true;
         viewModelRangeNarrowed = false;
+        render.mainView.announced = true;
     }
     // The far end of the depth range set for the back buffer.
     void NoteDepthRange(float maxZ)
@@ -1133,6 +1141,7 @@ public:
     void FinishScene()
     {
         sceneFinished = true;
+        render.interfaceBeforeScene = interfaceDrawn;
         render.FinishScene(sceneHdr);
         frame.CaptureScene();
         if (!render.ssao.Error().empty()) { Say("shaderapi12: %s; ambient occlusion is off", render.ssao.Error().c_str()); render.quality.ssao = false; }
@@ -1180,6 +1189,59 @@ public:
             render.samplerGeneration++;
         }
         else if (fullSize) NoteRenderScale(fullSize);
+    }
+    // ---- generated frames (frame_generation.h)
+    // What is drawn over the finished scene while the option is on. AMD's runtime takes every pixel that differs between the presented
+    // picture and the one without the interface for interface, and copies it where it stands. A picture over the whole screen, such as an
+    // effect a script draws in its HUD hook, would undo the generated frame that way: as long as nothing of the interface is there, the
+    // picture without it is taken again after such a draw. Later it cannot be, and the policy is told when the scene is covered.
+    enum class OverScene { Interface, Picture, Cover };     // Cover: an opaque Picture
+    struct { bool interfaceDrawn = false, takeAgain = false, covered = false; } overScene;
+    // Before the draw is recorded.
+    void NoteOverScene(OverScene what)
+    {
+        if (what == OverScene::Interface)
+        {
+            TakePictureAgain();
+            overScene.interfaceDrawn = true;
+        }
+        else if (!overScene.interfaceDrawn) overScene.takeAgain = true;
+        else if (what == OverScene::Cover) overScene.covered = true;
+    }
+    void TakePictureAgain()
+    {
+        if (!std::exchange(overScene.takeAgain, false) || !frame.frameGen.IsGenerating()) return;
+        render.ReleaseHeld();
+        frame.TakeInterfaceFreePicture();
+        render.generation = ~0ull;
+    }
+    // Before Present, on AMD's chain: a frame without a scene is decided here, and what the frame leaves for the next is kept.
+    void SettleGeneration()
+    {
+        TakePictureAgain();
+        if (!frame.frameGen.Decided()) frame.frameGen.Decide({}, render.quality.frameGeneration, frame.PresentsWithVsync());
+        render.sceneCoveredBefore = overScene.covered;
+        overScene = {};
+        render.lastMainView = render.mainView;
+        render.mainView.valid = render.mainView.announced = false;
+    }
+    // Between frames, on AMD's chain: the option as it was set meanwhile, and what generation needs is made.
+    void TendGeneration()
+    {
+        const bool on = g_frameGeneration;
+        if (on != render.quality.frameGeneration)
+        {
+            g_quality.frameGeneration = render.quality.frameGeneration = on;
+            frame.wantReadableDepth = render.quality.ReadsDepth() || render.occlusion;
+            if (!on)
+            {
+                frame.QuiesceGeneration();
+                if (!IsTemporal(render.quality.aa)) render.motion.ReleaseTargets(render.retire, frame.Pending());
+            }
+            else if (!frame.depthReadable) frame.RemakeDepth();
+            Say("shaderapi12: generated frames: %s", on ? "on" : "off");
+        }
+        if (on) frame.WantGeneration();
     }
     void EndFrameScene()
     {
@@ -1259,7 +1321,11 @@ public:
         const uint64_t fence = frame.Pending();
         samplesBefore = render.msaa.Samples();        // 1 when the frames were not multisampled
         if (IsMultisampled(old)) render.msaa.ReleaseTargets(render.retire, fence);
-        if (IsTemporal(old)) render.taa.ReleaseTargets(render.retire, fence);
+        if (IsTemporal(old))
+        {
+            render.taa.ReleaseTargets(render.retire, fence);
+            if (!render.quality.frameGeneration) render.motion.ReleaseTargets(render.retire, fence);
+        }
         if (AaModuleRuntime* module = render.AaModuleOf(m)) module->error.clear();
         render.quality.aa = m;
         if (render.quality.renderScale < RenderScaleOff) render.samplerGeneration++;     // the mip choice follows whether the scene is scaled
@@ -2192,11 +2258,17 @@ public:
         return rtColor == SHADER_RENDERTARGET_BACKBUFFER && rtDepth == SHADER_RENDERTARGET_DEPTHBUFFER && !DrawsExtraTargets()
             && ClassifyProjection(xf.Top(Transforms::Projection).m) == DrawKind::Scene;
     }
+    // Whether what is recorded now goes over the finished scene, and generated frames have to know (Device::NoteOverScene).
+    bool OverFinishedScene() const
+    {
+        return device->render.quality.frameGeneration && device->sceneFinished && rtColor == SHADER_RENDERTARGET_BACKBUFFER && !InRun();
+    }
     bool DrawsExtraTargets() const { return rtExtra[0] > 0 || rtExtra[1] > 0 || rtExtra[2] > 0; }
     void TrackSceneBoundary()
     {
         Device& d = *device;
-        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneFinished) return;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER) return;
+        if (d.sceneFinished) { TrackOverScene(); return; }
         const M4& projection = xf.Top(Transforms::Projection);
         switch (ClassifyProjection(projection.m))
         {
@@ -2207,23 +2279,74 @@ public:
                 d.render.sceneProjection = SceneProjection::Of(projection.m);
                 d.render.sceneView.viewProjection = Mul(xf.Top(Transforms::View), xf.Projection_());
                 d.render.sceneView.valid = true;
+                if (d.render.quality.frameGeneration && d.render.mainView.Takes(projection))
+                    d.render.mainView.Set(xf.Top(Transforms::View), projection, d.render.sceneView.viewProjection);
             }
             else d.render.viewModelDepth = (std::max)(d.render.viewModelDepth, viewport.m_flMaxZ);
             d.sceneHdr = hwHdr() != HDR_TYPE_NONE;
             break;
         case DrawKind::Interface:
             if (!d.sceneDrawn) d.interfaceDrawn = true;
-            else if (!d.InsideMainView()) d.FinishScene();
+            else if (!d.InsideMainView()) { d.FinishScene(); TrackOverScene(); }
             break;
         case DrawKind::Other: break;
         }
+    }
+    // A draw to the back buffer after the scene's end, for generated frames (Device::NoteOverScene). On a worker of a parallel run, a
+    // picture over the scene ends the run there: what follows it needs the frame's own list.
+    void TrackOverScene()
+    {
+        if (!device->render.quality.frameGeneration || !eff.colorWrite) return;
+        const Device::OverScene what = KindOverScene();
+        if (!InRun()) device->NoteOverScene(what);
+        else if (what == Device::OverScene::Interface) t_run->scene.interfaceOverScene = true;
+        else RunHazard("a picture over the finished scene");
+    }
+    Device::OverScene KindOverScene() const
+    {
+        const DrawKind kind = ClassifyProjection(xf.Top(Transforms::Projection).m);
+        if (kind == DrawKind::Scene) return Device::OverScene::Interface;
+        if (!eff.blend && !eff.alphaTest && !eff.stencil && !scissorOn && FillsTarget()) return Device::OverScene::Cover;
+        return kind == DrawKind::Other ? Device::OverScene::Picture : Device::OverScene::Interface;
+    }
+    // Whether the draw is one rectangle over the whole back buffer.
+    bool FillsTarget() const
+    {
+        constexpr int CornerIndices = 6;            // of two triangles; a strip has four
+        const Frame& f = device->frame;
+        if (viewportSet && viewport.m_nWidth > 0 &&
+            (viewport.m_nTopLeftX > 0 || viewport.m_nTopLeftY > 0 || viewport.m_nTopLeftX + viewport.m_nWidth < int(f.width) || viewport.m_nTopLeftY + viewport.m_nHeight < int(f.height)))
+            return false;
+        const Mesh& vertices = cur.mesh->vertexOverride ? *cur.mesh->vertexOverride : *cur.mesh;
+        const Mesh& indices = cur.mesh->indexOverride ? *cur.mesh->indexOverride : *cur.mesh;
+        if (cur.count != 1 || cur.prims[0].m_NumIndices < 4 || cur.prims[0].m_NumIndices > CornerIndices || !(vertices.format & VERTEX_POSITION)) return false;
+        const size_t first = size_t(cur.prims[0].m_FirstIndex) * sizeof(uint16_t), count = size_t(cur.prims[0].m_NumIndices);
+        if (indices.idx.size() < first + count * sizeof(uint16_t)) return false;
+        const M4 toClip = Mul(Mul(xf.Top(Transforms::Model), xf.Top(Transforms::View)), xf.Top(Transforms::Projection));
+        // two pixels of tolerance: Direct3D 9's pixel centres move such rectangles by half a pixel
+        const float right = 1.0f - 4.0f / float(f.width), top = 1.0f - 4.0f / float(f.height);
+        uint32_t corners = 0;
+        for (size_t i = 0; i < count; i++)
+        {
+            uint16_t vertex; memcpy(&vertex, indices.idx.data() + first + i * sizeof vertex, sizeof vertex);
+            const size_t at = (size_t(vertex) + size_t(vertices.baseVertex)) * size_t(vertices.stride);
+            float p[3];
+            if (vertices.vtx.size() < at + sizeof p) return false;
+            memcpy(p, vertices.vtx.data() + at, sizeof p);      // the position is the vertex's first element
+            const float x = p[0] * toClip.m[0][0] + p[1] * toClip.m[1][0] + p[2] * toClip.m[2][0] + toClip.m[3][0];
+            const float y = p[0] * toClip.m[0][1] + p[1] * toClip.m[1][1] + p[2] * toClip.m[2][1] + toClip.m[3][1];
+            if (fabsf(x) < right || fabsf(y) < top) return false;
+            corners |= 1u << ((x > 0 ? 1 : 0) | (y > 0 ? 2 : 0));
+        }
+        return corners == 0xF;
     }
     // TrackSceneBoundary on a parallel run's worker: what the draw would change is kept for the end of the run, which applies the
     // slices' effects in order (Sa12RunEnd). The scene's end (its passes, recorded into the frame's list) cannot be in a run.
     void TrackSceneInRun()
     {
         const Device& d = *device;
-        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER || d.sceneFinished) return;
+        if (rtColor != SHADER_RENDERTARGET_BACKBUFFER) return;
+        if (d.sceneFinished) { TrackOverScene(); return; }
         SceneEffects& fx = t_run->scene;
         const M4& projection = xf.Top(Transforms::Projection);
         switch (ClassifyProjection(projection.m))
@@ -2236,6 +2359,13 @@ public:
                 memcpy(fx.projection, projection.F(), sizeof fx.projection);
                 const M4 viewProjection = Mul(xf.Top(Transforms::View), xf.Projection_());
                 memcpy(fx.viewProjection, viewProjection.F(), sizeof fx.viewProjection);
+                if (d.render.quality.frameGeneration && !fx.hasMainView && d.render.mainView.Takes(projection))
+                {
+                    fx.hasMainView = true;
+                    memcpy(fx.mainView, xf.Top(Transforms::View).F(), sizeof fx.mainView);
+                    memcpy(fx.mainProjection, projection.F(), sizeof fx.mainProjection);
+                    memcpy(fx.mainViewProjection, viewProjection.F(), sizeof fx.mainViewProjection);
+                }
             }
             else fx.viewModelDepth = (std::max)(fx.viewModelDepth, viewport.m_flMaxZ);
             fx.hdr = hwHdr() != HDR_TYPE_NONE;
@@ -3454,6 +3584,11 @@ public:
         if (!targets.rtv.ptr) return;
         RECT sr = src ? RECT{ src->x, src->y, src->x + src->width, src->y + src->height } : RECT{ 0, 0, t->width, t->height };
         RECT dr = dst ? RECT{ dst->x, dst->y, dst->x + dst->width, dst->y + dst->height } : RECT{ 0, 0, LONG(targets.width), LONG(targets.height) };
+        if (OverFinishedScene())
+        {
+            const bool whole = dr.left <= 0 && dr.top <= 0 && dr.right >= LONG(targets.width) && dr.bottom >= LONG(targets.height);
+            device->NoteOverScene(whole ? Device::OverScene::Cover : Device::OverScene::Interface);
+        }
         device->frame.Mark(GpuPass::Copies);
         // back into the small scene goes the small picture itself; every other target gets the texture at full size
         const bool intoScaled = device->frame.scaled && rtColor == SHADER_RENDERTARGET_BACKBUFFER;
@@ -3608,6 +3743,7 @@ public:
         if (stencil && targets.dsv.ptr == device->frame.Dsv().ptr && wholeTarget)
             device->render.scaler.stencilUsed.store(false, std::memory_order_relaxed);
         rc = ScaledRect(rc);
+        if (color && OverFinishedScene()) device->NoteOverScene(wholeTarget ? Device::OverScene::Cover : Device::OverScene::Interface);
         if (color && targets.rtv.ptr)
         {
             l->ClearRenderTargetView(targets.rtv, clear, 1, &rc);
@@ -3921,6 +4057,7 @@ static void TellPresent()
     t.shadersCompiled = s_shaders.compiled; t.shadersLoaded = s_shaders.diskHits;
     t.uploads = s_dev.tex.uploads; t.uploadBytes = s_dev.tex.uploadedBytes; t.constantBytes = r.prof.cbBytes;
     for (const uint64_t submits : f.submits) t.submits += submits;
+    t.generated = f.frameGen.generated; t.generationGpu = f.frameGen.generationTicks;
     sink(t);
 }
 }
@@ -4210,6 +4347,7 @@ extern "C" bool Sa12RunBegin(Sa12Recorder* const* recorders, int count, RunCut* 
     for (int i = 0; ready && i < count; i++) ready = recorders[i]->Ready(dev, s_dev.frame.slot);
     if (!ready) { g_apiLock.unlock(); return false; }
     s_dev.render.ReleaseHeld(BatchEnd::SliceBound);
+    s_dev.TakePictureAgain();      // the run's interface draws go into lists of their own
     s_api.PrepareRun();
     s_runStart = s_api;
     for (int i = 0; i < count; i++)
@@ -4313,6 +4451,15 @@ extern "C" void Sa12RunEnd(Sa12Recorder* const* recorders, int count, int keep)
                 memcpy(s_dev.render.sceneView.viewProjection.F(), fx.viewProjection, sizeof fx.viewProjection);
                 s_dev.render.sceneView.valid = true;
             }
+            if (fx.hasMainView)
+            {
+                M4 view, projection, viewProjection;
+                memcpy(view.F(), fx.mainView, sizeof fx.mainView);
+                memcpy(projection.F(), fx.mainProjection, sizeof fx.mainProjection);
+                memcpy(viewProjection.F(), fx.mainViewProjection, sizeof fx.mainViewProjection);
+                if (s_dev.render.mainView.Takes(projection)) s_dev.render.mainView.Set(view, projection, viewProjection);
+            }
+            s_dev.overScene.interfaceDrawn = s_dev.overScene.interfaceDrawn || fx.interfaceOverScene;
             s_dev.render.viewModelDepth = (std::max)(s_dev.render.viewModelDepth, fx.viewModelDepth);
             r.render.MergeCountsInto(s_dev.render);
             if (covering) sky.Adopt(r.render.sky);
@@ -4582,7 +4729,7 @@ extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes
     const AaMethod chosen = aaChanged ? (antiAlias ? AaMethod::Smaa : AaMethod::None) : sa12::g_quality.aa;
     sa12::Device& d = sa12::s_dev;
     const AaMethod current = d.render.quality.aa;
-    sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ, sa12::g_quality.renderScale };
+    sa12::g_quality = { chosen, mipBias, shadowRes, ssao, softShadows, hdrTonemap, reversedZ, sa12::g_quality.renderScale, sa12::g_quality.frameGeneration };
     // a temporal method keeps reading the depth buffer while it runs
     d.frame.wantReadableDepth = sa12::g_quality.ReadsDepth() || sa12::IsTemporal(current) || d.render.occlusion;
     d.render.quality = sa12::g_quality;
@@ -4615,6 +4762,39 @@ extern "C" void Sa12RenderScaleStats(uint64_t* scenes, uint64_t* depthPasses, ui
     *scenes = d.render.scaler.scenes; *depthPasses = d.render.scaler.depthPasses;
     *width = d.frame.scaled ? d.frame.scaled->width : 0; *height = d.frame.scaled ? d.frame.scaled->height : 0;
 }
+// ---- generated frames (gfx_frame_generation; frame_generation_api.h), any thread. Set before the device is made, the window gets AMD's
+// swap chain and the option switches generation on it, between frames (Device::TendGeneration).
+extern "C" void Sa12SetFrameGeneration(bool on)
+{
+    sa12::ApiLock lock;
+    if (sa12::g_frameGeneration.exchange(on) == on || !on) return;
+    if (sa12::s_dev.frame.dev && !sa12::s_dev.frame.frameGen.Chain()) sa12::Say("shaderapi12: generated frames: after a restart of the game");
+}
+extern "C" void Sa12FrameGenerationState(G64FrameGenerationState* out)
+{
+    const sa12::FrameGeneration& g = sa12::s_dev.frame.frameGen;
+    *out = {};
+    out->available = g.available; out->chosen = sa12::g_frameGeneration; out->chain = g.chained; out->running = g.running;
+    out->generated = g.generated;
+    if (out->chain)
+    {
+        out->refreshHz = g.refreshHz; out->reason = g.reason;
+        return;
+    }
+    const HWND window = sa12::s_dev.wnd;
+    out->refreshHz = window ? sa12::FrameGeneration::RefreshHzOf(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)) : 0;
+    out->reason = !out->chosen ? "switched off" : !out->available ? "AMD's runtime cannot be used here" : "takes effect after a restart of the game";
+}
+extern "C" uint64_t Sa12FrameGenerationCapNanoseconds() { return sa12::s_dev.frame.frameGen.capNanoseconds.load(std::memory_order_relaxed); }
+// Offline tests: another module file, and a display and frame time in place of the real ones (refreshHz 0: the real ones again).
+extern "C" void Sa12UseFrameGenerationFile(const wchar_t* path) { sa12::s_dev.frame.frameGen.UseFile(path); }
+extern "C" void Sa12FrameGenerationTestDisplay(uint32_t refreshHz, bool inFront, uint64_t frameNs)
+{
+    sa12::ApiLock lock;
+    sa12::s_dev.frame.frameGen.SetTestDisplay({ refreshHz, inFront, frameNs });
+}
+// The tests' view: the pictures of the scene's motion made so far.
+extern "C" uint64_t Sa12SceneMotions() { sa12::ApiLock lock; return sa12::s_dev.render.motion.passes; }
 // HDR output (gfx_hdr_output; hdr_output.h), also for the settings screen. Supported: Windows has HDR on for the monitor
 // the game's window is on (read once a device exists, and again when the window moves or the displays change). Enabled:
 // the output is HDR10 now. The switch and the interface's brightness (paper white, 80 to 1000 nits, 200 by default) take
@@ -4823,7 +5003,7 @@ extern "C" bool Sa12HdrCompose(uint32_t* pixels)
     if (!readback) return false;
     ID3D12GraphicsCommandList* l = f.List();
     f.BackTo(sa12::HdrOutput::CanvasIdleState);
-    f.hdr.Compose(l, target.Get(), rtvHeap->GetCPUDescriptorHandleForHeapStart());
+    f.hdr.Compose(l, target.Get(), rtvHeap->GetCPUDescriptorHandleForHeapStart(), f.hdr.Constants());
     sa12::Transition(l, { { target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE } });
     D3D12_TEXTURE_COPY_LOCATION to{ readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, from{ target.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
     to.PlacedFootprint.Footprint = { sa12::HdrOutput::SwapFormat, f.width, f.height, 1, pitch };

@@ -57,6 +57,25 @@ jobs:
           if ($head -ne $commit) { throw "the SDK checkout is at $head, not at $commit" }
           Write-Host "Source SDK 2013 Community Edition at $head"
 
+      # AMD's FSR SDK, pinned to the commit of the tag in native/gen-dependencies.ps1: the headers g64fsr.dll is built with and
+      # the license that ships beside it. AMD's DLLs are not needed here; the launcher downloads them on the player's computer.
+      # NVIDIA's DLSS SDK is not fetched, so the release has no g64dlaa.dll: NVIDIA's license asks for
+      # credits with its marks, which are not in place yet.
+      - name: Fetch the FSR SDK headers
+        if: steps.version.outputs.exists != 'true'
+        shell: pwsh
+        run: |
+          $commit = '7539ae8b6568ad29ed78a753404351daf3b5cca7'
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git fsr-sdk
+          git -C fsr-sdk sparse-checkout set --no-cone /Kits/FidelityFX/api/include/ /Kits/FidelityFX/upscalers/include/ /Kits/FidelityFX/framegeneration/include/ /Kits/FidelityFX/docs/license.md
+          git -C fsr-sdk checkout --quiet $commit
+          if ($LASTEXITCODE -ne 0) { throw "FSR SDK checkout failed" }
+          $head = git -C fsr-sdk rev-parse HEAD
+          if ($head -ne $commit) { throw "the FSR SDK checkout is at $head, not at $commit" }
+          if (-not (Select-String -Path native/launcher/dependencies.txt -SimpleMatch "/FidelityFX-SDK/$commit/" -Quiet)) { throw "launcher/dependencies.txt names another FSR SDK than $commit" }
+          Move-Item fsr-sdk/Kits/FidelityFX third_party/amd-fsr
+          Write-Host "FSR SDK headers at $head"
+
       - name: Set up .NET
         if: steps.version.outputs.exists != 'true'
         uses: actions/setup-dotnet@v4

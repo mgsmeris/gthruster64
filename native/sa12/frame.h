@@ -10,10 +10,12 @@
 #include <cstdint>
 #include <future>
 #include "depth.h"
+#include "frame_generation.h"
 #include "gpu_passes.h"
 #include "hdr_output.h"
 #include "held_lists.h"
 #include "parallel.h"
+#include "present_canvas.h"
 
 namespace sa12
 {
@@ -32,7 +34,8 @@ struct SceneTargets
 class Frame
 {
 public:
-    static constexpr UINT Frames = 3;
+    static constexpr UINT Frames = 3;    // frames recorded ahead of the GPU at most
+    UINT swapCount = Frames;             // the swap chain's buffers: AMD's has its own number (frame_generation.h)
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<IDXGISwapChain3> swap;
@@ -54,7 +57,7 @@ public:
     // buffer keeps it for the life of the device, as every pipeline and projection made after it does.
     bool reversedDepth = false;
     UINT flags = 0;                      // the swap chain's creation flags (ResizeBuffers keeps them)
-    HANDLE latency = nullptr;            // frame latency waitable object: one frame queued at most
+    HANDLE latency = nullptr;            // frame latency waitable object: one frame queued at most; AMD's chain has none and paces itself
     D3D12_RESOURCE_STATES backState = D3D12_RESOURCE_STATE_PRESENT;
     uint64_t presents = 0;
     uint64_t generation = 0;            // bumps whenever the list is (re)opened: state must be set again
@@ -67,6 +70,12 @@ public:
     // and the swap chain's buffers only take the output pass.
     HdrOutput hdr;
     static constexpr DXGI_FORMAT SdrFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // gfx_frame_generation (frame_generation.h): started before Create when the window is to get AMD's swap chain. While it has that
+    // one, the game draws into a canvas with SDR output too. The option, as the frames take it, is Renderer::quality's.
+    FrameGeneration frameGen;
+    PresentCanvas canvas;
+    InterfaceFreePicture interfaceFree;         // the finished scene without the interface; made with the first generator
+    hdr::ComposeConstants interfaceFreeConstants{};     // with HDR output: the presented picture takes the same, to equal it to the bit
     // While set, Back, Rtv and Dsv give these; width, height and depth stay the back buffer's. Null before a present.
     SceneTargets* scaled = nullptr;
     void StandIn(SceneTargets* targets) { scaled = targets; backTransitions++; }
@@ -92,17 +101,7 @@ public:
         BOOL allow = FALSE;
         factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof allow);
         tearing = allow != FALSE;
-        DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.Width = w; sd.Height = h; sd.Format = SdrFormat; sd.SampleDesc.Count = 1;
-        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = Frames;
-        flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
-        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; sd.Flags = flags;
-        ComPtr<IDXGISwapChain1> s1;
-        if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), wnd, &sd, nullptr, nullptr, &s1))) return "swap chain not made";
-        factory->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
-        if (FAILED(s1.As(&swap))) return "no IDXGISwapChain3";
-        swap->SetMaximumFrameLatency(1);
-        latency = swap->GetFrameLatencyWaitableObject();
+        if (const char* why = MakeChain(factory, wnd, w, h)) return why;
         for (auto& a : alloc) if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return "command allocator not made";
         if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0].Get(), nullptr, IID_PPV_ARGS(&list)))) return "command list not made";
         list->Close();
@@ -124,12 +123,14 @@ public:
     void Destroy()
     {
         Drain();
+        QuiesceGeneration();
         if (remaking.valid()) remaking.wait();
         remaking = {};
-        hdr.Release();
+        hdr.Release(); canvas.Release();
         marks.Drop(); timer.Release(); gpuFrequency = 0;
         for (auto& b : back) b.Reset();
-        depth.Reset(); swap.Reset(); list.Reset(); for (auto& a : alloc) a.Reset();
+        frameGen.DropChain();
+        depth.Reset(); swap.Reset(); frameGen.Stop(); list.Reset(); for (auto& a : alloc) a.Reset();
         fence.Reset(); queue.Reset(); rtvHeap.Reset(); dsvHeap.Reset(); dev.Reset();
         if (event) { CloseHandle(event); event = nullptr; }
         if (latency) { CloseHandle(latency); latency = nullptr; }
@@ -137,13 +138,16 @@ public:
         heldLists.Release();
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return scaled ? scaled->rtv : hdr.Active() ? hdr.CanvasRtv() : SwapRtv(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE Rtv() const { return scaled ? scaled->rtv : hdr.Active() ? hdr.CanvasRtv() : canvas.Made() ? canvas.Rtv() : SwapRtv(); }
     D3D12_CPU_DESCRIPTOR_HANDLE Dsv() const { return scaled ? scaled->dsv : FullDsv(); }
     D3D12_CPU_DESCRIPTOR_HANDLE FullDsv() const { return dsvHeap->GetCPUDescriptorHandleForHeapStart(); }
     DXGI_FORMAT DepthFormat() const { return reversedDepth ? ReversedDepthFormat(DXGI_FORMAT_D24_UNORM_S8_UINT) : DXGI_FORMAT_D24_UNORM_S8_UINT; }
     // the depth plane as a shader reads it, when the buffer is readable
     DXGI_FORMAT DepthReadFormat() const { return sa12::DepthReadFormat(DepthFormat()); }
-    ID3D12Resource* Back() const { return scaled ? scaled->color.Get() : hdr.Active() ? hdr.Canvas() : back[swap->GetCurrentBackBufferIndex()].Get(); }
+    ID3D12Resource* Back() const
+    {
+        return scaled ? scaled->color.Get() : hdr.Active() ? hdr.Canvas() : canvas.Made() ? canvas.Get() : back[swap->GetCurrentBackBufferIndex()].Get();
+    }
 
     // Draws the renderer holds back to draw grouped (instanced props, draw.h): whatever goes on the list next comes after them, so
     // they are recorded first. keepHeld: the draw being prepared may join them, and its own preparation leaves them held.
@@ -223,6 +227,7 @@ public:
     // Ends the frame: present, then wait until the slot about to be reused is free and the
     // swap chain takes another frame (maximum frame latency 1). A windowed game presents
     // immediately, as the reference does (D3DPRESENT_INTERVAL_IMMEDIATE); fullscreen honours vsync.
+    bool PresentsWithVsync() const { return vsync && !windowed; }
     HRESULT Present()
     {
         EndHold("the frame ended");
@@ -231,8 +236,14 @@ public:
         {
             Mark(GpuPass::HdrOutput);
             ToState(HdrOutput::CanvasIdleState);
-            hdr.Compose(list.Get(), back[swap->GetCurrentBackBufferIndex()].Get(), SwapRtv());
+            hdr.Compose(list.Get(), back[swap->GetCurrentBackBufferIndex()].Get(), SwapRtv(), frameGen.IsGenerating() ? interfaceFreeConstants : hdr.Constants());
             hdr.NewFrame();
+        }
+        else if (canvas.Made())
+        {
+            Mark(GpuPass::FrameGeneration);
+            ToState(PresentCanvas::IdleState);
+            canvas.CopyTo(list.Get(), back[swap->GetCurrentBackBufferIndex()].Get());
         }
         else ToState(D3D12_RESOURCE_STATE_PRESENT);
         EndMarks();
@@ -240,10 +251,17 @@ public:
         list->Close(); open = false;
         ID3D12CommandList* l = list.Get();
         queue->ExecuteCommandLists(1, &l);
-        UINT interval = vsync && !windowed ? 1 : 0;
+        const UINT interval = PresentsWithVsync() ? 1 : 0;
         const uint64_t presentStart = ProfNow();
         HRESULT hr = swap->Present(interval, !interval && tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-        swapCallTicks += ProfNow() - presentStart;
+        uint64_t callTicks = ProfNow() - presentStart;
+        if (frameGen.Chain())
+        {
+            // AMD's Present waits for its picture before to be shown, and says nothing of errors
+            callTicks -= CountChainWait(callTicks);
+            hr = dev->GetDeviceRemovedReason();
+        }
+        swapCallTicks += callTicks;
         queue->Signal(fence.Get(), ++fenceValue);
         frameFence[slot] = fenceValue;
         slot = (slot + 1) % Frames;
@@ -258,19 +276,56 @@ public:
             idleTicks.fetch_add(waited, std::memory_order_relaxed);
             swapWaitTicks += waited;
         }
+        if (frameGen.Chain()) frameGen.EndFrame();
         presents++;
         if (const char* why = UpdateOutput(false)) hdr.Note(why);
         return hr;
     }
 
-    // HDR output: the finished scene, before the interface is drawn over it. Nothing without HDR output.
+    // The finished scene, before the interface is drawn over it, for HDR output and for a generated frame. Nothing without them.
     void CaptureScene()
     {
-        if (!hdr.Active()) return;
-        Mark(GpuPass::HdrOutput);
-        ToState(D3D12_RESOURCE_STATE_COPY_SOURCE);
-        hdr.CaptureScene(list.Get());
+        if (hdr.Active())
+        {
+            Mark(GpuPass::HdrOutput);
+            ToState(D3D12_RESOURCE_STATE_COPY_SOURCE);
+            hdr.CaptureScene(list.Get());
+            ToState(D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (frameGen.IsGenerating()) TakeInterfaceFreePicture();
+    }
+    // The picture as it is now, in the swap chain's format, as the one without the interface: Present's output where nothing more is
+    // drawn. Binds its own state on the list with HDR output.
+    void TakeInterfaceFreePicture()
+    {
+        Mark(GpuPass::FrameGeneration);
+        if (hdr.Active())
+        {
+            ToState(HdrOutput::CanvasIdleState);
+            interfaceFreeConstants = hdr.Constants();
+            hdr.Compose(list.Get(), interfaceFree.Get(), interfaceFree.Rtv(), interfaceFreeConstants, InterfaceFreePicture::IdleState);
+        }
+        else
+        {
+            ToState(PresentCanvas::IdleState);
+            interfaceFree.CopyFrom(list.Get(), canvas);
+        }
         ToState(D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    // Between frames, while generated frames are switched on and the window has AMD's chain: what they need is made.
+    void WantGeneration()
+    {
+        const DXGI_FORMAT format = hdr.Active() ? HdrOutput::SwapFormat : SdrFormat;
+        if (!interfaceFree.Made() && !interfaceFree.Make(dev.Get(), width, height, format)) return;
+        frameGen.Want({ width, height, format, reversedDepth ? 1u : 0u, hdr.Active() ? 1u : 0u });
+    }
+    // Before the swap chain's buffers or the chain go, and when generated frames are switched off.
+    void QuiesceGeneration()
+    {
+        if (!frameGen.Chain()) return;
+        Idle();
+        frameGen.Quiesce([this] { Idle(); });
+        interfaceFree.Release();
     }
 
     // ForceHardwareSync: waits until the GPU has finished the frame before the one just
@@ -346,6 +401,7 @@ public:
         vsync = waitVsync; windowed = isWindowed;
         if (!w || !h || (w == width && h == height)) return nullptr;
         Idle();
+        QuiesceGeneration();
         for (auto& b : back) b.Reset();
         depth.Reset();
         if (const char* why = SwapBuffers(w, h, hdr.Active())) return why;
@@ -362,6 +418,7 @@ public:
         if (hdrOn == hdr.Active()) return nullptr;
         if (hdrOn && !(waitForPass ? hdr.PassReadyNow() : hdr.PassReady())) return nullptr;
         Idle();
+        QuiesceGeneration();
         for (auto& b : back) b.Reset();
         return SwapBuffers(width, height, hdrOn);
     }
@@ -421,6 +478,42 @@ public:
     }
 
 private:
+    // The window's swap chain: AMD's when its module has started (frameGen), the system's otherwise and where AMD's is not made.
+    const char* MakeChain(IDXGIFactory6* factory, HWND wnd, UINT w, UINT h)
+    {
+        DXGI_SWAP_CHAIN_DESC1 sd{};
+        sd.Width = w; sd.Height = h; sd.Format = SdrFormat; sd.SampleDesc.Count = 1;
+        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        const UINT tearingFlag = tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+        if (frameGen.Started())
+        {
+            sd.BufferCount = swapCount = FrameGeneration::ChainBuffers; sd.Flags = flags = tearingFlag;
+            if (frameGen.MakeChain(factory, wnd, sd, queue.Get(), swap))
+            {
+                factory->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
+                return nullptr;
+            }
+        }
+        sd.BufferCount = swapCount = Frames; sd.Flags = flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | tearingFlag;
+        ComPtr<IDXGISwapChain1> s1;
+        if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), wnd, &sd, nullptr, nullptr, &s1))) return "swap chain not made";
+        factory->MakeWindowAssociation(wnd, DXGI_MWA_NO_ALT_ENTER);
+        if (FAILED(s1.As(&swap))) return "no IDXGISwapChain3";
+        swap->SetMaximumFrameLatency(1);
+        latency = swap->GetFrameLatencyWaitableObject();
+        return nullptr;
+    }
+    // The part of a call of AMD's Present that was a wait, added to the waits; its own work is far below the limit.
+    uint64_t CountChainWait(uint64_t callTicks)
+    {
+        const uint64_t ownWork = uint64_t(0.0005 * double(ProfFrequency()));
+        if (callTicks <= ownWork) return 0;
+        const uint64_t waited = callTicks - ownWork;
+        idleTicks.fetch_add(waited, std::memory_order_relaxed);
+        swapWaitTicks += waited;
+        return waited;
+    }
+
     HeldLists heldLists;
     uint64_t heldFrom = 0;      // the first fence value that waits with them
     // SubmitWith while submissions are held. False: the hold has ended instead, what was open before is submitted, and the
@@ -520,24 +613,26 @@ private:
     {
         if (hdrOn && hdr.Prepare(w, h))
         {
-            if (FAILED(swap->ResizeBuffers(Frames, w, h, HdrOutput::SwapFormat, flags))) hdr.Refuse("ResizeBuffers to the HDR10 format failed");
+            if (FAILED(swap->ResizeBuffers(swapCount, w, h, HdrOutput::SwapFormat, flags))) hdr.Refuse("ResizeBuffers to the HDR10 format failed");
             else if (hdr.Enable(swap.Get())) return BackBufferViews(w, h);
         }
         hdr.Disable(swap.Get());
-        if (FAILED(swap->ResizeBuffers(Frames, w, h, SdrFormat, flags))) return "ResizeBuffers failed";
+        if (FAILED(swap->ResizeBuffers(swapCount, w, h, SdrFormat, flags))) return "ResizeBuffers failed";
         return BackBufferViews(w, h);
     }
     const char* BackBufferViews(UINT w, UINT h)
     {
         width = w; height = h;
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-        for (UINT i = 0; i < Frames; i++)
+        for (UINT i = 0; i < swapCount; i++)
         {
             if (FAILED(swap->GetBuffer(i, IID_PPV_ARGS(&back[i])))) return "no back buffer";
             dev->CreateRenderTargetView(back[i].Get(), nullptr, rtv);
             rtv.ptr += rtvSize;
         }
-        backState = hdr.Active() ? HdrOutput::CanvasIdleState : D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
+        canvas.Release();
+        if (frameGen.Chain() && !hdr.Active() && !canvas.Make(dev.Get(), w, h)) return "canvas not made";
+        backState = hdr.Active() ? HdrOutput::CanvasIdleState : canvas.Made() ? PresentCanvas::IdleState : D3D12_RESOURCE_STATE_PRESENT; backTransitions++;
         buffersMade++;
         return nullptr;
     }

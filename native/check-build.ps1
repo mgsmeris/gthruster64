@@ -14,6 +14,7 @@ $built = 'obj\gthruster64-launcher.exe', 'obj\gthruster64-ingame.dll', 'obj\gthr
 # built only where the SDK is (build-dlaa.cmd, build-fsr.cmd)
 if (Test-Path -LiteralPath (Join-Path $root '..\third_party\nvidia-dlss\include\nvsdk_ngx.h')) { $built += 'obj\g64dlaa.dll' }
 if (Test-Path -LiteralPath (Join-Path $root '..\third_party\amd-fsr\upscalers\include\ffx_upscale.h')) { $built += 'obj\g64fsr.dll' }
+if (Test-Path -LiteralPath (Join-Path $root '..\third_party\amd-fsr\framegeneration\include\ffx_framegeneration.h')) { $built += 'obj\g64framegen.dll' }
 
 $bad = foreach ($file in $built) {
     & (Join-Path $root 'uptodate.ps1') -BuildStart "$file.stamp" $file

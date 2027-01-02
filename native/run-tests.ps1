@@ -31,6 +31,7 @@ function New-Test([string]$Name, [string]$Arguments, [string]$Folder = 'obj', [s
 
 $corpus = $env:G64_SHADER_CORPUS
 $noCorpus = if (-not $corpus -or -not (Test-Path -LiteralPath (Join-Path $corpus 'index.txt'))) { 'G64_SHADER_CORPUS names no folder made by shadercorpus.py' }
+$noFrameGeneration = if (-not (Test-Path -LiteralPath "$PSScriptRoot\..\third_party\amd-fsr\framegeneration\include\ffx_framegeneration.h")) { "AMD's frame generation is not in third_party" }
 
 $noGameRun = "$Names" -eq 'nogame'
 $fullRun = -not $Names
@@ -88,6 +89,9 @@ $tests = @(
     New-Test proprelighttest
     New-Test voxelbitstest
     New-Test videooptionstest
+    New-Test generatedframelimittest
+    New-Test framegenpolicytest -NoGame
+    New-Test framegenmoduletest -Skip $noFrameGeneration
     New-Test spawnmenutest
     New-Test steamprogresstest
     New-Test modelrefreshtest

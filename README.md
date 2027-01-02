@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/mgsmeris/gthruster64/releases/latest"><img src="https://img.shields.io/github/v/release/mgsmeris/gthruster64?style=for-the-badge&label=download&color=e8780c" alt="Download the latest release"></a>
+  <a href="https://discord.gg/yP444R6JHj"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord server"></a>
   <img src="https://img.shields.io/badge/Windows-64--bit-2f8cff?style=for-the-badge" alt="Windows 64-bit">
   <img src="https://img.shields.io/badge/C%2B%2B-20-2f8cff?style=for-the-badge" alt="C++20">
   <img src="https://img.shields.io/badge/Direct3D-12-2f8cff?style=for-the-badge" alt="Direct3D 12">
@@ -19,7 +20,8 @@
   <a href="#find-out-what-is-slow">Profiler</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#build-it-yourself">Build</a> ·
-  <a href="#questions">Questions</a>
+  <a href="#questions">Questions</a> ·
+  <a href="https://discord.gg/yP444R6JHj">Discord</a>
 </p>
 
 Garry's Mod does most of its work on one CPU thread, so a faster graphics card often changes nothing on a busy server. gThruster64 rewrites the slow parts of the engine in native C++ and spreads work over the cores that sit idle. It swaps in a newer Lua VM, brings its own versions of five engine DLLs, and can draw the game with Direct3D 12.
@@ -151,7 +153,7 @@ An overlay with live frame times, one-key benchmarks, and a report after every s
 | Resolution change | Device reset | A frame or two |
 | Session report | No | Yes |
 
-<sub>\* FSR and DLAA need a build made with AMD's or NVIDIA's SDK. The GitHub releases don't contain them. DLAA also needs an NVIDIA card with DLSS.</sub>
+<sub>\* FSR and DLAA run on files from AMD and NVIDIA. They are not in the download: the launcher [offers to fetch them](#files-from-amd-and-nvidia). DLAA needs an NVIDIA card with DLSS, and a build made with NVIDIA's SDK, which the GitHub releases are not.</sub>
 
 ## Screenshots
 
@@ -201,6 +203,14 @@ To update, unpack the new release and run its `gthruster64-launcher.exe`. Your s
 To uninstall, close Steam and run `GarrysMod\gthruster64\uninstall.cmd`. It removes the folder and its part of the launch option.
 
 </details>
+
+### Files from AMD and NVIDIA
+
+FSR and frame generation run on three DLLs made by AMD, DLAA on one made by NVIDIA. When one of them is missing and DirectX 12 mode is on, the launcher stops its countdown and shows the names, the size, the maker and a link to the license. It downloads nothing until you press **Download**. With **Not now** the game starts as usual, without those options. It asks again when a new release needs other files, and you can start the download under **Settings** at any time.
+
+The files come from AMD's and NVIDIA's own GitHub pages, and go into `GarrysMod\gthruster64\bin\win64`. The launcher checks the size, the SHA-256 hash and the signature of each one before it is used. A file that is already there and right is not downloaded again. On each start the launcher checks them again: one that is not the expected version is renamed to `.unlisted`, and the game does not load it.
+
+Uninstalling removes them too.
 
 ### After a Garry's Mod update
 
@@ -285,6 +295,7 @@ You can also edit `GarrysMod\gthruster64\gthruster-options.txt`, where `1` is on
 | Film-style HDR | A film tone curve on HDR maps | Off | `gfx_hdr_tonemap` |
 | Less flicker far away | Stops distant surfaces fighting | Off | `gfx_reversed_z` |
 | HDR output | For HDR monitors with Windows HDR on | Off | `gfx_hdr_output` |
+| Generated frames (FSR) | A picture made by AMD's FSR frame generation between two frames of the game; set in the game's Advanced video options | Off | `gfx_frame_generation` |
 
 **Models**
 
@@ -334,12 +345,19 @@ A few more switches exist only in the file, each with a comment that explains it
 | `overlay` | 1 | `0` turns off the overlay and the F10 benchmark |
 | `update_check` | 1 | `0` turns off update checks |
 | `update_repo` | empty | The GitHub repository to check, as `owner/name` |
+| `files_declined` | none | Written by **Not now** for the files from AMD and NVIDIA. Delete the line to be asked again |
 
 </details>
 
 ### Video options in the game
 
-With DirectX 12 and our material system on, **Options > Video > Advanced** gets extra rows for anti-aliasing, HDR output, render distance, ambient occlusion, soft shadows and more. Each anti-aliasing method has a coloured background that shows how heavy it is for the graphics card.
+With DirectX 12 and our material system on, **Options > Video > Advanced** gets extra rows for anti-aliasing, HDR output, generated frames, render distance, ambient occlusion, soft shadows and more. Each anti-aliasing method has a coloured background that shows how heavy it is for the graphics card.
+
+#### Generated frames
+
+Between two frames of the game, AMD's FSR frame generation can show a picture it makes from them. Motion looks smoother. The game does not run faster: its own frames are held to just under half the monitor's refresh rate, and input comes a little later. Edges around moving players, vehicles and hands can smear.
+
+It needs a monitor of 100 Hz or more, a game that reaches 60 fps without it, DirectX 12 with our material system, and about 300 MB of graphics memory. If you turn it on in the game, it starts the next time you start the game, unless the game was started with it on. All fps figures stay those of the game's own frames; generated pictures are counted separately. It has not been tested in the game yet.
 
 ## Find out what is slow
 
@@ -488,7 +506,15 @@ Make a package in `release\`, once the tests below have passed:
 | Optional | Put it in | Gives you |
 |---|---|---|
 | NVIDIA [DLSS SDK](https://github.com/NVIDIA/DLSS) | `third_party\nvidia-dlss\` | DLAA |
-| AMD [FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), the contents of `Kits\FidelityFX` | `third_party\amd-fsr\` | FSR |
+| AMD [FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), the contents of `Kits\FidelityFX` | `third_party\amd-fsr\` | FSR, generated frames |
+
+The packages contain our `g64dlaa.dll`, `g64fsr.dll` and `g64framegen.dll`, but not the DLLs of NVIDIA and AMD. [dependencies.txt](native/launcher/dependencies.txt) names those, with their addresses and hashes, and the launcher downloads them. For a new SDK version, put its files into `third_party`, change the tag in [gen-dependencies.ps1](native/gen-dependencies.ps1) and run it. `package.cmd` stops when the list and the files in `third_party` differ. GitHub builds with AMD's headers only, so its releases have FSR and generated frames, but no DLAA.
+
+To install a local package without downloading what you already have, name the folders with the files after the game folder:
+
+```powershell
+.\release\gthruster64\gthruster64-launcher.exe --install-to "<GarrysMod>" third_party\amd-fsr\signedbin third_party\nvidia-dlss\lib\Windows_x86_64\rel
+```
 
 Every package raises the number in [release-version.txt](release-version.txt). A push to `main` with a number that has no release yet makes GitHub [build and publish one](.github/workflows/release.yml), without debug files.
 
@@ -566,6 +592,8 @@ Logs and measurements from other hardware and other servers help most. For code:
 
 For a [bug report](https://github.com/mgsmeris/gthruster64/issues), add your version, `gthruster64-dll.log` and `launcher.log` from `GarrysMod\gthruster64`. Read them first: they can contain your Windows user name.
 
+For help or a question, join the [Discord server](https://discord.gg/yP444R6JHj).
+
 ## Questions
 
 <details>
@@ -599,6 +627,8 @@ If you like trying things, yes: the charts above were recorded with it. Turn on 
 ## License
 
 gThruster64 is released under the [BSD 3-Clause License](LICENSE). LuaJIT keeps its [MIT license](third_party/luajit/COPYRIGHT). The interface headers in [native/sa12/gmod/](native/sa12/gmod/) are adapted from Valve's and remain under Valve's copyright.
+
+Our license does not cover the work of AMD and NVIDIA. The FSR files are Copyright (C) Advanced Micro Devices, Inc. and come under [AMD's license](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md). `nvngx_dlss.dll`, and the part of NVIDIA's DLSS SDK inside a `g64dlaa.dll` you build yourself, come under the [NVIDIA RTX SDKs license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt). Packages carry the license texts in `bin\win64`. Neither company sponsors or endorses this project.
 
 Garry's Mod is made by Facepunch Studios and Source by Valve. This project is not affiliated with either.
 

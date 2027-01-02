@@ -16,7 +16,7 @@ namespace GThruster64;
 sealed class OverlayForm : Form
 {
     const int W = 400, H = 214;            // ETW only
-    const int HTelemetry = 316, HCpuRow = 36;
+    const int HTelemetry = 316, HCpuRow = 36, HGeneratedRow = 18;
     const int VK_F6 = 0x75;
 
     // categorical slots 1-7 (dark-surface steps) + neutral for the system fold
@@ -67,8 +67,9 @@ sealed class OverlayForm : Form
     {
         var tm = TelemetryMonitor.Current;
         if (tm == null || !tm.Connected) return H;
-        return HTelemetry + (Live.KernelOk ? HCpuRow : 0);
+        return HTelemetry + (Live.KernelOk ? HCpuRow : 0) + (Generates(Tail(tm.Frames(10000), 1000)) ? HGeneratedRow : 0);
     }
+    static bool Generates(List<TmFrame> frames) => frames.Any(f => f.Generated > 0);
 
     void Tick()
     {
@@ -342,9 +343,16 @@ sealed class OverlayForm : Form
             g.DrawString($"{asc.Sum() / 1000:0} s:  p50 {Bench.Percentile(asc, 50):0.0}  ·  p95 {Bench.Percentile(asc, 95):0.0}  ·  " +
                 $"p99 {Bench.Percentile(asc, 99):0.0}  ·  max {asc[^1]:0.0} ms", font, main, pad, y1);
         }
+        // everything else in the overlay is of the game's own frames
+        int generatedRow = Generates(last1) ? HGeneratedRow : 0;
+        if (generatedRow > 0)
+        {
+            double seconds = Math.Max(0.001, last1.Sum(f => f.FrameMs) / 1000);
+            g.DrawString(Bench.ShownLine(last1.Count / seconds, last1.Sum(f => (long)f.Generated) / seconds), font, main, pad, y1 + generatedRow);
+        }
 
         // render thread, last second
-        int y2 = y1 + 22;
+        int y2 = y1 + 22 + generatedRow;
         bool renderer = last1.Any(f => f.DrawMs > 0 || f.PresentMs > 0 || f.GpuWaitMs > 0);
         if (renderer && last1.Count > 0)
         {
@@ -407,7 +415,7 @@ sealed class OverlayForm : Form
         }
 
         // ETW CPU breakdown when an elevated session runs too
-        if (Live.KernelOk) DrawCpuSplit(g, HTelemetry - 18, Live.Recent(1000), dim, main);
+        if (Live.KernelOk) DrawCpuSplit(g, HTelemetry - 18 + generatedRow, Live.Recent(1000), dim, main);
 
         // a finished benchmark: the summary over the graph for a few seconds
         if (tm.LastResultAt > 0 && (tm.WritingReport || Environment.TickCount64 - tm.LastResultAt < 8000)) DrawBenchResult(g, tm, new Rectangle(pad, 38, W - pad * 2, 90), dim, main);
@@ -476,9 +484,9 @@ sealed class OverlayForm : Form
         return t;
     }
 
-    public static void RenderPreview(string png, bool telemetry = false, bool result = false)
+    public static void RenderPreview(string png, bool telemetry = false, bool result = false, bool generated = false)
     {
-        if (telemetry) { RenderTelemetryPreview(png, result); return; }
+        if (telemetry) { RenderTelemetryPreview(png, result, generated); return; }
         var rnd = new Random(7);
         double t = 0;
         for (int i = 0; i < 400; i++)
@@ -502,7 +510,7 @@ sealed class OverlayForm : Form
     }
 
     /// <summary>The telemetry layout from a synthetic block (TelemetryWriter), rendered to a PNG.</summary>
-    static void RenderTelemetryPreview(string png, bool result)
+    static void RenderTelemetryPreview(string png, bool result, bool generated)
     {
         int pid = Environment.ProcessId;
         using var w = new TelemetryWriter(pid, Tm.RendererD3D12, "0.9.0", "test-build", "gm_construct");
@@ -514,8 +522,9 @@ sealed class OverlayForm : Form
             var f = new TmFrame
             {
                 FrameMs = (float)(6.8 + rnd.NextDouble() * 0.6), GameMs = 4f, RenderWaitMs = (float)(0.6 + rnd.NextDouble() * 0.5),
-                DrawMs = 2.8f, RecordMs = 1.2f, PresentMs = 0.4f, GpuWaitMs = 1.6f, Draws = (uint)(2900 + rnd.Next(200)),
+                DrawMs = 2.8f, RecordMs = 1.2f, PresentMs = 0.4f, GpuWaitMs = 1.6f, Draws = (uint)(2900 + rnd.Next(200)), Generated = generated ? 1u : 0,
             };
+            if (generated) { f.FrameMs += 7; f.RenderWaitMs += 7; }
             if (i % 300 > 280) { f.ShadersCompiled = 1; f.ShaderMs = 3; f.FrameMs += 3; f.WaitingShaders = 4; }
             if (i % 517 == 300) f.FrameMs += 38;
             qpc += (long)(f.FrameMs / 1000 * Stopwatch.Frequency);

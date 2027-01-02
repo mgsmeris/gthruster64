@@ -6,13 +6,39 @@
 //     the slider gives its nob for a step, the nob's place gives that step back, and dragging reaches every step in order;
 //  3. the anti-aliasing list when the renderer refuses a method while the page is open: GameUI's own RemoveAll empties a list
 //     whose items, user data and renderer are stand-ins; the refused method leaves it and is never the one chosen, and what the
-//     player had chosen stays chosen.
+//     player had chosen stays chosen;
+//  4. the generated frames row against a stand-in for the renderer's exports, which this program exports itself and the page finds by
+//     name: what it offers in each state of the renderer, and what OK sets and writes.
 #include <windows.h>
 
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #include "gameui_video.h"
+
+// The renderer, as the generated frames row sees it.
+namespace renderer {
+G64FrameGenerationState state;
+bool draws;      // our material system draws the game
+int calls;       // of the setter
+}
+#pragma comment(linker, "/EXPORT:Sa12SetFrameGeneration")
+#pragma comment(linker, "/EXPORT:Sa12FrameGenerationState")
+#pragma comment(linker, "/EXPORT:G64RenderClosedFrames")
+extern "C" void Sa12SetFrameGeneration(bool on)
+{
+    renderer::calls++;
+    renderer::state.chosen = on;
+}
+extern "C" void Sa12FrameGenerationState(G64FrameGenerationState* out) { *out = renderer::state; }
+extern "C" bool G64RenderClosedFrames(uint64_t* closed, unsigned long* renderThread)
+{
+    *closed = 1;
+    *renderThread = 0;
+    return renderer::draws;
+}
 
 namespace {
 
@@ -233,6 +259,87 @@ void AaListTests()
     }
 }
 
+// ---- the generated frames row
+std::string ItemTexts;      // of the items added since it was cleared, each in brackets
+int AddNamed(void* combo, const char* text, void* data)
+{
+    ItemTexts += std::string("[") + text + "]";
+    return FakeList::Add(combo, text, data);
+}
+
+void GenerationTests()
+{
+    using namespace gameui_video;
+    printf("the generated frames row\n");
+    const g64gfx::RendererGraphics found = g64gfx::ResolveRendererGraphics(GetModuleHandleW(nullptr));
+    renderer::draws = false;
+    Check(found.setFrameGeneration && found.frameGenerationState && !found.hasFrameGeneration(), "another material system draws: the row is left out");
+    renderer::draws = true;
+    Check(found.hasFrameGeneration(), "ours draws: it is there");
+    Check(!g64gfx::ResolveRendererGraphics(GetModuleHandleW(L"kernel32.dll")).hasFrameGeneration(), "a renderer without the calls: left out");
+
+    wchar_t folder[MAX_PATH], file[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"g64", 0, file)) { Check(false, "a file for the options"); return; }
+    g_state.optionsFile = file;
+    gtl::WriteOptions(file, { { "gfx_frame_generation", false }, { "gfx_ssao", true } });
+    const auto written = [&] { return OptionOn(gtl::ReadOptions(file), "gfx_frame_generation"); };
+
+    FakeList aa, row;
+    row.comboVt[VtAddItem / 8] = reinterpret_cast<void*>(&AddNamed);
+    g_state.graphics = found;
+    const auto open = [&](uint32_t available, uint32_t hz, uint32_t chain, uint32_t chosen) {
+        renderer::state = { available, chosen, chain, 0, hz, 0, "" };
+        renderer::calls = 0;
+        ItemTexts.clear();
+        g_state.page = Page{};
+        g_state.page.aaCombo = aa.combo;
+        g_state.page.generationCombo = row.combo;
+        At<ComboRemoveAllFn>(RvaComboRemoveAll)(row.combo);
+        FillGenerationList(g_state.page, OfferOf(GenerationState()));
+        ShowCurrent(g_state.page);
+    };
+    const auto choose = [&](bool on) { ActivateItem(row.combo, g_state.page.generationItemIds[on]); };
+
+    open(1, 144, 1, 0);
+    Check(ItemTexts == "[Off][On (smoother, adds delay)]" && ActiveChoice(row.combo) == 0, "AMD's swap chain: off and on, off shown");
+    choose(true);
+    Check(!renderer::state.chosen && !written(), "a choice does nothing before OK");
+    ApplyPage(g_state.page);
+    Check(renderer::state.chosen && written() && OptionOn(gtl::ReadOptions(file), "gfx_ssao"), "OK turns it on and writes the option, and no other changes");
+    open(1, 0, 1, 1);
+    Check(ActiveChoice(row.combo) == 1, "an unknown refresh rate stands in nobody's way, and on is shown as on");
+    choose(false);
+    ApplyPage(g_state.page);
+    Check(!renderer::state.chosen && !written(), "off again");
+
+    open(1, 100, 0, 0);
+    Check(ItemTexts == "[Off][On after restart (adds delay)]", "the system's swap chain: on says that it waits for a restart");
+    choose(true);
+    ApplyPage(g_state.page);
+    Check(written(), "and is written for it");
+
+    for (const auto& [available, hz, text] : { std::tuple(0u, 144u, "[Not available]"), std::tuple(1u, 60u, "[Needs a 100 Hz monitor]") }) {
+        open(available, hz, 1, 1);
+        const bool said = ItemTexts == text && ActiveChoice(row.combo) == 0;
+        ApplyPage(g_state.page);
+        Check(said && !renderer::calls && written(), "not usable: one entry with the reason, and OK leaves the option alone");
+    }
+
+    open(1, 144, 1, 0);
+    choose(true);
+    ItemTexts.clear();
+    RefreshGenerationList(g_state.page);
+    Check(ItemTexts.empty(), "nothing changed: the list is not touched");
+    renderer::state.refreshHz = 60;
+    RefreshGenerationList(g_state.page);
+    Check(ItemTexts == "[Needs a 100 Hz monitor]" && ActiveChoice(row.combo) == 0, "the window moved to a slow monitor: the row says so");
+    renderer::state.refreshHz = 144;
+    renderer::state.chosen = 1;
+    RefreshGenerationList(g_state.page);
+    Check(ActiveChoice(row.combo) == 1, "back on the fast one it shows the option as set");
+    DeleteFileW(file);
+}
+
 }   // namespace
 
 int main()
@@ -285,6 +392,7 @@ int main()
     Check(ordered, "dragging from end to end passes every step in order");
 
     AaListTests();
+    GenerationTests();
 
     printf(g_failures ? "%d FAILED\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;

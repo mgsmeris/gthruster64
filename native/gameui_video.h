@@ -5,15 +5,17 @@
 //   - The anti-aliasing list shows the renderer's methods (Sa12AaMethod*), each on a background coloured by its cost: green
 //     light, yellow moderate, orange noticeable, red heavy. The stock list stays on the page, hidden, at "None": the stock
 //     code still writes mat_antialias from it, and the renderer's method is set through its own call.
-//   - New rows below the stock ones: HDR output (only when the screen supports it), render scale (kRenderScales), render distance
+//   - New rows below the stock ones: HDR output (only when the screen supports it), generated frames (only under our material system;
+//     where they cannot be used the list has one entry, which says why), render scale (kRenderScales), render distance
 //     (a slider over farview::Steps with its choice shown beside it; a list when the slider's code is not the known one), finer
 //     mip levels, ambient occlusion, soft shadow edges, flashlight shadow size, the filmic tone curve and reversed depth. The
 //     controls under the stock rows (DirectX level, buttons) move down to make room and the dialog grows by as much.
 //   - A method the renderer refuses while the page exists (a module that turns out not to start) leaves the list, and the page
 //     then shows the method that runs in its place if it was the one chosen (RefreshAaList). Other choices stay as they are.
 //   - OK applies them at once (reversed depth at the next start, as the device is made with it) and writes them to
-//     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output, gfx_render_scale
-//     and the gfx_ switches.
+//     gthruster-options.txt, which the launcher reads too: gfx_aa with gfx_aa_method, gfx_hdr_output, gfx_frame_generation,
+//     gfx_render_scale and the gfx_ switches. Generated frames wait for the next start where the window has the system's swap
+//     chain; the row says so.
 //
 // GameUI.dll (x64, image size 203000h, time stamp 6B11EB83), its statically linked vgui_controls:
 //   COptionsSubVideoAdvancedDlg vtable 138E20: slot 0x778 Activate (1A390; the base Activate, then OnResetData unless the
@@ -128,7 +130,7 @@ constexpr uint32_t kItemTextColour = 0xFFEBEBEB;       // Color(235, 235, 235): 
 constexpr uint32_t kCostColour[4] = { 0xFF286E28, 0xFF1E7882, 0xFF195596, 0xFF23238C };
 constexpr uint32_t kCostArmedColour[4] = { 0xFF3C963C, 0xFF2DA0AF, 0xFF2873C3, 0xFF3737B9 };
 constexpr int kNoCost = -1;
-constexpr uint64_t kAaCheckMs = 250;                   // how often the open page asks the renderer for refused methods
+constexpr uint64_t kRendererCheckMs = 250;             // how often the open page asks the renderer what it offers
 
 using ComboCtorFn = void* (*)(void* self, void* parent, const char* name, int lines, bool allowEdit, int mostDerived);
 using LabelCtorFn = void* (*)(void* self, void* parent, const char* name, const char* text, int mostDerived);
@@ -168,6 +170,17 @@ inline int NearestRenderScale(int percent)
     return nearest;
 }
 
+// What the generated frames row can offer now.
+enum class GenerationOffer { NotAvailable, SlowMonitor, AfterRestart, AtOnce };
+constexpr uint32_t kGenerationLeastHz = 100;           // half of the pictures are the game's own, so a slower monitor would hold it under 50 fps
+inline GenerationOffer OfferOf(const G64FrameGenerationState& state)
+{
+    if (!state.available) return GenerationOffer::NotAvailable;
+    if (state.refreshHz && state.refreshHz < kGenerationLeastHz) return GenerationOffer::SlowMonitor;
+    return state.chain ? GenerationOffer::AtOnce : GenerationOffer::AfterRestart;
+}
+constexpr bool CanChoose(GenerationOffer offer) { return offer == GenerationOffer::AfterRestart || offer == GenerationOffer::AtOnce; }
+
 // One extra row: an options-file switch with two choices.
 struct SwitchRow {
     const char* key;
@@ -199,6 +212,9 @@ struct Page {
     void* stockAaCombo = nullptr;
     void* aaCombo = nullptr;
     void* hdrCombo = nullptr;
+    void* generationCombo = nullptr;
+    GenerationOffer generationOffer = GenerationOffer::NotAvailable;
+    int generationItemIds[2] = {};   // off and on; where CanChoose is false the first is the only one and says why
     void* scaleCombo = nullptr;      // render scale: kRenderScales
     int scaleItemIds[kRenderScaleCount] = {};
     void* distanceSlider = nullptr;  // render distance: the index of farview::Steps
@@ -209,7 +225,7 @@ struct Page {
     std::vector<AaChoice> aaChoices;
     std::vector<int> aaItemIds;
     uint64_t aaAvailable = 0;        // AvailableAaMethods when the list was filled
-    uint64_t aaCheckedAt = 0;        // GetTickCount64 of OnThink's last look
+    uint64_t rendererCheckedAt = 0;  // GetTickCount64 of OnThink's last look
     int hdrItemIds[2] = {};
     int switchItemIds[kSwitchCount][2] = {};
     // Controls below the stock rows: their y in the resource file's layout, kept so that a layout that is applied again
@@ -410,6 +426,40 @@ inline void RefreshAaList(Page& page)
     if (g_state.log) g_state.log("video options: the anti-aliasing methods changed, %zu offered now", page.aaChoices.size());
 }
 
+inline G64FrameGenerationState GenerationState()
+{
+    G64FrameGenerationState state{};
+    g_state.graphics.frameGenerationState(&state);
+    return state;
+}
+
+inline void FillGenerationList(Page& page, GenerationOffer offer)
+{
+    page.generationOffer = offer;
+    if (!CanChoose(offer)) {
+        page.generationItemIds[0] = page.generationItemIds[1] =
+            AddItem(page.generationCombo, offer == GenerationOffer::SlowMonitor ? "Needs a 100 Hz monitor" : "Not available", PackItem(0, kNoCost));
+        return;
+    }
+    page.generationItemIds[0] = AddItem(page.generationCombo, "Off", PackItem(0, kNoCost));
+    page.generationItemIds[1] = AddItem(page.generationCombo, offer == GenerationOffer::AtOnce ? "On (smoother, adds delay)" : "On after restart (adds delay)",
+                                        PackItem(1, kNoCost));
+}
+
+// Fills the list again when what the row can offer has changed: the renderer was refused, or the window is on another monitor. A choice
+// not saved yet stays.
+inline void RefreshGenerationList(Page& page)
+{
+    if (!page.generationCombo) return;
+    const G64FrameGenerationState state = GenerationState();
+    const GenerationOffer offer = OfferOf(state);
+    if (offer == page.generationOffer) return;
+    const bool on = CanChoose(page.generationOffer) ? ActiveChoice(page.generationCombo) == 1 : state.chosen != 0;
+    At<ComboRemoveAllFn>(RvaComboRemoveAll)(page.generationCombo);
+    FillGenerationList(page, offer);
+    ActivateItem(page.generationCombo, page.generationItemIds[on ? 1 : 0]);
+}
+
 // Puts the new rows and the moved controls where they belong. Run at every Activate and reset: a scheme change applies the
 // resource file's layout again.
 inline void Layout(Page& page)
@@ -477,7 +527,7 @@ inline bool Extend(void* dialog)
     // The new rows: the two free cells beside the stock HDR list, then full rows under it.
     struct Cell { int x, comboY; };
     std::vector<Cell> cells = { { column[1], hdrY }, { column[2], hdrY } };
-    for (int row = 1; cells.size() < kSwitchCount + 3; row++)
+    for (int row = 1; cells.size() < kSwitchCount + 4; row++)
         for (int c = 0; c < 3; c++) cells.push_back({ column[c], hdrY + row * pitch });
     size_t cell = 0;
     char name[48];
@@ -497,6 +547,13 @@ inline bool Extend(void* dialog)
             place(page.hdrCombo, "G64HdrOutputLabel", "HDR output");
             page.hdrItemIds[0] = AddItem(page.hdrCombo, "#gameui_disabled", PackItem(0, kNoCost));
             page.hdrItemIds[1] = AddItem(page.hdrCombo, "#gameui_enabled", PackItem(1, kNoCost));
+        }
+    }
+    if (graphics.hasFrameGeneration()) {
+        page.generationCombo = NewCombo(dialog, "G64FrameGeneration");
+        if (page.generationCombo) {
+            place(page.generationCombo, "G64FrameGenerationLabel", "Generated frames (FSR)");
+            FillGenerationList(page, OfferOf(GenerationState()));
         }
     }
     if (graphics.setRenderScale) {
@@ -546,8 +603,9 @@ inline bool Extend(void* dialog)
     }
     Layout(page);
     if (g_state.log)
-        g_state.log("video options: Advanced dialog extended (%zu anti-aliasing methods, HDR output %s, %zu switches)", page.aaChoices.size(),
-                    page.hdrCombo ? "offered" : "not supported", kSwitchCount);
+        g_state.log("video options: Advanced dialog extended (%zu anti-aliasing methods, HDR output %s, generated frames %s, %zu switches)", page.aaChoices.size(),
+                    page.hdrCombo ? "offered" : "not supported",
+                    !page.generationCombo ? "left out (they need mod_materialsystem)" : CanChoose(page.generationOffer) ? "offered" : "shown as not usable", kSwitchCount);
     return true;
 }
 
@@ -572,6 +630,7 @@ inline void ShowCurrent(Page& page)
     }
     if (current >= 0) ActivateItem(page.aaCombo, page.aaItemIds[current]);
     if (page.hdrCombo) ActivateItem(page.hdrCombo, page.hdrItemIds[graphics.hdrEnabled() ? 1 : 0]);
+    if (page.generationCombo) ActivateItem(page.generationCombo, page.generationItemIds[GenerationState().chosen ? 1 : 0]);
     if (page.scaleCombo) {
         const int percent = atoi(gtl::ReadOptionValue(g_state.optionsFile, "gfx_render_scale").c_str());
         ActivateItem(page.scaleCombo, page.scaleItemIds[NearestRenderScale(percent)]);
@@ -613,6 +672,11 @@ inline void ApplyPage(Page& page)
         const bool hdr = ActiveChoice(page.hdrCombo) == 1;
         graphics.setHdr(hdr);
         written.push_back({ "gfx_hdr_output", hdr });
+    }
+    if (page.generationCombo && CanChoose(page.generationOffer)) {
+        const bool generate = ActiveChoice(page.generationCombo) == 1;
+        graphics.setFrameGeneration(generate);
+        written.push_back({ "gfx_frame_generation", generate });
     }
     if (page.scaleCombo) {
         const int choice = ActiveChoice(page.scaleCombo);
@@ -657,6 +721,7 @@ inline void HookResetData(void* dialog)
     if (!Extended(dialog)) return;
     Layout(g_state.page);
     RefreshAaList(g_state.page);
+    RefreshGenerationList(g_state.page);
     ShowCurrent(g_state.page);
 }
 
@@ -666,9 +731,11 @@ inline void HookThink(void* dialog)
     Page& page = g_state.page;
     if (page.dialog != dialog) return;
     const uint64_t now = GetTickCount64();
-    if (now - page.aaCheckedAt < kAaCheckMs) return;
-    page.aaCheckedAt = now;
-    if (Extended(dialog)) RefreshAaList(page);
+    if (now - page.rendererCheckedAt < kRendererCheckMs) return;
+    page.rendererCheckedAt = now;
+    if (!Extended(dialog)) return;
+    RefreshAaList(page);
+    RefreshGenerationList(page);
 }
 
 inline void HookApplyChanges(void* dialog)

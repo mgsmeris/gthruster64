@@ -99,6 +99,8 @@ inline void PresentRecords::write(const G64PresentTotals& now, const Queue& queu
         r.uploadBytes = countBetween(last.uploadBytes, now.uploadBytes);
         r.constantBytes = countBetween(last.constantBytes, now.constantBytes);
         r.submits = countBetween(last.submits, now.submits);
+        r.generated = countBetween(last.generated, now.generated);
+        if (now.gpuFrequency) r.generationGpuNs = nanosecondsBetween(last.generationGpu, now.generationGpu, 1e9 / double(now.gpuFrequency));
         r.threaded = queue.threaded;
         r.ownNs = nanosecondsBetween(started, sa12::ProfNow(), ns);
         written_.store(at + 1, std::memory_order_release);

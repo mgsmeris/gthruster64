@@ -29,6 +29,8 @@ EXPORTS
     Sa12DrawSplit
     Sa12DrawStats
     Sa12EngineMethods
+    Sa12FrameGenerationCapNanoseconds
+    Sa12FrameGenerationState
     Sa12FrameStats
     Sa12GetAaMethod
     Sa12GroupDraws
@@ -62,6 +64,7 @@ EXPORTS
     Sa12SetAaMethod
     Sa12SetDataFolder
     Sa12SetFarImpostors
+    Sa12SetFrameGeneration
     Sa12SetGameRoot
     Sa12SetGpuFlex
     Sa12GpuPassTotals

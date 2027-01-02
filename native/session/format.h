@@ -131,6 +131,7 @@ enum Cell : size_t
     Draw, Commit, Pass, Textures, Record, Pipelines, PresentTime,
     Draws, DrawCalls, Passes, Skipped, Waiting, PipelinesMade, ShadersCompiled, ShadersLoaded, Uploads, UploadBytes, ConstantBytes, Submits,
     Own, Threaded,
+    Generated, GenerationGpu,
     Cells
 };
 }
@@ -143,7 +144,9 @@ inline Column PresentColumn(size_t cell)
         { "record", Unit::Time }, { "pipelines", Unit::Time }, { "present", Unit::Time }, { "draws", Unit::Count }, { "draw_calls", Unit::Count },
         { "passes", Unit::Count }, { "skipped", Unit::Count }, { "waiting", Unit::Count }, { "pipelines_made", Unit::Count },
         { "shaders_compiled", Unit::Count }, { "shaders_loaded", Unit::Count }, { "uploads", Unit::Count }, { "upload_bytes", Unit::Bytes },
-        { "constant_bytes", Unit::Bytes }, { "submits", Unit::Count }, { "own", Unit::Time }, { "threaded", Unit::Flags } };
+        { "constant_bytes", Unit::Bytes }, { "submits", Unit::Count }, { "own", Unit::Time }, { "threaded", Unit::Flags },
+        // pictures generated after this frame of the game, and the graphics card's time for them, which "gpu" does not have in it
+        { "generated", Unit::Count }, { "generation_gpu", Unit::Time } };
     static_assert(sizeof columns / sizeof *columns == present::Cells);
     return columns[cell];
 }

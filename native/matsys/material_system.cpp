@@ -23,6 +23,8 @@ extern "C" void Sa12ApplyVideoMode();
 extern "C" void Sa12SetGameRoot(const wchar_t* root);
 extern "C" void Sa12SetLog(void (*log)(const char*), void* stockFactory);
 extern "C" bool Sa12ApplyProductOptions();
+extern "C" void Sa12ApplyFrameGenerationOption();
+extern "C" uint64_t Sa12FrameGenerationCapNanoseconds();
 
 namespace g64ms {
 
@@ -186,6 +188,7 @@ bool MaterialSystem::Connect(CreateInterfaceFn factory) {
     }, nullptr);
     // the renderer's switches before any device exists (render_options.cpp)
     if (Sa12ApplyProductOptions()) Warn("sa12: switches from gthruster-options.txt applied\n");
+    Sa12ApplyFrameGenerationOption();
     deviceMgr_ = static_cast<IShaderDeviceMgr*>(Sa12CreateInterface(SHADER_DEVICE_MGR_INTERFACE_VERSION, nullptr));
     api_ = static_cast<IShaderAPI*>(Sa12CreateInterface(SHADERAPI_INTERFACE_VERSION, nullptr));
     device_ = static_cast<IShaderDevice*>(Sa12CreateInterface(SHADER_DEVICE_INTERFACE_VERSION, nullptr));
@@ -575,6 +578,14 @@ void MaterialSystem::SwapBuffers() {
     live()->swapBuffers();
     if (videoModePending_) applyVideoMode();
     stepMaterialRebuild();
+    // Last: what follows is the engine's next frame, which begins with its input.
+    GeneratedFrameLimit& limit = live()->generatedFrameLimit();
+    if (const uint64_t shortest = Sa12FrameGenerationCapNanoseconds()) {
+        const ObservedPart waiting(G64GamePart::RenderWait);
+        limit.wait(shortest);
+    } else {
+        limit.forget();
+    }
 }
 void MaterialSystem::ExecuteQueued() { if (live()) live()->flush(); }
 bool MaterialSystem::IsInFrame() const { return inFrame_; }

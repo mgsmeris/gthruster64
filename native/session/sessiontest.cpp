@@ -14,6 +14,7 @@
 // 11. work that another thread's timer sets off is found in the stacks as often as it runs, not more often
 // 12. no file can be made: the recorder says so, and nothing is asked of Lua any more
 // 13. a stay of more than four hours goes on in a second file: both files say so, and its Lua rows begin with what was done since the first
+// 14. the log's lines about generated frames: one per start, stop and reason, and a summary for each stay
 // The file of step 3 stays in the folder as known.g64s for gthruster64.exe selftest-session.
 #include <windows.h>
 #include <array>
@@ -28,6 +29,7 @@
 #include "../vprofrec.h"
 #include "file.h"
 #include "frametree.h"
+#include "generated_frames.h"
 #include "markerkey.h"
 #include "recorder.h"
 #include "ring.h"
@@ -395,6 +397,7 @@ static void PlayKnownFrames(session::Recorder& r)
         G64PresentRecord p{};
         p.end = time; p.queueFrame = n - 1; p.present = n; p.gpuPresent = n - 2; p.gpuNs = 3700000;
         p.wallNs = uint32_t(ms * 1e6); p.gpuWaitNs = 1000000; p.drawNs = 2000000; p.draws = 1234; p.threaded = 1;
+        p.generated = n % 2; p.generationGpuNs = p.generated * 1200000;
         AcquireSRWLockExclusive(&g_presentsLock);
         g_presents.push_back(p);
         ReleaseSRWLockExclusive(&g_presentsLock);
@@ -439,6 +442,8 @@ static void TestKnownFrames(const std::wstring& folder)
           near_(f.Cell(1, Row, "gc_step"), 5000) && f.Cell(1, Row, "lua_bytes") == 100000 && f.Cell(1, Row, "net_in") == 700 && f.Cell(1, Row, "scopes") == 900,
           "a frame's cells are what the game said");
     Check(near_(f.Cell(2, Row, "wall"), 40000) && near_(f.Cell(2, Row, "gpu"), 37000) && f.Cell(2, Row, "draws") == 1234, "a present's cells too");
+    Check(f.Cell(2, Row, "generated") + f.Cell(2, Row + 1, "generated") == 1 && f.Cell(2, Row, "generation_gpu") + f.Cell(2, Row + 1, "generation_gpu") == 12000,
+          "and the picture generated after every other frame, with the graphics card's time for it");
     Check(f.Cell(3, 3, "players") == 63 && int32_t(f.Cell(3, 3, "x256")) == -3 && f.Cell(3, 3, "tick_rate") == 66, "the second's figures too");
     Check(f.slow.size() == 1 && f.slow[0].number == KnownSlow && f.slow[0].scopes == 3 && f.slow[0].luaRows == 3, "the one slow frame has its scopes and Lua rows",
           std::to_string(f.slow.size()) + " slow");
@@ -967,6 +972,58 @@ static void TestLongStay(const std::wstring& folder)
     Check(files[1].luaMostCalls > 0 && files[1].luaMostCalls <= After, "its Lua rows count from the first file's end on", std::to_string(files[1].luaMostCalls) + " calls in a second");
 }
 
+// ---- 14
+
+static void TestGeneratedFramesLog()
+{
+    const size_t first = g_logged.size();
+    const auto lines = [&] { return std::vector<std::string>(g_logged.begin() + ptrdiff_t(first), g_logged.end()); };
+    const auto last = [&](const char* text) { return g_logged.size() > first && g_logged.back().find(text) != std::string::npos; };
+    session::GeneratedFramesLog log(Logged);
+    G64FrameGenerationState state{ 1, 0, 0, 0, 144, 0, "switched off" };
+    uint64_t ms = 0, counted = 0;
+    // `seconds` of 70 frames each
+    const auto play = [&](const char* map, double seconds)
+    {
+        for (int frame = 0; frame < int(seconds * 70); frame++)
+        {
+            ms += 14;
+            state.generated += state.running;
+            counted += log.Frame(state, map, ms);
+        }
+    };
+    play("", 3);
+    play("gm_construct", 5);
+    play("", 3);
+    Check(lines().empty(), "the option off: not a line about generated frames");
+
+    state.chosen = state.chain = 1;
+    state.reason = "no 3D scene";
+    play("", 3);
+    Check(lines().size() == 1 && last("does not run: no 3D scene"), "on, in the menu: why nothing is generated, once");
+    state.running = 1;
+    play("gm_construct", 10);
+    Check(lines().size() == 2 && last("runs, on a monitor of 144 Hz"), "its start, once");
+    state.running = 0;
+    play("gm_construct", 0.5);
+    state.running = 1;
+    play("gm_construct", 5);
+    Check(lines().size() == 2, "a stop of half a second is no line");
+    state.running = 0;
+    state.reason = "under 55 fps";
+    play("gm_construct", 5);
+    Check(lines().size() == 3 && last("stopped: under 55 fps"), "a stop that lasts, with its reason");
+    state.generated = 0;
+    state.running = 1;
+    play("gm_construct", 2);
+    play("", 0.5);
+    Check(last("1190 pictures generated between 1575 frames of the game on gm_construct"), "the stay's summary; a counter that starts again is no loss", g_logged.back());
+    Check(counted == 1190 + 35, "the pictures of each frame", std::to_string(counted));
+    const size_t before = g_logged.size();
+    log.EndStay();
+    Check(g_logged.size() == before, "no second summary when the game ends in the menu");
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) { printf("sessiontest.exe <empty folder>\n"); return 2; }
@@ -989,6 +1046,7 @@ int wmain(int argc, wchar_t** argv)
     TestSamplerBesideTimer();
     TestNoFile(folder);
     TestLongStay(folder);
+    TestGeneratedFramesLog();
     for (const std::string& line : g_logged) printf("        log: %s\n", line.c_str());
     printf(g_failed ? "FAIL (%d)\n" : "PASS\n", g_failed);
     return g_failed ? 1 : 0;

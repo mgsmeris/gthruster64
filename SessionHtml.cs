@@ -86,6 +86,8 @@ for (const w of document.querySelectorAll('.wrap')) {
         Tile(b, F(1000 / a.Average, "F0"), "fps on average"); Tile(b, F(a.Low1, "F0"), "1 % low, fps"); Tile(b, F(a.Low01, "F0"), "0.1 % low, fps");
         Tile(b, F(a.Average), "average ms"); Tile(b, F(a.Median), "median ms"); Tile(b, F(a.P95), "p95 ms"); Tile(b, F(a.P99), "p99 ms"); Tile(b, F(a.P999), "p99.9 ms"); Tile(b, F(a.Worst, "F1"), "worst ms");
         b.Append("</div>");
+        if (a.GeneratedLine() is string generated)
+            Panel(b, "Generated frames", "Every other figure on this page is of the game's own frames.", () => b.Append($"<p>{E(generated)} {E(SessionAnalysis.GeneratedNote)}</p>"));
 
         Panel(b, "What limited the frames", "Told from the waits: the thread that waits is not the one that limits.", () => Limits(b, a));
         Panel(b, "What would help most", "Milliseconds per frame that could be gained at most, if the part were gone altogether and until the next part limits. The parts overlap; do not add them up.", () =>
@@ -331,6 +333,7 @@ for (const w of document.querySelectorAll('.wrap')) {
         var h = new StringBuilder();
         h.Append($"<h1>Comparison</h1><div class=\"meta\">A: {E(Name(a))}<br>B: {E(Name(b))}</div>");
         Panel(h, "Before reading the figures", "", () => h.Append("<ul>").Append(string.Concat(SessionReport.CompareNotes(a, b).Select(n => $"<li>{E(n)}</li>"))).Append("</ul>"));
+        if (SessionReport.WhyNotComparable(a, b) is string why) return Document("Comparison", h.Append($"<p>{E(why)}</p>"));
         Panel(h, "Figures", "Differences under 3 % are left without a verdict: two visits to one server differ by that much.", () =>
         {
             h.Append("<table><tr><th></th><th class=\"n\">A</th><th class=\"n\">B</th><th class=\"n\">B - A</th><th></th></tr>");

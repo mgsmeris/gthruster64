@@ -1,4 +1,4 @@
-// The renderer's anti-aliasing and HDR output switches, looked up by name in g64render.dll: a build of the renderer without them
+// The renderer's anti-aliasing, HDR output and frame generation switches, looked up by name in g64render.dll: a build of the renderer without them
 // leaves the pointers null, and whoever offers the choices (the startup options, the game's Advanced video options) leaves them out.
 // Shared by g64render.dll itself (render_options.cpp) and gthruster64.dll (gameui_video.h).
 #pragma once
@@ -6,6 +6,9 @@
 
 #include <cstring>
 #include <string>
+
+#include "../sa12/frame_generation_api.h"
+#include "frame_records.h"
 
 namespace g64gfx {
 
@@ -28,12 +31,21 @@ struct RendererGraphics {
     bool (*hdrSupported)() = nullptr;
     bool (*hdrEnabled)() = nullptr;
     void (*setHdr)(bool) = nullptr;
+    void (*setFrameGeneration)(bool) = nullptr;
+    void (*frameGenerationState)(G64FrameGenerationState*) = nullptr;
+    G64RenderClosedFramesFn closedFrames = nullptr;
     void (*setRenderScale)(int percent) = nullptr;
     void (*setImageQuality)(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap,
                             bool reversedZ) = nullptr;
 
     bool hasAaMethods() const { return aaMethodCount && aaMethodName && aaMethodCost && aaMethodAvailable && setAaMethod && getAaMethod; }
     bool hasHdrOutput() const { return hdrSupported && hdrEnabled && setHdr; }
+    // Game thread, once the game draws. Frames are generated under our material system only, which holds the game to the rate for it.
+    bool hasFrameGeneration() const {
+        uint64_t closed = 0;
+        unsigned long renderThread = 0;
+        return setFrameGeneration && frameGenerationState && closedFrames && closedFrames(&closed, &renderThread);
+    }
 
     // The index of the available method called `name` (case ignored), or -1.
     int findAaMethod(const char* name) const {
@@ -64,6 +76,9 @@ inline RendererGraphics ResolveRendererGraphics(HMODULE renderer) {
     Resolve(renderer, "Sa12HdrSupported", api.hdrSupported);
     Resolve(renderer, "Sa12HdrEnabled", api.hdrEnabled);
     Resolve(renderer, "Sa12SetHdr", api.setHdr);
+    Resolve(renderer, "Sa12SetFrameGeneration", api.setFrameGeneration);
+    Resolve(renderer, "Sa12FrameGenerationState", api.frameGenerationState);
+    Resolve(renderer, "G64RenderClosedFrames", api.closedFrames);
     Resolve(renderer, "Sa12SetRenderScale", api.setRenderScale);
     Resolve(renderer, "Sa12SetImageQuality", api.setImageQuality);
     return api;

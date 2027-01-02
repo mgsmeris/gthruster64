@@ -16,8 +16,8 @@
 // taken to move with the camera (no motion). Pixels of other moving objects follow the camera's
 // motion only and rely on the clipping.
 //
-// The same reprojection gives the motion of each pixel that DLAA and FSR take (aa_module.h), so those methods run
-// from here too.
+// The same reprojection gives the motion of each pixel that DLAA and FSR take (scene_motion.h, aa_module.h), so those
+// methods run from here too.
 //
 // Included by draw.h.
 #pragma once
@@ -31,6 +31,7 @@
 #include "frame.h"
 #include "fullscreen.h"
 #include "mesh.h"
+#include "scene_motion.h"
 
 namespace sa12
 {
@@ -88,7 +89,7 @@ public:
     uint64_t passes = 0, resets = 0;         // frames resolved, and of those the ones that started over
     // The methods of other modules; TAA stands in until one's instance is made. `passes` counts both. The temporal passes they
     // share are reported by Error().
-    AaModuleRuntime dlaa{ L"g64dlaa.dll", "DLAA" }, fsr{ L"g64fsr.dll", "FSR" };
+    AaModuleRuntime dlaa{ L"g64dlaa.dll", "DLAA" }, fsr{ L"g64fsr.dll", "FSR", &AmdObjects() };
     const std::string& Error() const { return error.empty() ? fx.error : error; }
 
     // The history starts over at the next frame (a cut, another method chosen meanwhile).
@@ -124,13 +125,15 @@ public:
 
     // `module`, dlaa or fsr, on the scene in the back buffer, with the motion from the same reprojection. False: the
     // module could not run (its error says why); the back buffer is unchanged then.
-    bool ApplyModule(AaModuleRuntime& module, Frame& f, Retire& retire, const TemporalView& view)
+    bool ApplyModule(AaModuleRuntime& module, SceneMotion& motion, Frame& f, Retire& retire, const TemporalView& view)
     {
         if (!module.Available()) { module.error = std::string(module.Name()) + ": the module is not available"; return false; }
         if (!Prepare(f, retire)) return false;
-        if (!moduleOut && !MakeModuleTargets(f)) return false;
+        if (!moduleOut && !MakePicture(f, ModuleFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, moduleOut, ModuleView)) return Fail("pictures not made");
+        const bool motionReady = motion.Ready(f, retire);
+        if (!motion.Error().empty()) return Fail(motion.Error().c_str());
         // until the module has started and its instance is made (on a thread of its own), the frame gets TAA from the same inputs
-        if (!module.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending())) return module.Available() ? Apply(f, retire, view) : false;
+        if (!module.Ready(width, height, f.reversedDepth ? 1u : 0u, f.Pending()) || !motionReady) return module.Available() ? Apply(f, retire, view) : false;
         Constants c{};
         const bool continues = Reproject(view, f.reversedDepth, c);
         if (!continues) resets++;
@@ -138,18 +141,15 @@ public:
         CopyScene(f, l);
         const D3D12_RESOURCE_STATES shaderRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         // the module reads its inputs from compute shaders
-        const D3D12_RESOURCE_STATES anyShaderRead = shaderRead | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        Transition(l, { { motion.Get(), shaderRead, target }, { f.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, anyShaderRead },
+        const D3D12_RESOURCE_STATES anyShaderRead = SceneMotion::ReadState;
+        Transition(l, { { copy.Get(), shaderRead, anyShaderRead }, { f.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, anyShaderRead },
                         { moduleOut.Get(), shaderRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
-        fx.Begin(l, srvHeap.Get(), width, height);
-        const D3D12_GPU_DESCRIPTOR_HANDLE motionViews[3] = { Table(SceneView), Table(SceneView), Table(DepthView) };
-        fx.Draw(l, Motion, Rtv(MotionRtv), motionViews, &c);
-        Transition(l, { { motion.Get(), target, anyShaderRead }, { copy.Get(), shaderRead, anyShaderRead } });
-        const G64AaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Get(), moduleOut.Get(), width, height, view.jitter.pixelX, view.jitter.pixelY,
+        motion.Make(f, c.view);
+        const G64AaFrame frame{ l, copy.Get(), f.depth.Get(), motion.Picture(), moduleOut.Get(), width, height, view.jitter.pixelX, view.jitter.pixelY,
                                 continues ? 0u : 1u, f.reversedDepth ? 1u : 0u, view.nearPlane, view.farPlane, view.verticalFov };
         const bool ran = module.Evaluate(frame);
         Transition(l, { { moduleOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, shaderRead }, { f.depth.Get(), anyShaderRead, D3D12_RESOURCE_STATE_DEPTH_WRITE },
-                        { motion.Get(), anyShaderRead, shaderRead }, { copy.Get(), anyShaderRead, shaderRead } });
+                        { copy.Get(), anyShaderRead, shaderRead } });
         Remember(view);
         if (!ran) { module.error = std::string(module.Name()) + ": the module refused the frame"; return false; }
         f.BackTo(target);
@@ -165,7 +165,7 @@ public:
     void ReleaseTargets(Retire& retire, uint64_t fence)
     {
         dlaa.Retire(fence); fsr.Retire(fence);
-        retire.Add(std::move(copy), fence); retire.Add(std::move(motion), fence); retire.Add(std::move(moduleOut), fence);
+        retire.Add(std::move(copy), fence); retire.Add(std::move(moduleOut), fence);
         for (auto& h : history) retire.Add(std::move(h), fence);
         retire.Add(std::move(srvHeap), fence);
         width = height = 0;
@@ -176,7 +176,7 @@ public:
     void Release()
     {
         maker.Release(); fx.Release(); dlaa.Release(); fsr.Release();
-        copy.Reset(); motion.Reset(); moduleOut.Reset(); for (auto& h : history) h.Reset();
+        copy.Reset(); moduleOut.Reset(); for (auto& h : history) h.Reset();
         srvHeap.Reset(); rtvHeap.Reset();
         width = height = 0;
         historyValid = previousValid = false;
@@ -184,18 +184,16 @@ public:
     }
 
 private:
-    enum PassKind { Resolve, Output, Motion };
-    enum View { SceneView, History0, History1, DepthView, MotionView, ModuleView, Views };
-    enum RtvSlot { HistoryRtv0, HistoryRtv1, MotionRtv, Rtvs };
+    enum PassKind { Resolve, Output };
+    enum View { SceneView, History0, History1, DepthView, ModuleView, Views };
+    enum RtvSlot { HistoryRtv0, HistoryRtv1, Rtvs };
     static constexpr DXGI_FORMAT SceneFormat = DXGI_FORMAT_B8G8R8A8_UNORM, HistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                 MotionFormat = DXGI_FORMAT_R16G16_FLOAT, ModuleFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                 ModuleFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     // The root constants (b0), as the shader's cbuffer lays them out.
     struct Constants
     {
-        float reproject[4][4];      // the columns of inverse(view-projection now) * view-projection before
-        float viewModelDepth;
-        float depthSign, depthBase; // stock depth = depthBase + depthSign * the value in the buffer
+        Reprojection view;
         float historyWeight;
     };
     static_assert(sizeof(Constants) == 20 * sizeof(float), "the cbuffer is 20 values");
@@ -204,9 +202,9 @@ private:
     PassMaker maker;
     std::string error;
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap;
-    // The scene's copy, the two history pictures (read one, write the other) and, for a module, the motion and its
-    // output: all in the shader resource state between frames.
-    ComPtr<ID3D12Resource> copy, history[2], motion, moduleOut;
+    // The scene's copy, the two history pictures (read one, write the other) and, for a module, its output: all in the
+    // shader resource state between frames.
+    ComPtr<ID3D12Resource> copy, history[2], moduleOut;
     D3D12_GPU_DESCRIPTOR_HANDLE srvStart{};
     UINT srvStep = 0, rtvStep = 0;
     UINT width = 0, height = 0;
@@ -251,18 +249,8 @@ private:
     // continue into this frame (no history, no scene view in either frame, a view that cannot be inverted).
     bool Reproject(const TemporalView& view, bool reversed, Constants& c) const
     {
-        c.viewModelDepth = view.viewModelDepth;
-        c.depthSign = reversed ? -1.0f : 1.0f; c.depthBase = reversed ? 1.0f : 0.0f;
-        M4 inverse;
-        if (!view.valid || !previousValid || !historyValid || !Inverse(view.viewProjection, inverse))
-        {
-            const M4 identity = M4::Identity();
-            for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) c.reproject[j][i] = identity.m[i][j];
-            return false;
-        }
-        const M4 m = Mul(inverse, previousViewProjection);
-        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) c.reproject[j][i] = m.m[i][j];
-        return true;
+        const bool known = view.valid && previousValid && historyValid;
+        return c.view.Set(view.viewProjection, known ? &previousViewProjection : nullptr, view.viewModelDepth, reversed);
     }
 
     void Remember(const TemporalView& view)
@@ -272,15 +260,13 @@ private:
         historyValid = true;
     }
 
-    // The resolve, output and motion passes (on the worker): a module's motion is made with TAA's.
+    // The resolve and output passes (on the worker).
     static bool MakePasses(ID3D12Device* dev, FullscreenPasses& fx)
     {
-        std::string source = FullscreenVertexShader();
-        source += Source();
+        const std::string source = std::string(FullscreenVertexShader()) + Inputs() + ReprojectionConstantsHlsl() + "    float historyWeight;\n};\n" + ReprojectionHlsl() + Passes();
         return fx.Init(dev, source.c_str(), sizeof(Constants) / sizeof(float), "temporal anti-aliasing", 3) &&
                fx.AddPass(dev, Resolve, "psResolve", HistoryFormat, PassBlend::Replace) &&
-               fx.AddPass(dev, Output, "psOutput", SceneFormat, PassBlend::Replace) &&
-               fx.AddPass(dev, Motion, "psMotion", MotionFormat, PassBlend::Replace);
+               fx.AddPass(dev, Output, "psOutput", SceneFormat, PassBlend::Replace);
     }
     bool MakeRtvHeap(ID3D12Device* dev)
     {
@@ -311,16 +297,6 @@ private:
         return true;
     }
 
-    // A module's motion and output pictures, the first time one runs at this size.
-    bool MakeModuleTargets(Frame& f)
-    {
-        if (!MakePicture(f, MotionFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, motion, MotionView) ||
-            !MakePicture(f, ModuleFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, moduleOut, ModuleView))
-            return Fail("pictures not made");
-        f.dev->CreateRenderTargetView(motion.Get(), nullptr, Rtv(MotionRtv));
-        return true;
-    }
-
     bool MakePicture(Frame& f, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out, View view)
     {
         D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_DEFAULT };
@@ -334,41 +310,22 @@ private:
         return true;
     }
 
-    static const char* Source()
+    static const char* Inputs()
     {
         return R"hlsl(
-Texture2D<float4> t0 : register(t0);        // resolve, motion: the scene; output: the picture to show
+Texture2D<float4> t0 : register(t0);        // resolve: the scene; output: the picture to show
 Texture2D<float4> t1 : register(t1);        // resolve: the history
 Texture2D<float> depthTex : register(t2);
 SamplerState bilinear : register(s0);
 cbuffer Temporal : register(b0)
-{
-    float4 reproject0, reproject1, reproject2, reproject3;
-    float viewModelDepth;
-    float depthSign;
-    float depthBase;
-    float historyWeight;
-};
-
+{)hlsl";
+    }
+    static const char* Passes()
+    {
+        return R"hlsl(
 static const float ClipGamma = 1.25;        // the neighbourhood's box: the mean and this many deviations to each side
 
 int2 Size() { uint w, h; t0.GetDimensions(w, h); return int2(w, h); }
-
-// where the pixel's surface was in the last frame, in texture coordinates; valid: it was in front of the camera. The
-// pixel stands for the picture without the jitter (the history is that picture), so its own position is reprojected;
-// the depth it has is the jittered frame's, which differs by less than a pixel's slope.
-float2 PreviousUv(int2 p, float2 size, out bool valid)
-{
-    float2 uv = (float2(p) + 0.5) / size;
-    valid = true;
-    float d = depthBase + depthSign * depthTex.Load(int3(p, 0));
-    if (d <= viewModelDepth) return uv;     // the view model moves with the camera
-    float4 v = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-    float4 prev = float4(dot(v, reproject0), dot(v, reproject1), dot(v, reproject2), dot(v, reproject3));
-    if (prev.w <= 1e-6) { valid = false; return uv; }
-    float2 ndc = prev.xy / prev.w;
-    return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-}
 
 // the history at uv through a Catmull-Rom filter, from nine bilinear reads (the weights of the middle two texels of each
 // axis folded into one read between them): a bilinear read alone blurs the history a little more each frame the camera moves
@@ -437,15 +394,6 @@ float4 psResolve(float4 pos : SV_Position) : SV_Target
 float4 psOutput(float4 pos : SV_Position) : SV_Target
 {
     return t0.Load(int3(int2(pos.xy), 0));
-}
-
-// the motion the modules take: where the pixel was minus where it is, in texture coordinates
-float2 psMotion(float4 pos : SV_Position) : SV_Target
-{
-    int2 size = Size(), p = int2(pos.xy);
-    bool valid;
-    float2 uv = PreviousUv(p, float2(size), valid);
-    return valid ? uv - (float2(p) + 0.5) / float2(size) : float2(0, 0);
 }
 )hlsl";
     }

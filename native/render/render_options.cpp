@@ -15,6 +15,7 @@ extern "C" void Sa12SetDataFolder(const wchar_t* dir);
 extern "C" void Sa12SetImageQuality(bool antiAlias, bool mipBias, bool shadowRes, bool ssao, bool softShadows, bool hdrTonemap, bool reversedZ);
 extern "C" void Sa12SetGpuFlex(bool on);
 extern "C" void Sa12SetHdr(bool on);
+extern "C" void Sa12SetFrameGeneration(bool on);
 extern "C" void Sa12SetInstancing(bool on);
 extern "C" void Sa12SetRenderScale(int percent);
 extern "C" void Sa12SetOccludedProps(bool on);
@@ -44,13 +45,22 @@ std::wstring productFolder() {
     return gtl::DirOf(gtl::DirOf(gtl::DirOf(std::wstring(path, length))));
 }
 
+std::wstring optionsFile() { return gtl::Join(productFolder(), L"gthruster-options.txt"); }
+bool exists(const std::wstring& file) { return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
 }  // namespace
+
+// Before the device is made, which decides the window's swap chain (sa12/frame_generation_api.h). Apart from the switches below, because
+// only our material system calls it: the limit that leaves time for the generated pictures is in its SwapBuffers.
+extern "C" void Sa12ApplyFrameGenerationOption() {
+    if (const std::wstring file = optionsFile(); exists(file)) Sa12SetFrameGeneration(enabled(gtl::ReadOptions(file), "gfx_frame_generation"));
+}
 
 // Returns false when there is no options file and nothing was set.
 extern "C" bool Sa12ApplyProductOptions() {
     const std::wstring folder = productFolder();
-    const std::wstring file = gtl::Join(folder, L"gthruster-options.txt");
-    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const std::wstring file = optionsFile();
+    if (!exists(file)) return false;
     const std::vector<gtl::Option> options = gtl::ReadOptions(file);
     Sa12SetDataFolder(folder.c_str());      // gthruster64\shadercache, shared by both ways the renderer runs
     Sa12SetSwitches(enabled(options, "shaderapi_constant_reuse"), enabled(options, "shaderapi_depth_only_draws"),

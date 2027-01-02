@@ -116,7 +116,7 @@ extern "C" const g64ms::KeptVerticesApi* G64RenderKeptVertices() {
 }
 
 // For the module's telemetry, game thread, once per frame: whether this material system draws the game (its device is up),
-// the game thread's total wait for the render thread (pacing, drains, synchronous calls) and its number, the render thread's
+// the game thread's total wait for the render thread (pacing, drains, synchronous calls, the limit while frames are generated) and its number, the render thread's
 // total busy time (executing what the game thread recorded), and the render
 // thread's id (0 while the queue runs inline).
 extern "C" uint64_t Sa12IdleNanoseconds();
@@ -127,7 +127,7 @@ extern "C" bool G64RenderQueueState(uint64_t* waitNanoseconds, uint64_t* waits, 
     g64ms::RenderQueue* queue = live ? live->queue() : nullptr;
     if (!queue) return false;
     const g64ms::RenderQueueStats s = queue->stats();
-    *waitNanoseconds = s.waitNanoseconds;
+    *waitNanoseconds = s.waitNanoseconds + live->generatedFrameLimit().waitedNanoseconds();
     *waits = s.gameWaits;
     // Busy: time in jobs less the waits inside them (for model slots the game thread fills, for the GPU and the swap chain).
     const uint64_t idle = g64ms::StudioServices::slotWaitNanoseconds() + Sa12IdleNanoseconds();

@@ -41,7 +41,7 @@ sealed class SessionAnalysis
     public sealed class Frame
     {
         public int Row;
-        public double EndS, Ms, GpuMs, RenderMs;    // RenderMs: the render thread's own work, without its waits
+        public double EndS, Ms, GpuMs, RenderMs;    // GpuMs: with the generated picture; RenderMs: the render thread's own work, without its waits
         public SessionFile.FrameFlags Flags;
         public Limit Limit = Limit.Unknown;
         public int Present = -1;                    // row of the present that held it up
@@ -65,6 +65,10 @@ sealed class SessionAnalysis
     /// <summary>Functions the game thread was in while no scope was open, by their share of that time.</summary>
     public readonly List<(string Name, double Share)> UnnamedPlaces = new();
     public int UnnamedMoments, KnownMoments;
+    /// <summary>Generated pictures per frame of play. They are in no other figure: fps and frame times are those of the game's own frames.</summary>
+    public double GeneratedShare;
+    /// <summary>The graphics card's time for one of them, without the swap chain's own copies.</summary>
+    public double GenerationMs;
     public readonly double[] LimitShare = new double[LimitNames.Length];
     public double Seconds, PlaySeconds, LoadingSeconds, MenuSeconds, UnfocusedSeconds;
     public double Average, Median, P95, P99, P999, Worst, Low1, Low01;
@@ -137,7 +141,9 @@ sealed class SessionAnalysis
         var gpuOf = new Dictionary<uint, double>();
         for (int i = 0; i < p.Rows; i++)
             if (p["gpu", i] is uint gpu and > 0) gpuOf[p["gpu_present", i]] = gpu / SessionFile.TimeUnitsPerMs;
-        int at = 0;
+        int at = 0, counted = 0;        // counted: the presents whose generated pictures are; moments are rounded, so one can end in two frames
+        long generated = 0;             // in play, as the time for them
+        double generationMs = 0;
         for (int i = 0; i < f.Rows; i++)
         {
             var frame = new Frame { Row = i, EndS = f["end", i] / SessionFile.MomentsPerSecond, Ms = f.Ms("frame", i), Flags = (SessionFile.FrameFlags)f["flags", i] };
@@ -147,10 +153,19 @@ sealed class SessionAnalysis
             while (at < p.Rows && p["end", at] <= start) at++;
             if (at < p.Rows) frame.Present = at;
             for (int k = at; k < p.Rows && p["end", k] <= end; k++)
+            {
                 if (p["wall", k] > p["wall", frame.Present]) frame.Present = k;
+                if (k < counted) continue;
+                counted = k + 1;
+                if (!frame.Play) continue;
+                generated += p["generated", k];
+                generationMs += p.Ms("generation_gpu", k);
+            }
             if (frame.Present >= 0)
             {
                 frame.GpuMs = gpuOf.GetValueOrDefault(p["number", frame.Present]);
+                // the generation's time comes two or three frames late, as every time of the graphics card: close enough for a frame's share
+                if (frame.GpuMs > 0) frame.GpuMs += p.Ms("generation_gpu", frame.Present);
                 frame.RenderMs = Math.Max(0, p.Ms("wall", frame.Present) - p.Ms("starved", frame.Present) - RenderWaits(frame.Present));
             }
             frame.Limit = LimitOf(frame);
@@ -163,7 +178,19 @@ sealed class SessionAnalysis
             else MenuSeconds += s;
         }
         for (int i = 0; i < LimitShare.Length; i++) LimitShare[i] /= Math.Max(1, Play.Count);
+        GeneratedShare = (double)generated / Math.Max(1, Play.Count);
+        GenerationMs = generationMs / Math.Max(1, generated);
     }
+
+    /// <summary>What generated frames did in this session; null: there were none.</summary>
+    public string GeneratedLine()
+    {
+        if (GeneratedShare <= 0) return null;
+        double fps = 1000 / Average;
+        return Bench.ShownLine(fps, fps * GeneratedShare) + (GenerationMs > 0 ? FormattableString.Invariant($" Each took the graphics card {GenerationMs:F1} ms.") : "");
+    }
+    public const string GeneratedNote = "Generated pictures make motion look smoother. They do not make the game faster, and input is a little later. While they are made " +
+        "the game's own frames are held to just under half the monitor's rate; that wait is in \"waiting for the render thread\".";
 
     /// <summary>What the render thread waited for the graphics card and the display.</summary>
     double RenderWaits(int present)
@@ -185,6 +212,8 @@ sealed class SessionAnalysis
         if (limiter >= wait) return Limit.Limiter;
         if (frame.Present < 0) return Limit.Unknown;
         double wall = File.Presents.Ms("wall", frame.Present);
+        // Both threads wait: the game is held back to leave room for the generated pictures, and the render thread has nothing to draw.
+        if (File.Presents["generated", frame.Present] > 0 && File.Presents.Ms("starved", frame.Present) >= small) return Limit.Limiter;
         // A game thread that stops for a render thread with nothing else to do (a read-back, a drain) is still what the frame takes its time from.
         if (!presentsItself && File.Presents.Ms("starved", frame.Present) > wait) return Limit.GameThread;
         if (!presentsItself && RenderWaits(frame.Present) < RenderWaitShare * wall) return Limit.RenderThread;
@@ -524,7 +553,7 @@ static class SessionReport
             var path = Path.Combine(Path.GetDirectoryName(b.File.Path)!, $"{Path.GetFileNameWithoutExtension(a.File.Path)}-against-{Path.GetFileNameWithoutExtension(b.File.Path)}.html");
             File.WriteAllText(path, SessionHtml.Compare(a, b));
             Console.WriteLine($"\nReport {path}");
-            return 0;
+            return WhyNotComparable(a, b) == null ? 0 : 2;
         }
         var (text, html) = Write(Find(sessions.FirstOrDefault()));
         Console.Write(text);
@@ -570,6 +599,7 @@ static class SessionReport
         foreach (var line in a.MissingLines()) t.AppendLine("  " + line);
         if (a.Play.Count == 0) return t.AppendLine("No frames of play were recorded.").ToString();
         t.AppendLine($"{a.Play.Count} frames of play, {1000 / a.Average:F0} fps on average; 1 % low {a.Low1:F0}, 0.1 % low {a.Low01:F0}");
+        if (a.GeneratedLine() is string generated) t.AppendLine(generated).AppendLine(SessionAnalysis.GeneratedNote);
         t.AppendLine($"frame ms: average {a.Average:F2}  median {a.Median:F2}  p95 {a.P95:F2}  p99 {a.P99:F2}  p99.9 {a.P999:F2}  worst {a.Worst:F1}");
         t.AppendLine($"recording cost {a.OverheadLine()}");
         if (a.StopsMeasured) t.AppendLine(FormattableString.Invariant($"for its stacks the game thread was stopped {a.GameStops} times, {a.GameStoppedMs:F1} ms in all, {a.GameLongestStopMs * 1000:F0} us at the longest"));
@@ -630,11 +660,15 @@ static class SessionReport
         return notes;
     }
 
+    /// <summary>As for two benchmarks (Bench.WhyNotComparable); null: they can be compared.</summary>
+    public static string WhyNotComparable(SessionAnalysis a, SessionAnalysis b) => Bench.WhyNotComparable(a.GeneratedShare, b.GeneratedShare);
+
     public static string CompareText(SessionAnalysis a, SessionAnalysis b)
     {
         var t = new StringBuilder();
         t.AppendLine($"A  {Path.GetFileNameWithoutExtension(a.File.Path)}").AppendLine($"B  {Path.GetFileNameWithoutExtension(b.File.Path)}");
         foreach (var n in CompareNotes(a, b)) t.AppendLine("   " + n);
+        if (WhyNotComparable(a, b) is string why) return t.AppendLine(why).ToString();
         t.AppendLine($"{"",-36}{"A",9}{"B",9}{"B - A",9}");
         foreach (var (name, x, y, less) in CompareRows(a, b).Where(r => r.A >= 0.005 || r.B >= 0.005))
             t.AppendLine($"  {name,-34}{x,9:F2}{y,9:F2}{y - x,9:+0.00;-0.00;0.00}{Verdict(x, y, less)}");
